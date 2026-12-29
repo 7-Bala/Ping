@@ -1,0 +1,9 @@
+[project]
+name = "ping-ml"
+version = "0.1.0"
+description = "Phase 3 Stereo CW-Doppler + FMCW PingNet training, Colab GPU pipeline, and 5-second room adaptation."
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = [".", "../backend"]
+testpaths = ["tests"]

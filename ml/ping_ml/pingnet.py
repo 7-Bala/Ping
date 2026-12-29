@@ -1,0 +1,302 @@
+"""Compact PreGesNet-inspired stereo CW-Doppler + FMCW PingNet (< 150K params) & ONNX exporter."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .features import FREQ_BINS, NUM_CHANNELS, WINDOW_FRAMES
+from . import PING_GESTURES
+
+
+class SEBlock2D(nn.Module):
+    """Lightweight Squeeze-and-Excitation channel attention."""
+
+    def __init__(self, channels: int, reduction: int = 4) -> None:
+        super().__init__()
+        mid = max(4, channels // reduction)
+        self.fc1 = nn.Linear(channels, mid)
+        self.fc2 = nn.Linear(mid, channels)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        s = x.mean(dim=(2, 3))
+        s = torch.sigmoid(self.fc2(F.silu(self.fc1(s)))).unsqueeze(-1).unsqueeze(-1)
+        return x * s
+
+
+class DepthwiseSeparable2D(nn.Module):
+    """Depthwise-separable 2D conv block with BatchNorm, SiLU, and SE."""
+
+    def __init__(
+        self,
+        in_ch: int,
+        out_ch: int,
+        stride: tuple[int, int] = (1, 1),
+        use_se: bool = True,
+    ) -> None:
+        super().__init__()
+        self.dw = nn.Conv2d(
+            in_ch, in_ch, kernel_size=3, stride=stride, padding=1, groups=in_ch, bias=False
+        )
+        self.bn1 = nn.BatchNorm2d(in_ch)
+        self.pw = nn.Conv2d(in_ch, out_ch, kernel_size=1, bias=False)
+        self.bn2 = nn.BatchNorm2d(out_ch)
+        self.se = SEBlock2D(out_ch) if use_se else nn.Identity()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = F.silu(self.bn1(self.dw(x)))
+        x = F.silu(self.bn2(self.pw(x)))
+        return self.se(x)
+
+
+class DopplerEncoder(nn.Module):
+    """Shared 2D DS-CNN + SE encoder for L/R CW Doppler (also ISAC-Gesture pretrainable)."""
+
+    def __init__(self, out_dim: int = 48) -> None:
+        super().__init__()
+        self.stem = nn.Sequential(
+            nn.Conv2d(1, 16, kernel_size=3, stride=(1, 2), padding=1, bias=False),
+            nn.BatchNorm2d(16),
+            nn.SiLU(),
+        )
+        self.b1 = DepthwiseSeparable2D(16, 32, stride=(1, 2))
+        self.b2 = DepthwiseSeparable2D(32, out_dim, stride=(1, 2))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Input: (B, 1, T, F) -> Output: (B, out_dim, T)
+        h = self.b2(self.b1(self.stem(x)))
+        return h.mean(dim=3)
+
+
+class FMCWEncoder(nn.Module):
+    """Lightweight 2D DS-CNN encoder for FMCW `(mag, cos_dphi, sin_dphi)` channels."""
+
+    def __init__(self, in_ch: int = 3, out_dim: int = 48) -> None:
+        super().__init__()
+        self.stem = nn.Sequential(
+            nn.Conv2d(in_ch, 16, kernel_size=3, stride=(1, 2), padding=1, bias=False),
+            nn.BatchNorm2d(16),
+            nn.SiLU(),
+        )
+        self.b1 = DepthwiseSeparable2D(16, 32, stride=(1, 2))
+        self.b2 = DepthwiseSeparable2D(32, out_dim, stride=(1, 2))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.b2(self.b1(self.stem(x)))
+        return h.mean(dim=3)
+
+
+class FiLMRoomLayer(nn.Module):
+    """Room-conditioning affine modulation adapted during Option B Stage 1c (Tent/FiLM)."""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.gamma = nn.Parameter(torch.ones(1, channels, 1))
+        self.beta = nn.Parameter(torch.zeros(1, channels, 1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * self.gamma + self.beta
+
+
+class DilatedTCNBlock(nn.Module):
+    """Residual dilated 1D depthwise-separable TCN block."""
+
+    def __init__(self, channels: int, dilation: int = 1, dropout: float = 0.12) -> None:
+        super().__init__()
+        self.dw = nn.Conv1d(
+            channels,
+            channels,
+            kernel_size=3,
+            padding=dilation,
+            dilation=dilation,
+            groups=channels,
+            bias=False,
+        )
+        self.bn1 = nn.BatchNorm1d(channels)
+        self.pw = nn.Conv1d(channels, channels, kernel_size=1, bias=False)
+        self.bn2 = nn.BatchNorm1d(channels)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = F.silu(self.bn1(self.dw(x)))
+        h = self.drop(self.bn2(self.pw(h)))
+        return F.silu(x + h)
+
+
+class PingNet(nn.Module):
+    """Dual-branch Stereo CW-Doppler + FMCW network (< 150K params).
+
+    Forward input: `(B, 5, 40, 32)` float32 tensor.
+    Outputs tuple `(logits, embedding, depth_cm)`:
+      - `logits`: `(B, 8)` unnormalized gesture logits
+      - `embedding`: `(B, 128)` L2-normalized embedding for cosine prototype adaptation
+      - `depth_cm`: `(B,)` auxiliary continuous hand depth prediction in `[10, 90]` cm
+    """
+
+    def __init__(
+        self,
+        num_classes: int = len(PING_GESTURES),
+        doppler_dim: int = 48,
+        fmcw_dim: int = 48,
+        embed_dim: int = 128,
+        dropout: float = 0.18,
+    ) -> None:
+        super().__init__()
+        self.doppler_encoder = DopplerEncoder(out_dim=doppler_dim)
+        self.fmcw_encoder = FMCWEncoder(in_ch=3, out_dim=fmcw_dim)
+
+        fused_dim = doppler_dim * 2 + fmcw_dim  # L + R + FMCW = 144
+        self.fuse_proj = nn.Sequential(
+            nn.Conv1d(fused_dim, 96, kernel_size=1, bias=False),
+            nn.BatchNorm1d(96),
+            nn.SiLU(),
+        )
+        self.film = FiLMRoomLayer(96)
+        self.tcn1 = DilatedTCNBlock(96, dilation=1, dropout=dropout)
+        self.tcn2 = DilatedTCNBlock(96, dilation=2, dropout=dropout)
+
+        # Temporal attention pooling
+        self.attn = nn.Sequential(
+            nn.Linear(96, 32),
+            nn.Tanh(),
+            nn.Linear(32, 1),
+        )
+        self.embed_proj = nn.Sequential(
+            nn.Linear(96, embed_dim),
+            nn.LayerNorm(embed_dim),
+            nn.SiLU(),
+        )
+        self.cls_head = nn.Linear(embed_dim, num_classes)
+        self.depth_head = nn.Linear(embed_dim, 1)
+
+    def encode_features(self, x: torch.Tensor) -> torch.Tensor:
+        dop_l = self.doppler_encoder(x[:, 0:1])
+        dop_r = self.doppler_encoder(x[:, 1:2])
+        fmcw = self.fmcw_encoder(x[:, 2:5])
+        fused = torch.cat([dop_l, dop_r, fmcw], dim=1)
+        h = self.film(self.fuse_proj(fused))
+        h = self.tcn2(self.tcn1(h))  # (B, 96, T)
+        w = torch.softmax(self.attn(h.transpose(1, 2)), dim=1)  # (B, T, 1)
+        pooled = (h.transpose(1, 2) * w).sum(dim=1)  # (B, 96)
+        emb = self.embed_proj(pooled)
+        return F.normalize(emb, p=2, dim=1)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        emb = self.encode_features(x)
+        logits = self.cls_head(emb)
+        # Bound depth prediction cleanly to [10, 90] cm
+        depth_cm = 10.0 + 80.0 * torch.sigmoid(self.depth_head(emb).squeeze(-1))
+        return logits, emb, depth_cm
+
+    def load_pretrained_doppler_encoder(self, checkpoint_path: str | Path) -> list[str]:
+        """Loads pretrained `DopplerEncoder` weights (e.g., from `ISAC-Gesture` pretraining)."""
+        ckpt = torch.load(Path(checkpoint_path), map_location="cpu", weights_only=True)
+        state = ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt else ckpt
+        cleaned = {
+            (k.replace("doppler_encoder.", "") if k.startswith("doppler_encoder.") else k): v
+            for k, v in state.items()
+        }
+        missing, unexpected = self.doppler_encoder.load_state_dict(cleaned, strict=False)
+        if missing:
+            raise RuntimeError(f"Missing keys loading DopplerEncoder checkpoint: {missing}")
+        return list(unexpected)
+
+
+def count_parameters(model: nn.Module) -> int:
+    return sum(p.numel() for p in model.parameters())
+
+
+def export_onnx(
+    model: PingNet,
+    out_path: str | Path,
+    sample_shape: tuple[int, int, int, int] = (1, NUM_CHANNELS, WINDOW_FRAMES, FREQ_BINS),
+    verify_parity: bool = True,
+    atol: float = 1e-4,
+) -> float:
+    """Exports `PingNet` to ONNX (opset 17+) and verifies numerical parity vs ONNX Runtime.
+
+    Returns `max_abs_diff` across `(logits, embedding, depth_cm)`.
+    """
+    import onnxruntime as ort
+
+    dst = Path(out_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    was_training = model.training
+    model_cpu = model.eval().cpu()
+    dummy = torch.randn(*sample_shape, dtype=torch.float32)
+
+    torch.onnx.export(
+        model_cpu,
+        (dummy,),
+        str(dst),
+        input_names=["sonar_tensor"],
+        output_names=["logits", "embedding", "depth_cm"],
+        dynamic_axes={
+            "sonar_tensor": {0: "batch"},
+            "logits": {0: "batch"},
+            "embedding": {0: "batch"},
+            "depth_cm": {0: "batch"},
+        },
+        opset_version=17,
+        dynamo=False,
+    )
+
+    max_diff = 0.0
+    if verify_parity:
+        with torch.no_grad():
+            pt_out = [t.numpy() for t in model_cpu(dummy)]
+        sess = ort.InferenceSession(str(dst), providers=["CPUExecutionProvider"])
+        # Test parity with both batch=1 and batch=4 inputs
+        for b in (1, 4):
+            inp = np.random.default_rng(7 + b).normal(0.0, 0.5, size=(b, *sample_shape[1:])).astype(np.float32)
+            with torch.no_grad():
+                pt_b = [t.numpy() for t in model_cpu(torch.from_numpy(inp))]
+            ort_b = sess.run(None, {"sonar_tensor": inp})
+            for pa, oa in zip(pt_b, ort_b):
+                diff = float(np.max(np.abs(pa - np.asarray(oa))))
+                max_diff = max(max_diff, diff)
+        if max_diff >= atol:
+            raise AssertionError(f"ONNX parity check failed: max_abs_diff={max_diff:.6f} >= {atol}")
+
+    if was_training:
+        model.train()
+    return max_diff
+
+
+def select_device(pref: str = "auto") -> torch.device:
+    if pref != "auto":
+        return torch.device(pref)
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def build_isac_pretrain_model(num_classes: int = 8, doppler_dim: int = 48) -> nn.Module:
+    """Wrapper pairing `DopplerEncoder` with a throwaway linear classifier for ISAC-Gesture pretraining."""
+
+    class _PretrainWrapper(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.doppler_encoder = DopplerEncoder(out_dim=doppler_dim)
+            self.head = nn.Linear(doppler_dim, num_classes)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.doppler_encoder(x)  # (B, D, T)
+            return self.head(h.mean(dim=2))
+
+    return _PretrainWrapper()
+
+
+def load_pretrained_for_export(checkpoint_path: str | Path, device: str = "cpu") -> PingNet:
+    model = PingNet().to(device)
+    ckpt: dict[str, Any] = torch.load(Path(checkpoint_path), map_location=device, weights_only=True)
+    model.load_state_dict(ckpt["state_dict"] if "state_dict" in ckpt else ckpt)
+    model.eval()
+    return model

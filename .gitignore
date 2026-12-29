@@ -58,9 +58,18 @@ build/
 *.mlmodel
 recordings/
 data/
+ml/.venv/
+ml/data_synthetic/
+ml/recordings/
+ml/artifacts/*.pt
+ml/artifacts/*.pth
 checkpoints/
 runs/
 wandb/
+
+# Track compact verified Phase 3 deployment artifacts (< 2 MB total)
+!ml/artifacts/pingnet.onnx
+!ml/artifacts/prototypes.npz
 
 # Secrets & Local Config
 .env

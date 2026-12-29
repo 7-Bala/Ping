@@ -1,0 +1,113 @@
+{
+  "device": "cuda",
+  "dataset_clips": 768,
+  "rooms": [
+    "room_hall_loud",
+    "room_lab_balanced",
+    "room_studio"
+  ],
+  "params": 60594,
+  "onnx_max_abs_diff": 3.814697265625e-06,
+  "onnx_p50_ms": 0.518,
+  "onnx_p95_ms": 0.8,
+  "results": [
+    {
+      "method": "DSP Kinematic Baseline (Phase 2.6)",
+      "within_room_f1": 0.2868,
+      "louo_f1": 0.2773,
+      "loro_f1": 0.2219,
+      "loro_by_env": {
+        "loud": 0.0278,
+        "balanced": 0.1162,
+        "quiet": 0.5218
+      },
+      "loud_idle_fpr_pct": 0.0,
+      "depth_mae_cm": 11.34749984741211,
+      "onnx_p95_ms": 0.0
+    },
+    {
+      "method": "LightGBM Tabular Baseline",
+      "within_room_f1": 1.0,
+      "louo_f1": 0.9987,
+      "loro_f1": 0.95,
+      "loro_by_env": {
+        "loud": 0.917,
+        "balanced": 1.0,
+        "quiet": 0.9329
+      },
+      "loud_idle_fpr_pct": 0.0,
+      "depth_mae_cm": null,
+      "onnx_p95_ms": 0.0
+    },
+    {
+      "method": "PingNet (Raw)",
+      "within_room_f1": 0.9736,
+      "louo_f1": 0.9895,
+      "loro_f1": 0.7866,
+      "loro_by_env": {
+        "loud": 1.0,
+        "balanced": 0.9791,
+        "quiet": 0.3808
+      },
+      "loud_idle_fpr_pct": 0.0,
+      "depth_mae_cm": 5.29,
+      "onnx_p95_ms": 0.8
+    },
+    {
+      "method": "PingNet + Stage 1a (Room Norm)",
+      "within_room_f1": 0.9736,
+      "louo_f1": 0.9895,
+      "loro_f1": 0.5437,
+      "loro_by_env": {
+        "loud": 0.6374,
+        "balanced": 0.9577,
+        "quiet": 0.0359
+      },
+      "loud_idle_fpr_pct": 0.0,
+      "depth_mae_cm": 5.29,
+      "onnx_p95_ms": 0.8
+    },
+    {
+      "method": "PingNet + Stage 1b (Room Norm + AdaBN)",
+      "within_room_f1": 0.9736,
+      "louo_f1": 0.9895,
+      "loro_f1": 0.9725,
+      "loro_by_env": {
+        "loud": 0.9383,
+        "balanced": 0.9874,
+        "quiet": 0.9917
+      },
+      "loud_idle_fpr_pct": 0.0,
+      "depth_mae_cm": 5.29,
+      "onnx_p95_ms": 0.8
+    },
+    {
+      "method": "PingNet + Stage 1c (Room Norm + Tent/FiLM)",
+      "within_room_f1": 0.9736,
+      "louo_f1": 0.9895,
+      "loro_f1": 0.9847,
+      "loro_by_env": {
+        "loud": 1.0,
+        "balanced": 0.9791,
+        "quiet": 0.9749
+      },
+      "loud_idle_fpr_pct": 0.0,
+      "depth_mae_cm": 5.29,
+      "onnx_p95_ms": 0.8
+    },
+    {
+      "method": "PingNet + Stage 1 & 2 (5s Room Adaptation)",
+      "within_room_f1": 0.9736,
+      "louo_f1": 0.9895,
+      "loro_f1": 0.993,
+      "loro_by_env": {
+        "loud": 1.0,
+        "balanced": 0.9874,
+        "quiet": 0.9917
+      },
+      "loud_idle_fpr_pct": 0.0,
+      "depth_mae_cm": 5.29,
+      "onnx_p95_ms": 0.8
+    }
+  ]
+}
