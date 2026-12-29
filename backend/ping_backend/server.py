@@ -1,4 +1,4 @@
-"""FastAPI + WebSocket streaming server connecting Ping's sonar DSP to `web/`."""
+"""FastAPI + WebSocket streaming server connecting Ping's noise-immune sonar DSP to `web/`."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from .classifier import BaseGestureClassifier, DSPKinematicClassifier, KinematicSample
-from .config import SonarConfig
+from .config import ENV_MODES, EnvironmentMode, SonarConfig
 from .respiration import RespirationEstimator
 from .schemas import PING_GESTURES, HealthResponse, PingTelemetry
 from .sonar_engine import SonarEngine
@@ -99,15 +99,20 @@ class PingPipelineRuntime:
             self.respiration.reset()
             self.tracker.reset()
             self.classifier.reset()
+        elif cmd_type == "set_environment":
+            mode = payload.get("mode")
+            if isinstance(mode, str) and mode in ENV_MODES:
+                self.engine.set_environment_mode(mode)  # type: ignore[arg-type]
 
-    def _step_once(self, rx: object) -> PingTelemetry:
+    def _step_once(self, rx: object, timestamp: float | None = None) -> PingTelemetry:
         t0 = time.perf_counter()
+        eff_ts = t0 if timestamp is None else timestamp
         dt = self.cfg.chirp_dur if self._last_frame_ts is None else max(
-            0.005, min(0.15, t0 - self._last_frame_ts)
+            0.005, min(0.15, eff_ts - self._last_frame_ts)
         )
-        self._last_frame_ts = t0
+        self._last_frame_ts = eff_ts
 
-        frame = self.engine.process_frame(rx, timestamp=t0)  # type: ignore[arg-type]
+        frame = self.engine.process_frame(rx, timestamp=eff_ts)  # type: ignore[arg-type]
 
         if not frame.locked:
             probs = {g: (1.0 if g == "idle" else 0.0) for g in PING_GESTURES}
@@ -126,30 +131,46 @@ class PingPipelineRuntime:
                 calibrationProgress=round(frame.calibration_progress, 4),
                 latencyMs=latency_ms,
                 sonarRow=frame.sonar_row,
+                environmentMode=frame.environment_mode,
+                activeEnvironment=frame.active_environment,
+                ambientNoiseDb=frame.ambient_noise_db,
+                peakProminence=0.0,
+                handLocked=False,
+                noiseGated=frame.noise_gated,
             )
 
         slow_mag = abs(frame.z_slow)
-        track = self.tracker.update(frame.fast_energy_z, slow_mag, dt)
+        track = self.tracker.update(
+            frame.fast_energy_z,
+            slow_mag,
+            dt,
+            fast_mag=frame.fast_mag,
+            profile=frame.profile,
+            noise_gated=frame.noise_gated,
+        )
         present = track.presence_state in ("approaching", "seated")
 
         resp = self.respiration.update(
             frame.z_slow,
             dt=dt,
             present=present,
-            gross_motion_z=frame.gross_motion_z,
+            gross_motion_z=99.0 if frame.noise_gated else frame.gross_motion_z,
             calibrating=frame.calibrating,
         )
 
         cls = self.classifier.update(
             KinematicSample(
-                timestamp=t0,
+                timestamp=eff_ts,
                 hand_cm=track.hand_cm,
                 hand_vel_cms=track.hand_vel_cms,
                 energy_z=track.peak_z,
                 spectral_spread=track.spectral_spread,
                 present=present,
                 calibrating=frame.calibrating,
-            )
+                hand_locked=track.hand_locked,
+                noise_gated=frame.noise_gated,
+            ),
+            profile=frame.profile,
         )
 
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -167,6 +188,12 @@ class PingPipelineRuntime:
             calibrationProgress=round(frame.calibration_progress, 4),
             latencyMs=latency_ms,
             sonarRow=frame.sonar_row,
+            environmentMode=frame.environment_mode,
+            activeEnvironment=frame.active_environment,
+            ambientNoiseDb=frame.ambient_noise_db,
+            peakProminence=track.peak_prominence,
+            handLocked=track.hand_locked,
+            noiseGated=frame.noise_gated,
         )
 
     async def _broadcast(self, text: str) -> None:
@@ -226,7 +253,7 @@ def create_app(
         finally:
             await runtime.stop()
 
-    app = FastAPI(title="Ping Ultrasonic Sonar Backend", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="Ping Ultrasonic Sonar Backend", version="0.2.5", lifespan=lifespan)
     app.state.runtime = runtime
 
     app.add_middleware(
@@ -250,6 +277,8 @@ def create_app(
             fEnd=config.f_end,
             calibrated=runtime.engine.calibrated,
             activeClients=runtime.active_clients,
+            environmentMode=runtime.engine.environment_mode,
+            activeEnvironment=runtime.engine.active_environment,
         )
 
     @app.websocket("/ws/ping")

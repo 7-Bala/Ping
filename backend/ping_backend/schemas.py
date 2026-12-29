@@ -6,6 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .config import EnvironmentMode, EnvironmentName
+
 PingGesture = Literal[
     "idle",
     "wave",
@@ -50,6 +52,14 @@ class PingTelemetry(BaseModel):
     latencyMs: float = Field(ge=0.0)
     sonarRow: list[float] = Field(min_length=64, max_length=64)
 
+    # Phase 2.5 noise-immunity & adaptive environment diagnostics (backward compatible)
+    environmentMode: EnvironmentMode = "auto"
+    activeEnvironment: EnvironmentName = "balanced"
+    ambientNoiseDb: float = -60.0
+    peakProminence: float = 0.0
+    handLocked: bool = False
+    noiseGated: bool = False
+
     @model_validator(mode="after")
     def _validate_probabilities(self) -> PingTelemetry:
         for g in PING_GESTURES:
@@ -70,3 +80,5 @@ class HealthResponse(BaseModel):
     fEnd: float
     calibrated: bool
     activeClients: int
+    environmentMode: EnvironmentMode = "auto"
+    activeEnvironment: EnvironmentName = "balanced"

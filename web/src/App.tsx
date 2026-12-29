@@ -336,6 +336,8 @@ export function App() {
         <span>{telemetry.breathingBpm.toFixed(1)} BPM</span>
         <span className="sep">·</span>
         <span>{Math.round(telemetry.latencyMs)} ms</span>
+        <span className="sep">·</span>
+        <span>{telemetry.activeEnvironment.toUpperCase()}</span>
       </footer>
 
       {/* Hidden Raw Sonar Proof Drawer (D) */}
@@ -347,6 +349,7 @@ export function App() {
         tokens={tokens}
         wsUrl={ping.wsUrl}
         onReconnect={ping.reconnect}
+        onSetEnvironmentMode={ping.setEnvironmentMode}
       />
 
       {/* Hidden Dev Simulator Bar (H) */}

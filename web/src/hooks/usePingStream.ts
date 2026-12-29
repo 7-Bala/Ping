@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ENV_MODES,
   PING_GESTURES,
   createUniformProbabilities,
+  type EnvironmentMode,
+  type EnvironmentName,
   type PingCommand,
   type PingGesture,
   type PingTelemetry,
@@ -49,6 +52,14 @@ function isPresenceState(value: unknown): value is PresenceState {
     value === 'seated' ||
     value === 'leaving'
   );
+}
+
+function isEnvironmentMode(value: unknown): value is EnvironmentMode {
+  return typeof value === 'string' && (ENV_MODES as readonly string[]).includes(value);
+}
+
+function isEnvironmentName(value: unknown): value is EnvironmentName {
+  return value === 'quiet' || value === 'balanced' || value === 'loud';
 }
 
 function parseIncomingTelemetry(raw: string, fallback: PingTelemetry): PingTelemetry | null {
@@ -123,6 +134,24 @@ function parseIncomingTelemetry(raw: string, fallback: PingTelemetry): PingTelem
         : fallback.latencyMs,
     sonarRow: sonarRow && sonarRow.length > 0 ? sonarRow : fallback.sonarRow,
     connected: true,
+    environmentMode: isEnvironmentMode(parsed.environmentMode)
+      ? parsed.environmentMode
+      : fallback.environmentMode,
+    activeEnvironment: isEnvironmentName(parsed.activeEnvironment)
+      ? parsed.activeEnvironment
+      : fallback.activeEnvironment,
+    ambientNoiseDb:
+      typeof parsed.ambientNoiseDb === 'number' && Number.isFinite(parsed.ambientNoiseDb)
+        ? parsed.ambientNoiseDb
+        : fallback.ambientNoiseDb,
+    peakProminence:
+      typeof parsed.peakProminence === 'number' && Number.isFinite(parsed.peakProminence)
+        ? Math.max(0, parsed.peakProminence)
+        : fallback.peakProminence,
+    handLocked:
+      typeof parsed.handLocked === 'boolean' ? parsed.handLocked : fallback.handLocked,
+    noiseGated:
+      typeof parsed.noiseGated === 'boolean' ? parsed.noiseGated : fallback.noiseGated,
   };
 }
 
@@ -144,6 +173,7 @@ export interface PingStreamController {
   toggleAbsentSeated: () => void;
   setHandDepth: (cm: number | null) => void;
   setBreathingBpm: (bpm: number) => void;
+  setEnvironmentMode: (mode: EnvironmentMode) => void;
   startCalibration: () => void;
   reconnect: () => void;
 }
@@ -405,6 +435,20 @@ export function usePingStream(): PingStreamController {
     }
   }, [publishNow, sendCommand]);
 
+  const setEnvironmentMode = useCallback(
+    (mode: EnvironmentMode) => {
+      simRef.current.setEnvironmentMode(mode);
+      const sent = sendCommand({ type: 'set_environment', mode });
+      if (!sent) {
+        publishNow();
+      } else {
+        telemetryRef.current = { ...telemetryRef.current, environmentMode: mode };
+        setTelemetry(telemetryRef.current);
+      }
+    },
+    [publishNow, sendCommand],
+  );
+
   const reconnect = useCallback(() => {
     reconnectAttemptsRef.current = 0;
     if (reconnectTimerRef.current !== null) {
@@ -426,6 +470,7 @@ export function usePingStream(): PingStreamController {
     toggleAbsentSeated,
     setHandDepth,
     setBreathingBpm,
+    setEnvironmentMode,
     startCalibration,
     reconnect,
   };

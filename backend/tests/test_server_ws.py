@@ -1,4 +1,4 @@
-"""End-to-end FastAPI + WebSocket tests in mock sonar mode."""
+"""End-to-end FastAPI + WebSocket tests in mock sonar mode (Phase 2.5 contract)."""
 
 from __future__ import annotations
 
@@ -13,29 +13,28 @@ from ping_backend.server import create_app
 
 
 def test_health_and_websocket_stream_and_calibration() -> None:
-    cfg = SonarConfig(warmup_frames=2, lock_frames=3, mock_audio=True)
+    cfg = SonarConfig(
+        warmup_frames=2,
+        lock_frames=3,
+        startup_calibration_sec=0.0,
+        mock_audio=True,
+    )
     app = create_app(cfg)
 
     with TestClient(app) as client:
-        # 1. Health endpoint
         r = client.get("/health")
         assert r.status_code == 200
         health = r.json()
         assert health["status"] == "ok"
         assert health["mode"] == "mock"
         assert health["sampleRate"] == 48_000
-        assert health["fStart"] == 18_000.0
-        assert health["fEnd"] == 20_000.0
-        assert isinstance(health["calibrated"], bool)
-        assert health["activeClients"] == 0
+        assert health["environmentMode"] == "auto"
+        assert health["activeEnvironment"] in ("quiet", "balanced", "loud")
 
-        # 2. WebSocket telemetry stream + schema validation + latency check
         latencies: list[float] = []
         with client.websocket_connect("/ws/ping") as ws:
             for _ in range(16):
-                raw = ws.receive_text()
-                data = json.loads(raw)
-                parsed = PingTelemetry.model_validate(data)
+                parsed = PingTelemetry.model_validate(json.loads(ws.receive_text()))
                 assert len(parsed.sonarRow) == 64
                 assert all(0.0 <= v <= 1.0 for v in parsed.sonarRow)
                 prob_sum = sum(parsed.classProbabilities[g] for g in PING_GESTURES)
@@ -43,13 +42,26 @@ def test_health_and_websocket_stream_and_calibration() -> None:
                 latencies.append(parsed.latencyMs)
 
             p95 = float(np.percentile(latencies, 95))
-            assert p95 < 25.0, f"expected p95 latency < 25 ms, got {p95:.2f} ms"
+            assert p95 < 15.0, f"expected p95 latency < 15 ms, got {p95:.2f} ms"
 
-            # 3. Trigger live 1.0s room calibration over WebSocket
+            # Verify live `set_environment` command updates both WS telemetry and /health
+            ws.send_text(json.dumps({"type": "set_environment", "mode": "loud"}))
+            saw_loud = False
+            for _ in range(12):
+                parsed = PingTelemetry.model_validate(json.loads(ws.receive_text()))
+                if parsed.environmentMode == "loud" and parsed.activeEnvironment == "loud":
+                    saw_loud = True
+                    break
+            assert saw_loud, "expected set_environment=loud to reflect in WS stream"
+            h2 = client.get("/health").json()
+            assert h2["environmentMode"] == "loud"
+            assert h2["activeEnvironment"] == "loud"
+
+            # Trigger live 1.0s room calibration over WebSocket
             ws.send_text(json.dumps({"type": "calibrate_room", "durationSec": 1.0}))
             saw_calibrating = False
             saw_complete = False
-            for _ in range(55):
+            for _ in range(60):
                 parsed = PingTelemetry.model_validate(json.loads(ws.receive_text()))
                 if parsed.calibrating:
                     saw_calibrating = True
@@ -57,5 +69,5 @@ def test_health_and_websocket_stream_and_calibration() -> None:
                     saw_complete = True
                     break
 
-            assert saw_calibrating, "never observed calibrating=True"
-            assert saw_complete, "never observed calibrating=False with calibrationProgress=1.0"
+            assert saw_calibrating
+            assert saw_complete

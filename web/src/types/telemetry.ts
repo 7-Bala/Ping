@@ -10,6 +10,22 @@ export type PingGesture =
 
 export type PresenceState = 'absent' | 'approaching' | 'seated' | 'leaving';
 
+export type EnvironmentName = 'quiet' | 'balanced' | 'loud';
+export type EnvironmentMode = 'auto' | EnvironmentName;
+
+export const ENV_MODES: readonly EnvironmentMode[] = [
+  'auto',
+  'quiet',
+  'balanced',
+  'loud',
+] as const;
+
+export const PROMINENCE_THRESHOLDS: Record<EnvironmentName, number> = {
+  quiet: 2.4,
+  balanced: 3.0,
+  loud: 3.8,
+};
+
 export const PING_GESTURES: readonly PingGesture[] = [
   'idle',
   'wave',
@@ -54,10 +70,20 @@ export interface PingTelemetry {
   latencyMs: number;
   sonarRow?: number[]; // optional 64-bin live MTI slice for proof drawer
   connected: boolean;
+
+  // Phase 2.5 noise-immunity & adaptive environment diagnostics
+  environmentMode: EnvironmentMode;
+  activeEnvironment: EnvironmentName;
+  ambientNoiseDb: number;
+  peakProminence: number;
+  handLocked: boolean;
+  noiseGated: boolean;
 }
 
 export type PingCommand =
   | { type: 'calibrate_room'; durationSec: number }
+  | { type: 'set_environment'; mode: EnvironmentMode }
+  | { type: 'reset_background' }
   | { type: 'ping' };
 
 export type StageVisualState =

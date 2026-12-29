@@ -440,6 +440,140 @@ body,
   gap: 6px;
 }
 
+/* Phase 2.5 Adaptive Environment Segmented Control */
+.env-segmented {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline);
+}
+
+.env-seg-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: var(--font-stack);
+  font-size: 11px;
+  font-weight: 500;
+  height: 24px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.env-seg-btn:hover {
+  background-color: var(--hover-bg);
+  color: var(--ink);
+}
+
+.env-seg-btn.is-active {
+  background-color: var(--ink);
+  color: var(--drawer-bg);
+  font-weight: 600;
+}
+
+.env-seg-btn:focus-visible {
+  outline: 1.5px solid var(--ink);
+  outline-offset: 1px;
+}
+
+/* Hand Lock / Prominence Meter */
+.lock-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+
+.lock-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background-color: var(--ink-subtle);
+  flex-shrink: 0;
+}
+
+.lock-badge.is-locked {
+  color: #34d399;
+}
+
+.lock-badge.is-locked .lock-dot {
+  background-color: #34d399;
+}
+
+.lock-badge.is-gated {
+  color: #fbbf24;
+}
+
+.lock-badge.is-gated .lock-dot {
+  background-color: #fbbf24;
+}
+
+[data-polarity='light'] .lock-badge.is-locked {
+  color: #15803d;
+}
+
+[data-polarity='light'] .lock-badge.is-locked .lock-dot {
+  background-color: #15803d;
+}
+
+[data-polarity='light'] .lock-badge.is-gated {
+  color: #b45309;
+}
+
+[data-polarity='light'] .lock-badge.is-gated .lock-dot {
+  background-color: #b45309;
+}
+
+.prom-track {
+  position: relative;
+  height: 6px;
+  background-color: var(--hairline);
+  border-radius: 9999px;
+  overflow: visible;
+}
+
+.prom-fill {
+  height: 100%;
+  background-color: var(--ink-subtle);
+  border-radius: 9999px;
+  transition:
+    width 80ms linear,
+    background-color 140ms ease;
+}
+
+.prom-fill.is-locked {
+  background-color: #34d399;
+}
+
+.prom-fill.is-gated {
+  background-color: #fbbf24;
+}
+
+[data-polarity='light'] .prom-fill.is-locked {
+  background-color: #15803d;
+}
+
+[data-polarity='light'] .prom-fill.is-gated {
+  background-color: #b45309;
+}
+
+.prom-thresh-line {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 1.5px;
+  background-color: var(--ink);
+  border-radius: 1px;
+  transform: translateX(-50%);
+}
+
 .section-label-row {
   display: flex;
   align-items: center;

@@ -1,7 +1,14 @@
 import { useEffect, useRef } from 'react';
 import type { ProofBuffers } from '../hooks/usePingStream';
 import type { ThemeTokens } from '../theme/palettes';
-import { GESTURE_LABELS, PING_GESTURES, type PingTelemetry } from '../types/telemetry';
+import {
+  ENV_MODES,
+  GESTURE_LABELS,
+  PING_GESTURES,
+  PROMINENCE_THRESHOLDS,
+  type EnvironmentMode,
+  type PingTelemetry,
+} from '../types/telemetry';
 import { SONAR_BINS } from '../utils/telemetrySim';
 
 interface SonarProofDrawerProps {
@@ -12,12 +19,20 @@ interface SonarProofDrawerProps {
   tokens: ThemeTokens;
   wsUrl: string | null;
   onReconnect: () => void;
+  onSetEnvironmentMode: (mode: EnvironmentMode) => void;
 }
+
+const ENV_LABELS: Record<EnvironmentMode, string> = {
+  auto: 'Auto',
+  quiet: 'Quiet',
+  balanced: 'Balanced',
+  loud: 'Loud',
+};
 
 /**
  * Hidden Raw Sonar Proof Drawer (toggled via `D`, closed by default).
- * Renders a 25 FPS monochromatic Range-Time heatmap, live breathing trace,
- * 8-class confidence bars, and p95 latency readout.
+ * Renders a 25 FPS monochromatic Range-Time heatmap, environment selector,
+ * hand-lock prominence meter, breathing trace, 8-class confidence bars, and latency.
  */
 export function SonarProofDrawer({
   open,
@@ -27,6 +42,7 @@ export function SonarProofDrawer({
   tokens,
   wsUrl,
   onReconnect,
+  onSetEnvironmentMode,
 }: SonarProofDrawerProps) {
   const heatmapRef = useRef<HTMLCanvasElement>(null);
   const breathCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -44,7 +60,6 @@ export function SonarProofDrawer({
         lastDraw = now;
         const light = isLightRef.current;
 
-        // 1. Range-Time Heatmap Canvas (monochromatic tonal scale)
         const hCanvas = heatmapRef.current;
         if (hCanvas) {
           const ctx = hCanvas.getContext('2d');
@@ -92,7 +107,6 @@ export function SonarProofDrawer({
           }
         }
 
-        // 2. Breathing Waveform Trace Canvas
         const bCanvas = breathCanvasRef.current;
         if (bCanvas) {
           const ctx = bCanvas.getContext('2d');
@@ -135,6 +149,27 @@ export function SonarProofDrawer({
     return () => window.cancelAnimationFrame(rafId);
   }, [open, proofRef]);
 
+  const activeEnvLabel =
+    telemetry.environmentMode === 'auto'
+      ? `Auto → ${ENV_LABELS[telemetry.activeEnvironment]}`
+      : ENV_LABELS[telemetry.activeEnvironment];
+
+  const promMax = 8.0;
+  const promThresh = PROMINENCE_THRESHOLDS[telemetry.activeEnvironment];
+  const promPct = Math.max(0, Math.min(100, (telemetry.peakProminence / promMax) * 100));
+  const threshPct = Math.max(0, Math.min(100, (promThresh / promMax) * 100));
+
+  const lockStateLabel = telemetry.noiseGated
+    ? 'Noise Gated'
+    : telemetry.handLocked
+      ? 'Hand Locked'
+      : 'Noise Floor';
+  const lockStateClass = telemetry.noiseGated
+    ? 'is-gated'
+    : telemetry.handLocked
+      ? 'is-locked'
+      : '';
+
   return (
     <aside
       className={`sonar-drawer ${open ? 'is-open' : ''}`}
@@ -166,6 +201,57 @@ export function SonarProofDrawer({
         </button>
       </div>
 
+      {/* Phase 2.5 Adaptive Environment Selector */}
+      <section className="drawer-section">
+        <div className="section-label-row">
+          <span>Environment</span>
+          <span className="tabular-nums">
+            {activeEnvLabel} · {telemetry.ambientNoiseDb.toFixed(0)} dB
+          </span>
+        </div>
+        <div className="env-segmented" role="radiogroup" aria-label="Environment mode">
+          {ENV_MODES.map((mode) => {
+            const active = telemetry.environmentMode === mode;
+            return (
+              <button
+                key={mode}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                className={`env-seg-btn ${active ? 'is-active' : ''}`}
+                onClick={() => onSetEnvironmentMode(mode)}
+              >
+                {ENV_LABELS[mode]}
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Hand Lock / Prominence Meter */}
+      <section className="drawer-section">
+        <div className="section-label-row">
+          <span className={`lock-badge ${lockStateClass}`}>
+            <span className="lock-dot" aria-hidden="true" />
+            {lockStateLabel}
+          </span>
+          <span className="tabular-nums">
+            {telemetry.peakProminence.toFixed(1)}× / {promThresh.toFixed(1)}×
+          </span>
+        </div>
+        <div className="prom-track" aria-label="Peak prominence meter">
+          <div
+            className={`prom-fill ${lockStateClass}`}
+            style={{ width: `${promPct.toFixed(1)}%` }}
+          />
+          <div
+            className="prom-thresh-line"
+            style={{ left: `${threshPct.toFixed(1)}%` }}
+            title={`Threshold: ${promThresh.toFixed(1)}×`}
+          />
+        </div>
+      </section>
+
       <section className="drawer-section">
         <div className="section-label-row">
           <span>Range-Time MTI</span>
@@ -174,7 +260,7 @@ export function SonarProofDrawer({
         <canvas
           ref={heatmapRef}
           width={296}
-          height={148}
+          height={138}
           className="proof-canvas"
           aria-label="Range-Time ultrasonic heatmap"
         />
@@ -195,7 +281,7 @@ export function SonarProofDrawer({
         <canvas
           ref={breathCanvasRef}
           width={296}
-          height={64}
+          height={58}
           className="proof-canvas"
           aria-label="Contactless breathing waveform trace"
         />

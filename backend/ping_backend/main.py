@@ -1,4 +1,4 @@
-"""CLI entry point for Ping's Phase 2 FastAPI ultrasonic sonar backend."""
+"""CLI entry point for Ping's Phase 2.5 FastAPI ultrasonic sonar backend."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import os
 
 import uvicorn
 
-from .config import SonarConfig
+from .config import ENV_MODES, SonarConfig
 from .server import create_app
 
 
@@ -22,10 +22,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Use synthetic 48 kHz FMCW waveforms instead of live CoreAudio hardware",
     )
     parser.add_argument(
+        "--env",
+        choices=ENV_MODES,
+        default="auto",
+        help="Acoustic environment mode (default: auto)",
+    )
+    parser.add_argument(
         "--tx-gain",
         type=float,
-        default=0.65,
-        help="Ultrasonic chirp transmit gain (0.0..1.0, default: 0.65)",
+        default=0.72,
+        help="Ultrasonic chirp transmit gain (0.05..0.85, default: 0.72)",
     )
     parser.add_argument("--log-level", default="info", help="Uvicorn log level")
     return parser
@@ -40,7 +46,8 @@ def main() -> None:
     if args.mock:
         os.environ["PING_MOCK_AUDIO"] = "1"
     cfg = SonarConfig(
-        tx_gain=max(0.05, min(0.95, args.tx_gain)),
+        tx_gain=max(0.05, min(0.85, args.tx_gain)),
+        environment_mode=args.env,
         mock_audio=bool(args.mock),
     )
     application = create_app(cfg)

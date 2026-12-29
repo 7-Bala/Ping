@@ -1,6 +1,8 @@
 import {
   PING_GESTURES,
   createUniformProbabilities,
+  type EnvironmentMode,
+  type EnvironmentName,
   type PingGesture,
   type PingTelemetry,
   type PresenceState,
@@ -44,9 +46,20 @@ export class PingSimulator {
   private latencySamples: number[] = [18, 19, 17, 21, 18, 20, 19, 22];
   private currentLatency = 19;
   private autoHoldHand = false;
+  private environmentMode: EnvironmentMode = 'auto';
+  private activeEnvironment: EnvironmentName = 'balanced';
 
   getState(): PingTelemetry {
     return this.buildTelemetry();
+  }
+
+  setEnvironmentMode(mode: EnvironmentMode): void {
+    this.environmentMode = mode;
+    if (mode !== 'auto') {
+      this.activeEnvironment = mode;
+    } else {
+      this.activeEnvironment = 'balanced';
+    }
   }
 
   setGesture(gesture: PingGesture): void {
@@ -336,6 +349,20 @@ export class PingSimulator {
       latencyMs: this.currentLatency,
       sonarRow: this.buildSonarRow(),
       connected: false,
+      environmentMode: this.environmentMode,
+      activeEnvironment: this.activeEnvironment,
+      ambientNoiseDb:
+        this.activeEnvironment === 'quiet'
+          ? -64.5
+          : this.activeEnvironment === 'loud'
+            ? -34.2
+            : -48.6,
+      peakProminence:
+        this.gesture !== 'idle' && this.presenceState !== 'absent'
+          ? 5.2 + Math.sin(this.simTime * 2.4) * 0.6
+          : 1.5 + Math.sin(this.simTime * 1.1) * 0.2,
+      handLocked: this.gesture !== 'idle' && this.presenceState !== 'absent',
+      noiseGated: false,
     };
   }
 }
