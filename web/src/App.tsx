@@ -15,6 +15,32 @@ import {
 } from './theme/palettes';
 import type { PingGesture } from './types/telemetry';
 
+interface FullscreenDocument extends Document {
+  webkitFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+}
+
+interface FullscreenElement extends HTMLElement {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+}
+
+function getFullscreenElement(): Element | null {
+  const doc = document as FullscreenDocument;
+  return doc.fullscreenElement ?? doc.webkitFullscreenElement ?? null;
+}
+
+function isTextEntryElement(el: EventTarget | Element | null): boolean {
+  if (!(el instanceof HTMLElement)) return false;
+  if (el.isContentEditable) return true;
+  const tag = el.tagName.toUpperCase();
+  if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (tag === 'INPUT') {
+    const type = ((el as HTMLInputElement).type || 'text').toLowerCase();
+    return ['text', 'search', 'number', 'email', 'password', 'url', 'tel'].includes(type);
+  }
+  return false;
+}
+
 const GESTURE_HOTKEYS: Record<string, PingGesture> = {
   '1': 'idle',
   '2': 'wave',
@@ -24,6 +50,25 @@ const GESTURE_HOTKEYS: Record<string, PingGesture> = {
   '6': 'double_tap',
   '7': 'orbit',
   '8': 'swipe',
+};
+
+const DIGIT_CODE_TO_GESTURE: Record<string, PingGesture> = {
+  Digit1: 'idle',
+  Numpad1: 'idle',
+  Digit2: 'wave',
+  Numpad2: 'wave',
+  Digit3: 'push',
+  Numpad3: 'push',
+  Digit4: 'pull',
+  Numpad4: 'pull',
+  Digit5: 'hold',
+  Numpad5: 'hold',
+  Digit6: 'double_tap',
+  Numpad6: 'double_tap',
+  Digit7: 'orbit',
+  Numpad7: 'orbit',
+  Digit8: 'swipe',
+  Numpad8: 'swipe',
 };
 
 const FULLSCREEN_IDLE_MS = 2000;
@@ -86,14 +131,26 @@ export function App() {
   }, []);
 
   const toggleFullscreen = useCallback(() => {
-    if (document.fullscreenElement) {
-      document.exitFullscreen().catch(() => {});
-    } else {
-      document.documentElement.requestFullscreen?.().catch(() => {});
+    const doc = document as FullscreenDocument;
+    const el = document.documentElement as FullscreenElement;
+    try {
+      if (getFullscreenElement()) {
+        if (typeof doc.exitFullscreen === 'function') {
+          Promise.resolve(doc.exitFullscreen()).catch(() => {});
+        } else if (typeof doc.webkitExitFullscreen === 'function') {
+          Promise.resolve(doc.webkitExitFullscreen()).catch(() => {});
+        }
+      } else if (typeof el.requestFullscreen === 'function') {
+        Promise.resolve(el.requestFullscreen()).catch(() => {});
+      } else if (typeof el.webkitRequestFullscreen === 'function') {
+        Promise.resolve(el.webkitRequestFullscreen()).catch(() => {});
+      }
+    } catch {
+      // Ignore fullscreen denial on restricted browser contexts
     }
   }, []);
 
-  // Track native Fullscreen state and fade ALL chrome after 2s idle
+  // Track native Fullscreen state (standard + WebKit Safari) and fade ALL chrome after 2s idle
   useEffect(() => {
     const resetIdleTimer = () => {
       setChromeIdleHidden(false);
@@ -101,7 +158,7 @@ export function App() {
         window.clearTimeout(idleTimerRef.current);
         idleTimerRef.current = null;
       }
-      if (document.fullscreenElement) {
+      if (getFullscreenElement()) {
         idleTimerRef.current = window.setTimeout(() => {
           setChromeIdleHidden(true);
         }, FULLSCREEN_IDLE_MS);
@@ -109,24 +166,26 @@ export function App() {
     };
 
     const handleFullscreenChange = () => {
-      const fs = Boolean(document.fullscreenElement);
+      const fs = Boolean(getFullscreenElement());
       setIsFullscreen(fs);
       resetIdleTimer();
     };
 
     const handlePointerMove = () => {
-      if (document.fullscreenElement) {
+      if (getFullscreenElement()) {
         resetIdleTimer();
       }
     };
 
     document.addEventListener('fullscreenchange', handleFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
     window.addEventListener('mousemove', handlePointerMove, { passive: true });
     window.addEventListener('mousedown', handlePointerMove, { passive: true });
     window.addEventListener('touchstart', handlePointerMove, { passive: true });
 
     return () => {
       document.removeEventListener('fullscreenchange', handleFullscreenChange);
+      document.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
       window.removeEventListener('mousemove', handlePointerMove);
       window.removeEventListener('mousedown', handlePointerMove);
       window.removeEventListener('touchstart', handlePointerMove);
@@ -136,41 +195,52 @@ export function App() {
     };
   }, []);
 
-  // Global keyboard shortcuts (disabled while typing inside form inputs)
+  // Unified global keyboard shortcuts (Safari + Chrome safe: matches e.key AND e.code, never blocked by buttons)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
-      const target = e.target as HTMLElement | null;
-      const tag = target?.tagName?.toLowerCase();
-      if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
+      if (isTextEntryElement(document.activeElement) || isTextEntryElement(e.target)) {
         return;
       }
 
       const key = e.key;
-      const mappedGesture = GESTURE_HOTKEYS[key];
+      const lower = key.toLowerCase();
+      const code = e.code;
+
+      if (key === 'Escape' || code === 'Escape') {
+        if (pickerOpen) {
+          setPickerOpen(false);
+        } else if (sonarOpen) {
+          setSonarOpen(false);
+        } else if (devOpen) {
+          setDevOpen(false);
+        }
+        return;
+      }
+
+      const mappedGesture = GESTURE_HOTKEYS[key] ?? DIGIT_CODE_TO_GESTURE[code];
       if (mappedGesture) {
         e.preventDefault();
         ping.setGesture(mappedGesture);
         return;
       }
 
-      const lower = key.toLowerCase();
-      if (key === '0') {
+      if (key === '0' || code === 'Digit0' || code === 'Numpad0') {
         e.preventDefault();
         ping.toggleAbsentSeated();
-      } else if (lower === 'c') {
+      } else if (lower === 'c' || code === 'KeyC') {
         e.preventDefault();
         ping.startCalibration();
-      } else if (lower === 'd') {
+      } else if (lower === 'd' || code === 'KeyD') {
         e.preventDefault();
         setSonarOpen((prev) => !prev);
-      } else if (lower === 't') {
+      } else if (lower === 't' || code === 'KeyT') {
         e.preventDefault();
         cycleTheme();
-      } else if (lower === 'f') {
+      } else if (lower === 'f' || code === 'KeyF') {
         e.preventDefault();
         toggleFullscreen();
-      } else if (lower === 'h') {
+      } else if (lower === 'h' || code === 'KeyH') {
         e.preventDefault();
         setDevOpen((prev) => !prev);
       }
@@ -178,18 +248,22 @@ export function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [cycleTheme, ping, toggleFullscreen]);
+  }, [cycleTheme, devOpen, pickerOpen, ping, sonarOpen, toggleFullscreen]);
 
   const statusColor = telemetry.calibrating
     ? tokens.statusCalibrating
-    : telemetry.connected
-      ? tokens.statusLive
-      : tokens.statusSim;
+    : ping.simOverride
+      ? tokens.statusSim
+      : telemetry.connected
+        ? tokens.statusLive
+        : tokens.statusSim;
   const statusLabel = telemetry.calibrating
     ? 'Calibrating'
-    : telemetry.connected
-      ? 'Live WebSocket'
-      : 'Simulator';
+    : ping.simOverride
+      ? 'Sim Override'
+      : telemetry.connected
+        ? 'Live WebSocket'
+        : 'Simulator';
 
   const hudHidden = isFullscreen && chromeIdleHidden;
 
@@ -351,6 +425,7 @@ export function App() {
         onReconnect={ping.reconnect}
         onSetEnvironmentMode={ping.setEnvironmentMode}
         onSetClassifierMode={ping.setClassifierMode}
+        onAdaptGestureShot={ping.adaptGestureShot}
         onResetAdaptation={ping.resetAdaptation}
       />
 
@@ -359,6 +434,9 @@ export function App() {
         open={devOpen && !hudHidden}
         onClose={() => setDevOpen(false)}
         telemetry={telemetry}
+        wsConnected={ping.wsConnected}
+        simOverride={ping.simOverride}
+        onToggleSimOverride={() => ping.setSimOverride(!ping.simOverride)}
         onSelectGesture={ping.setGesture}
         onSelectPresence={ping.setPresence}
         onChangeHandDepth={ping.setHandDepth}

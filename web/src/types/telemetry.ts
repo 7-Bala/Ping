@@ -40,6 +40,16 @@ export const PING_GESTURES: readonly PingGesture[] = [
   'swipe',
 ] as const;
 
+export const ADAPTABLE_GESTURES: readonly PingGesture[] = [
+  'wave',
+  'push',
+  'pull',
+  'hold',
+  'double_tap',
+  'orbit',
+  'swipe',
+] as const;
+
 export const PRESENCE_STATES: readonly PresenceState[] = [
   'absent',
   'approaching',

@@ -1,7 +1,8 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ProofBuffers } from '../hooks/usePingStream';
 import type { ThemeTokens } from '../theme/palettes';
 import {
+  ADAPTABLE_GESTURES,
   CLASSIFIER_MODES,
   ENV_MODES,
   GESTURE_LABELS,
@@ -9,6 +10,7 @@ import {
   PROMINENCE_THRESHOLDS,
   type ClassifierMode,
   type EnvironmentMode,
+  type PingGesture,
   type PingTelemetry,
 } from '../types/telemetry';
 import { SONAR_BINS } from '../utils/telemetrySim';
@@ -23,6 +25,7 @@ interface SonarProofDrawerProps {
   onReconnect: () => void;
   onSetEnvironmentMode: (mode: EnvironmentMode) => void;
   onSetClassifierMode: (mode: ClassifierMode) => void;
+  onAdaptGestureShot: (gesture: PingGesture) => void;
   onResetAdaptation: () => void;
 }
 
@@ -53,8 +56,10 @@ export function SonarProofDrawer({
   onReconnect,
   onSetEnvironmentMode,
   onSetClassifierMode,
+  onAdaptGestureShot,
   onResetAdaptation,
 }: SonarProofDrawerProps) {
+  const [adaptGesture, setAdaptGesture] = useState<PingGesture>('wave');
   const heatmapRef = useRef<HTMLCanvasElement>(null);
   const breathCanvasRef = useRef<HTMLCanvasElement>(null);
   const isLightRef = useRef(tokens.isLight);
@@ -281,6 +286,33 @@ export function SonarProofDrawer({
               Reset
             </button>
           )}
+        </div>
+        <div className="adapt-shot-row">
+          <select
+            className="adapt-select"
+            aria-label="Adapt gesture"
+            value={adaptGesture}
+            onChange={(e) => setAdaptGesture(e.target.value as PingGesture)}
+          >
+            {ADAPTABLE_GESTURES.map((g) => (
+              <option key={g} value={g}>
+                {GESTURE_LABELS[g]}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="adapt-shot-btn"
+            disabled={telemetry.connected && (telemetry.classifierMode !== 'onnx' || !telemetry.onnxAvailable)}
+            title={
+              telemetry.connected && telemetry.classifierMode !== 'onnx'
+                ? 'Switch to PingNet ONNX to capture a live Stage-2 shot'
+                : `Capture 1-shot prototype for ${GESTURE_LABELS[adaptGesture]}`
+            }
+            onClick={() => onAdaptGestureShot(adaptGesture)}
+          >
+            Capture Shot
+          </button>
         </div>
       </section>
 

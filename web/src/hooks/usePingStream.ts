@@ -183,6 +183,9 @@ export interface PingStreamController {
   calibrationDonePulseRef: React.MutableRefObject<number>;
   wsUrl: string | null;
   connected: boolean;
+  wsConnected: boolean;
+  simOverride: boolean;
+  setSimOverride: (enabled: boolean) => void;
   setGesture: (gesture: PingGesture) => void;
   setPresence: (presence: PresenceState) => void;
   toggleAbsentSeated: () => void;
@@ -190,6 +193,7 @@ export interface PingStreamController {
   setBreathingBpm: (bpm: number) => void;
   setEnvironmentMode: (mode: EnvironmentMode) => void;
   setClassifierMode: (mode: ClassifierMode) => void;
+  adaptGestureShot: (gesture: PingGesture) => void;
   resetAdaptation: () => void;
   startCalibration: () => void;
   reconnect: () => void;
@@ -200,6 +204,16 @@ export function usePingStream(): PingStreamController {
   const wsRef = useRef<WebSocket | null>(null);
   const wsConfigRef = useRef(resolveWsUrl());
   const connectedRef = useRef(false);
+  const simOverrideRef = useRef(false);
+  const [wsConnected, setWsConnected] = useState(false);
+  const [simOverride, setSimOverrideState] = useState(false);
+  const liveMetaRef = useRef({
+    environmentMode: 'auto' as EnvironmentMode,
+    activeEnvironment: 'balanced' as EnvironmentName,
+    classifierMode: 'dsp' as ClassifierMode,
+    onnxAvailable: false,
+    adaptedShotCount: 0,
+  });
   const reconnectAttemptsRef = useRef(0);
   const reconnectTimerRef = useRef<number | null>(null);
   const liveLatencySamplesRef = useRef<number[]>([]);
@@ -268,15 +282,29 @@ export function usePingStream(): PingStreamController {
 
     socket.onopen = () => {
       connectedRef.current = true;
+      setWsConnected(true);
       reconnectAttemptsRef.current = 0;
-      telemetryRef.current = { ...telemetryRef.current, connected: true };
-      setTelemetry(telemetryRef.current);
+      if (!simOverrideRef.current) {
+        telemetryRef.current = { ...telemetryRef.current, connected: true };
+        setTelemetry(telemetryRef.current);
+      }
     };
 
     socket.onmessage = (event) => {
       if (typeof event.data !== 'string') return;
       const next = parseIncomingTelemetry(event.data, telemetryRef.current);
       if (!next) return;
+      liveMetaRef.current = {
+        environmentMode: next.environmentMode,
+        activeEnvironment: next.activeEnvironment,
+        classifierMode: next.classifierMode,
+        onnxAvailable: next.onnxAvailable,
+        adaptedShotCount: next.adaptedShotCount,
+      };
+      if (simOverrideRef.current) {
+        // Keep backend state synced cleanly while paused for local gesture simulation
+        return;
+      }
       if (prevCalibratingRef.current && !next.calibrating && next.calibrationProgress >= 0.99) {
         calibrationDonePulseRef.current += 1;
       }
@@ -296,6 +324,7 @@ export function usePingStream(): PingStreamController {
 
     socket.onclose = () => {
       connectedRef.current = false;
+      setWsConnected(false);
       wsRef.current = null;
       if (telemetryRef.current.connected) {
         telemetryRef.current = { ...telemetryRef.current, connected: false };
@@ -357,19 +386,32 @@ export function usePingStream(): PingStreamController {
       const dt = Math.max(0, Math.min(0.05, (now - lastTime) / 1000));
       lastTime = now;
 
-      if (!connectedRef.current) {
+      if (!connectedRef.current || simOverrideRef.current) {
         const snap = simRef.current.step(dt);
+        const merged: PingTelemetry = simOverrideRef.current
+          ? {
+              ...snap.telemetry,
+              connected: connectedRef.current,
+              onnxAvailable: liveMetaRef.current.onnxAvailable,
+              classifierMode: connectedRef.current
+                ? liveMetaRef.current.classifierMode
+                : snap.telemetry.classifierMode,
+              adaptedShotCount: connectedRef.current
+                ? liveMetaRef.current.adaptedShotCount
+                : snap.telemetry.adaptedShotCount,
+            }
+          : snap.telemetry;
         if (snap.calibrationJustCompleted) {
           calibrationDonePulseRef.current += 1;
-          telemetryRef.current = snap.telemetry;
-          setTelemetry(snap.telemetry);
+          telemetryRef.current = merged;
+          setTelemetry(merged);
         }
-        prevCalibratingRef.current = snap.telemetry.calibrating;
-        telemetryRef.current = snap.telemetry;
+        prevCalibratingRef.current = merged.calibrating;
+        telemetryRef.current = merged;
 
         if (now - lastProofSampleMsRef.current >= 40) {
           lastProofSampleMsRef.current = now;
-          pushProofSample(snap.telemetry, snap.p95LatencyMs);
+          pushProofSample(merged, snap.p95LatencyMs);
         }
       }
 
@@ -399,15 +441,52 @@ export function usePingStream(): PingStreamController {
   }, []);
 
   const publishNow = useCallback(() => {
-    const next = simRef.current.getState();
+    const raw = simRef.current.getState();
+    const next: PingTelemetry = simOverrideRef.current
+      ? {
+          ...raw,
+          connected: connectedRef.current,
+          onnxAvailable: liveMetaRef.current.onnxAvailable,
+          classifierMode: connectedRef.current
+            ? liveMetaRef.current.classifierMode
+            : raw.classifierMode,
+          adaptedShotCount: connectedRef.current
+            ? liveMetaRef.current.adaptedShotCount
+            : raw.adaptedShotCount,
+        }
+      : raw;
     telemetryRef.current = next;
     setTelemetry(next);
   }, []);
 
+  const setSimOverride = useCallback(
+    (enabled: boolean) => {
+      simOverrideRef.current = enabled;
+      setSimOverrideState(enabled);
+      if (enabled) {
+        publishNow();
+      } else if (connectedRef.current) {
+        telemetryRef.current = {
+          ...telemetryRef.current,
+          ...liveMetaRef.current,
+          connected: true,
+        };
+        setTelemetry(telemetryRef.current);
+      } else {
+        publishNow();
+      }
+    },
+    [publishNow],
+  );
+
   const setGesture = useCallback(
     (gesture: PingGesture) => {
       simRef.current.setGesture(gesture);
-      if (!connectedRef.current) publishNow();
+      if (connectedRef.current && !simOverrideRef.current) {
+        simOverrideRef.current = true;
+        setSimOverrideState(true);
+      }
+      publishNow();
     },
     [publishNow],
   );
@@ -415,20 +494,28 @@ export function usePingStream(): PingStreamController {
   const setPresence = useCallback(
     (presence: PresenceState) => {
       simRef.current.setPresence(presence);
-      if (!connectedRef.current) publishNow();
+      if (connectedRef.current && !simOverrideRef.current) {
+        simOverrideRef.current = true;
+        setSimOverrideState(true);
+      }
+      publishNow();
     },
     [publishNow],
   );
 
   const toggleAbsentSeated = useCallback(() => {
     simRef.current.toggleAbsentSeated();
-    if (!connectedRef.current) publishNow();
+    if (connectedRef.current && !simOverrideRef.current) {
+      simOverrideRef.current = true;
+      setSimOverrideState(true);
+    }
+    publishNow();
   }, [publishNow]);
 
   const setHandDepth = useCallback(
     (cm: number | null) => {
       simRef.current.setHandDepth(cm);
-      if (!connectedRef.current) publishNow();
+      if (!connectedRef.current || simOverrideRef.current) publishNow();
     },
     [publishNow],
   );
@@ -436,7 +523,7 @@ export function usePingStream(): PingStreamController {
   const setBreathingBpm = useCallback(
     (bpm: number) => {
       simRef.current.setBreathingBpm(bpm);
-      if (!connectedRef.current) publishNow();
+      if (!connectedRef.current || simOverrideRef.current) publishNow();
     },
     [publishNow],
   );
@@ -449,12 +536,17 @@ export function usePingStream(): PingStreamController {
     if (!sent) {
       simRef.current.startCalibration();
       publishNow();
+    } else if (simOverrideRef.current) {
+      // Resume live view so the user watches real room calibration progress
+      simOverrideRef.current = false;
+      setSimOverrideState(false);
     }
   }, [publishNow, sendCommand]);
 
   const setEnvironmentMode = useCallback(
     (mode: EnvironmentMode) => {
       simRef.current.setEnvironmentMode(mode);
+      liveMetaRef.current.environmentMode = mode;
       const sent = sendCommand({ type: 'set_environment', mode });
       if (!sent) {
         publishNow();
@@ -468,8 +560,9 @@ export function usePingStream(): PingStreamController {
 
   const setClassifierMode = useCallback(
     (mode: ClassifierMode) => {
-      if (mode === 'onnx' && !telemetryRef.current.onnxAvailable) return;
+      if (mode === 'onnx' && !telemetryRef.current.onnxAvailable && !liveMetaRef.current.onnxAvailable) return;
       simRef.current.setClassifierMode(mode);
+      liveMetaRef.current.classifierMode = mode;
       const sent = sendCommand({ type: 'set_classifier', mode });
       if (!sent) {
         publishNow();
@@ -481,8 +574,25 @@ export function usePingStream(): PingStreamController {
     [publishNow, sendCommand],
   );
 
+  const adaptGestureShot = useCallback(
+    (gesture: PingGesture) => {
+      const sent = sendCommand({ type: 'adapt_gesture_shot', gesture });
+      if (!sent) {
+        simRef.current.adaptGestureShot();
+        publishNow();
+      } else {
+        const nextCount = liveMetaRef.current.adaptedShotCount + 1;
+        liveMetaRef.current.adaptedShotCount = nextCount;
+        telemetryRef.current = { ...telemetryRef.current, adaptedShotCount: nextCount };
+        setTelemetry(telemetryRef.current);
+      }
+    },
+    [publishNow, sendCommand],
+  );
+
   const resetAdaptation = useCallback(() => {
     simRef.current.resetAdaptation();
+    liveMetaRef.current.adaptedShotCount = 0;
     const sent = sendCommand({ type: 'reset_adaptation' });
     if (!sent) {
       publishNow();
@@ -508,6 +618,9 @@ export function usePingStream(): PingStreamController {
     calibrationDonePulseRef,
     wsUrl: wsConfigRef.current.url,
     connected: telemetry.connected,
+    wsConnected,
+    simOverride,
+    setSimOverride,
     setGesture,
     setPresence,
     toggleAbsentSeated,
@@ -515,6 +628,7 @@ export function usePingStream(): PingStreamController {
     setBreathingBpm,
     setEnvironmentMode,
     setClassifierMode,
+    adaptGestureShot,
     resetAdaptation,
     startCalibration,
     reconnect,

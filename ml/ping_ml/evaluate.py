@@ -16,14 +16,26 @@ import torch
 from sklearn.metrics import confusion_matrix, f1_score
 
 from . import PING_GESTURES
-from .adapt import AdaBNAdapter, PrototypeHeadAdapter, RoomNormCalibrator, TentAdapter
+from .adapt import AdaBNAdapter, PrototypeHeadAdapter, RoomNormCalibrator, TentAdapter, save_adaptation_bundle
 from .baselines import DSPBaselineEvaluator, LightGBMBaseline
 from .features import GESTURE_TO_IDX
 from .pingnet import count_parameters, export_onnx, select_device
-from .splits import loro_splits, louo_splits, within_room_split
+from .splits import loro_splits, louo_splits, stratified_kfold_splits, within_room_split
 from .train import infer_outputs, load_dataset_arrays, train_pingnet
 
 IDLE_IDX = GESTURE_TO_IDX["idle"]
+
+
+def _idle_fpr(y_true: np.ndarray, y_pred: np.ndarray, mask: np.ndarray | None = None) -> float:
+    m = (y_true == IDLE_IDX) if mask is None else ((y_true == IDLE_IDX) & mask)
+    if not np.any(m):
+        return 0.0
+    return float(100.0 * np.mean(y_pred[m] != IDLE_IDX))
+
+
+def _per_class_f1(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
+    vals = f1_score(y_true, y_pred, labels=list(range(len(PING_GESTURES))), average=None, zero_division=0)
+    return {g: round(float(vals[i]), 4) for i, g in enumerate(PING_GESTURES)}
 
 
 def _loud_idle_fpr(y_true: np.ndarray, y_pred: np.ndarray, envs: np.ndarray) -> float:
@@ -181,6 +193,358 @@ def _render_charts(
     plt.close(fig)
 
 
+def _render_single_room_charts(
+    results: list[dict[str, Any]],
+    cm_true: np.ndarray,
+    cm_pred: np.ndarray,
+    latencies_ms: list[float],
+    reports_dir: Path,
+    room_name: str,
+    n_clips: int,
+) -> None:
+    """Renders 3 crisp, flat Swiss-minimal charts for single-room real-data 5-Fold CV."""
+    plt.rcParams.update({
+        "font.family": "sans-serif",
+        "font.sans-serif": ["SF Pro Display", "Helvetica Neue", "DejaVu Sans"],
+        "axes.edgecolor": "#D1D5DB",
+        "axes.linewidth": 0.8,
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "figure.facecolor": "#FFFFFF",
+        "axes.facecolor": "#FFFFFF",
+        "text.color": "#111827",
+        "axes.labelcolor": "#374151",
+        "xtick.color": "#374151",
+        "ytick.color": "#374151",
+    })
+
+    short_map = {
+        "DSP Kinematic Baseline (Phase 2.6)": "DSP Baseline\n(Phase 2.6)",
+        "LightGBM Tabular Baseline": "LightGBM\nTabular",
+        "PingNet (Real-Trained)": "PingNet\n(Raw Logits)",
+        "PingNet + Prototypes (Real-Trained)": "PingNet +\nPrototypes",
+    }
+    labels = [short_map.get(r["method"], r["method"]) for r in results]
+    f1_vals = [r["cv_macro_f1"] * 100.0 for r in results]
+    hn_vals = [r["hard_neg_fpr_pct"] for r in results]
+
+    fig, ax = plt.subplots(figsize=(8.6, 4.6), dpi=220)
+    x = np.arange(len(results))
+    w = 0.36
+    colors_f1 = ["#9CA3AF", "#6B7280", "#3B82F6", "#2563EB"][: len(results)]
+    b1 = ax.bar(x - w / 2, f1_vals, width=w, color=colors_f1, label="5-Fold CV Macro-F1 (%)")
+    b2 = ax.bar(x + w / 2, hn_vals, width=w, color="#DC2626", alpha=0.82, label="Hard-Neg Idle FPR (%) ↓")
+
+    for bar in b1:
+        h = bar.get_height()
+        ax.text(bar.get_x() + bar.get_width() / 2, h + 1.4, f"{h:.1f}%", ha="center", va="bottom", fontsize=7.8, fontweight="semibold")
+    for bar in b2:
+        h = bar.get_height()
+        ax.text(bar.get_x() + bar.get_width() / 2, h + 1.4, f"{h:.1f}%", ha="center", va="bottom", fontsize=7.5, color="#991B1B")
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, fontsize=8.8)
+    ax.set_ylim(0, 114)
+    ax.set_ylabel("Percentage (%)", fontsize=9.5)
+    ax.set_title(
+        f"Ping Phase 5 — Real MacBook Air Data ({n_clips} clips, {room_name}, 5-Fold Stratified CV)",
+        fontsize=11.0,
+        fontweight="semibold",
+        pad=12,
+    )
+    ax.yaxis.grid(True, color="#E5E7EB", linewidth=0.6)
+    ax.set_axisbelow(True)
+    ax.legend(frameon=False, loc="upper left", fontsize=8.5, ncol=2)
+    fig.tight_layout()
+    fig.savefig(reports_dir / "cross_room_ablation.png", dpi=220)
+    plt.close(fig)
+
+    # 2. Confusion Matrix (Real OOF predictions)
+    cm = confusion_matrix(cm_true, cm_pred, labels=list(range(len(PING_GESTURES))), normalize="true") * 100.0
+    fig, ax = plt.subplots(figsize=(6.8, 5.8), dpi=220)
+    im = ax.imshow(cm, cmap="Blues", vmin=0, vmax=100, aspect="equal")
+    pretty = [g.replace("_", " ").title() for g in PING_GESTURES]
+    ax.set_xticks(range(len(pretty)))
+    ax.set_yticks(range(len(pretty)))
+    ax.set_xticklabels(pretty, rotation=32, ha="right", fontsize=8.5)
+    ax.set_yticklabels(pretty, fontsize=8.5)
+    for i in range(cm.shape[0]):
+        for j in range(cm.shape[1]):
+            v = cm[i, j]
+            if v >= 0.5 or i == j:
+                ax.text(
+                    j,
+                    i,
+                    f"{v:.0f}",
+                    ha="center",
+                    va="center",
+                    fontsize=7.8,
+                    color="#FFFFFF" if v >= 55 else "#111827",
+                )
+    ax.set_xlabel("Predicted Gesture", fontsize=9.5)
+    ax.set_ylabel("True Gesture", fontsize=9.5)
+    ax.set_title("Real MacBook Air 8×8 Confusion Matrix — PingNet (5-Fold CV, %)", fontsize=10.5, fontweight="semibold", pad=12)
+    cbar = fig.colorbar(im, ax=ax, fraction=0.042, pad=0.03)
+    cbar.outline.set_visible(False)
+    cbar.ax.tick_params(labelsize=8)
+    fig.tight_layout()
+    fig.savefig(reports_dir / "confusion_matrix.png", dpi=220)
+    plt.close(fig)
+
+    # 3. ONNX CPU Latency CDF
+    lats = np.sort(np.asarray(latencies_ms, dtype=np.float64))
+    cdf = np.linspace(0.0, 100.0, lats.size)
+    p50 = float(np.percentile(lats, 50))
+    p95 = float(np.percentile(lats, 95))
+    fig, ax = plt.subplots(figsize=(6.8, 4.1), dpi=220)
+    ax.plot(lats, cdf, color="#111827", linewidth=1.9, label="ONNX Runtime CPU")
+    ax.axvline(p50, color="#2563EB", linestyle="--", linewidth=1.1, label=f"p50 = {p50:.2f} ms")
+    ax.axvline(p95, color="#DC2626", linestyle="--", linewidth=1.1, label=f"p95 = {p95:.2f} ms")
+    ax.axvline(5.0, color="#9CA3AF", linestyle=":", linewidth=1.1, label="Budget (5 ms)")
+    ax.set_xlabel("Inference Latency per 1.6 s Window (ms)", fontsize=9.5)
+    ax.set_ylabel("Cumulative Share (%)", fontsize=9.5)
+    ax.set_title("PingNet (Real-Trained) ONNX CPU Latency CDF", fontsize=11, fontweight="semibold", pad=10)
+    ax.set_ylim(0, 102)
+    ax.set_xlim(0, max(6.0, float(lats[-1]) * 1.15))
+    ax.grid(True, color="#E5E7EB", linewidth=0.6)
+    ax.set_axisbelow(True)
+    ax.legend(frameon=False, loc="lower right", fontsize=8.5)
+    fig.tight_layout()
+    fig.savefig(reports_dir / "latency_cdf.png", dpi=220)
+    plt.close(fig)
+
+
+def _run_single_room_real_evaluation(
+    manifest: Any,
+    x_all: np.ndarray,
+    y_all: np.ndarray,
+    d_all: np.ndarray,
+    data_dir: Path,
+    art: Path,
+    rep: Path,
+    dev: torch.device,
+    pretrained_doppler: str | Path | None,
+    epochs: int,
+    seed: int,
+    latency_runs: int,
+) -> dict[str, Any]:
+    rooms = sorted(manifest["room"].astype(str).unique().tolist())
+    users = sorted(manifest["user"].astype(str).unique().tolist())
+    sublabels = manifest["sublabel"].astype(str).to_numpy() if "sublabel" in manifest.columns else manifest["label"].astype(str).to_numpy()
+    hn_mask = sublabels == "hard_negative"
+    has_depth_gt = bool(np.any(np.isfinite(d_all) & (d_all >= 10.0)))
+    abs_paths = [data_dir / str(p) for p in manifest["path"].astype(str)]
+
+    cv_splits = stratified_kfold_splits(manifest, n_splits=5, val_frac=0.16, seed=seed, stratify_col="sublabel")
+    real_aug: dict[str, float | int] = {
+        "max_time_shift": 2,
+        "gain_tilt_range": 0.08,
+        "noise_std": 0.012,
+        "spec_mask_prob": 0.15,
+    }
+    hn_mult = np.where(hn_mask, 2.0, 1.0).astype(np.float64)
+
+    # 1. DSP Kinematic Baseline (Phase 2.6)
+    print(f"[1/4] Evaluating Phase 2.6 DSP Baseline on {len(manifest)} real clips...")
+    dsp = DSPBaselineEvaluator()
+    dsp_preds, dsp_depths = dsp.predict_batch(abs_paths)
+
+    # 2. LightGBM Tabular Baseline (5-Fold OOF)
+    print("[2/4] Running LightGBM 5-Fold Stratified CV...")
+    lgb_oof = np.zeros_like(y_all)
+    for s in cv_splits:
+        m = LightGBMBaseline(random_state=seed).fit(x_all[s.train_idx], y_all[s.train_idx])
+        lgb_oof[s.test_idx] = m.predict(x_all[s.test_idx])
+
+    # 3. PingNet 5-Fold Stratified CV (OOF raw + Phase 4 blended prototype/ridge head)
+    print(f"[3/4] Running PingNet 5-Fold Stratified CV on {dev} (epochs={epochs})...")
+    pn_raw_oof = np.zeros_like(y_all)
+    pn_proto_oof = np.zeros_like(y_all)
+    fold_raw_f1s: list[float] = []
+    fold_proto_f1s: list[float] = []
+    fold_temps: list[float] = []
+
+    for fi, s in enumerate(cv_splits):
+        fm, fscaler, _ = train_pingnet(
+            x_all[s.train_idx],
+            y_all[s.train_idx],
+            d_all[s.train_idx],
+            x_all[s.val_idx],
+            y_all[s.val_idx],
+            d_all[s.val_idx],
+            epochs=epochs,
+            batch_size=16,
+            lr=3.0e-3,
+            weight_decay=1.5e-2,
+            patience=30,
+            label_smoothing=0.05,
+            depth_weight=0.04 if has_depth_gt else 0.0,
+            pretrained_doppler=pretrained_doppler,
+            device=dev,
+            seed=seed + 100 + fi,
+            verbose=False,
+            aug_kwargs=real_aug,
+            sample_weight_mult=hn_mult[s.train_idx],
+            idle_fp_penalty=0.55,
+        )
+        fold_temps.append(fscaler.temperature)
+        tr_lo, tr_emb, _ = infer_outputs(fm, x_all[s.train_idx], dev)
+        te_lo, te_emb, _ = infer_outputs(fm, x_all[s.test_idx], dev)
+        raw_pred = np.argmax(te_lo, axis=1)
+        pn_raw_oof[s.test_idx] = raw_pred
+
+        # Exact Phase 4 inference blend: temperature-scaled logits + cosine protos + Ridge
+        pa = PrototypeHeadAdapter().fit(tr_emb, y_all[s.train_idx])
+        scaled_te = te_lo / max(0.45, fscaler.temperature)
+        blended_lo = pa.predict_logits(te_emb, base_logits=scaled_te)
+        proto_pred = np.argmax(blended_lo, axis=1)
+        pn_proto_oof[s.test_idx] = proto_pred
+
+        f1_raw = float(f1_score(y_all[s.test_idx], raw_pred, average="macro", zero_division=0))
+        f1_pro = float(f1_score(y_all[s.test_idx], proto_pred, average="macro", zero_division=0))
+        fold_raw_f1s.append(f1_raw)
+        fold_proto_f1s.append(f1_pro)
+        print(f"  Fold {fi + 1}/{len(cv_splits)} | Raw F1={f1_raw*100:.1f}% | +Protos F1={f1_pro*100:.1f}% | T={fscaler.temperature:.3f}")
+
+    # 4. Train final deployed PingNet artifact on 85/15 stratified split over all real clips
+    print(f"[4/4] Training final deployment PingNet & exporting ONNX + prototypes bundle on {dev}...")
+    # Stratified 85/15 train/val directly across all real clips for deployment (metrics stay strictly 5-Fold OOF!)
+    from .splits import _stratified_split
+    strata = sublabels if int(np.min(np.unique(sublabels, return_counts=True)[1])) >= 2 else manifest["label"].astype(str).to_numpy()
+    rng_dep = np.random.default_rng(seed)
+    dep_train, dep_val = _stratified_split(np.arange(len(manifest), dtype=np.int64), strata, 0.15, rng_dep)
+    assert set(dep_train.tolist()).isdisjoint(set(dep_val.tolist()))
+
+    # Use median CV temperature / mild floor so deployed logits stay cleanly calibrated
+    dep_model, dep_scaler, dep_val_f1 = train_pingnet(
+        x_all[dep_train],
+        y_all[dep_train],
+        d_all[dep_train],
+        x_all[dep_val],
+        y_all[dep_val],
+        d_all[dep_val],
+        epochs=epochs,
+        batch_size=16,
+        lr=3.0e-3,
+        weight_decay=1.5e-2,
+        patience=32,
+        label_smoothing=0.05,
+        depth_weight=0.04 if has_depth_gt else 0.0,
+        pretrained_doppler=pretrained_doppler,
+        device=dev,
+        seed=seed,
+        verbose=True,
+        aug_kwargs=real_aug,
+        sample_weight_mult=hn_mult[dep_train],
+        idle_fp_penalty=0.55,
+    )
+    params = count_parameters(dep_model)
+    torch.save({"state_dict": dep_model.state_dict(), "temperature": dep_scaler.temperature, "params": params}, art / "pingnet.pt")
+
+    # Fit deployed Option B prototype + Ridge bundle on ALL real clips' embeddings BEFORE CPU ONNX export
+    _, all_emb, dep_depths = infer_outputs(dep_model, x_all, dev)
+    onnx_path = art / "pingnet.onnx"
+    max_diff = export_onnx(dep_model, onnx_path, verify_parity=True)
+    latencies_ms = measure_onnx_latency(onnx_path, x_all[:8], runs=latency_runs)
+    p50_ms = float(np.percentile(latencies_ms, 50))
+    p95_ms = float(np.percentile(latencies_ms, 95))
+
+    pa_all = PrototypeHeadAdapter().fit(all_emb, y_all)
+    c_mean = x_all.mean(axis=(0, 2, 3), keepdims=True).astype(np.float32)
+    c_std = np.maximum(x_all.std(axis=(0, 2, 3), keepdims=True), 0.15).astype(np.float32)
+    save_adaptation_bundle(
+        art / "prototypes.npz",
+        prototypes=pa_all.prototypes if pa_all.prototypes is not None else np.zeros((len(PING_GESTURES), 128), dtype=np.float32),
+        temperature=float(max(0.45, dep_scaler.temperature)),
+        channel_mean=c_mean,
+        channel_std=c_std,
+        ridge_coef=pa_all.ridge.coef_ if pa_all.ridge is not None else None,
+        ridge_intercept=pa_all.ridge.intercept_ if pa_all.ridge is not None else None,
+    )
+
+    def _row(method: str, oof_pred: np.ndarray, p95_val: float, depths_arr: np.ndarray | None = None) -> dict[str, Any]:
+        d_mae = _depth_mae(d_all, depths_arr) if (has_depth_gt and depths_arr is not None) else float("nan")
+        return {
+            "method": method,
+            "cv_macro_f1": round(float(f1_score(y_all, oof_pred, average="macro", zero_division=0)), 4),
+            "within_room_f1": round(float(f1_score(y_all, oof_pred, average="macro", zero_division=0)), 4),
+            "louo_f1": None,
+            "loro_f1": None,
+            "per_class_f1": _per_class_f1(y_all, oof_pred),
+            "idle_fpr_pct": round(_idle_fpr(y_all, oof_pred), 2),
+            "hard_neg_fpr_pct": round(_idle_fpr(y_all, oof_pred, mask=hn_mask) if np.any(hn_mask) else 0.0, 2),
+            "depth_mae_cm": round(d_mae, 2) if np.isfinite(d_mae) else None,
+            "onnx_p95_ms": round(p95_val, 3),
+        }
+
+    results = [
+        _row("DSP Kinematic Baseline (Phase 2.6)", dsp_preds, 0.0, dsp_depths),
+        _row("LightGBM Tabular Baseline", lgb_oof, 0.0, None),
+        _row("PingNet (Real-Trained)", pn_raw_oof, p95_ms, dep_depths if has_depth_gt else None),
+        _row("PingNet + Prototypes (Real-Trained)", pn_proto_oof, p95_ms, dep_depths if has_depth_gt else None),
+    ]
+
+    payload: dict[str, Any] = {
+        "mode": "real_single_room_5fold_cv",
+        "device": str(dev),
+        "dataset_clips": int(len(manifest)),
+        "hard_negative_clips": int(np.sum(hn_mask)),
+        "rooms": rooms,
+        "users": users,
+        "louo_status": "Pending User 2" if len(users) < 2 else "Computed",
+        "loro_status": "Pending Room 2" if len(rooms) < 2 else "Computed",
+        "depth_mae_status": "Computed" if has_depth_gt else "N/A (real unmeasured)",
+        "params": params,
+        "deploy_val_f1": round(dep_val_f1, 4),
+        "deploy_temperature": round(float(dep_scaler.temperature), 4),
+        "cv_fold_raw_f1s": [round(v, 4) for v in fold_raw_f1s],
+        "cv_fold_proto_f1s": [round(v, 4) for v in fold_proto_f1s],
+        "onnx_max_abs_diff": max_diff,
+        "onnx_p50_ms": round(p50_ms, 3),
+        "onnx_p95_ms": round(p95_ms, 3),
+        "results": results,
+    }
+    (rep / "ablation_results.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    # Select best PingNet variant for confusion matrix
+    best_oof = pn_proto_oof if results[3]["cv_macro_f1"] >= results[2]["cv_macro_f1"] else pn_raw_oof
+    best_pc = results[3]["per_class_f1"] if results[3]["cv_macro_f1"] >= results[2]["cv_macro_f1"] else results[2]["per_class_f1"]
+
+    depth_note = "N/A (real unmeasured)" if not has_depth_gt else "Measured (cm)"
+    lines = [
+        "# Ping Phase 5 — Real MacBook Air Evaluation Table",
+        "",
+        f"- **Dataset:** `{len(manifest)}` real clips (`{', '.join(rooms)}`, user `{', '.join(users)}`, `{int(np.sum(hn_mask))}` hard negatives under `idle`)",
+        f"- **Model:** `PingNet` (`{params:,}` params, ONNX parity `max_abs_diff = {max_diff:.2e}`, deployed `T = {dep_scaler.temperature:.3f}`)",
+        f"- **Protocol:** Leakage-free **5-Fold Stratified CV** (stratified by `sublabel` so `hard_negative` is balanced across folds)",
+        f"- **Cross-Room / Cross-User:** LORO = `Pending Room 2` · LOUO = `Pending User 2` · Depth MAE = `{depth_note}`",
+        f"- **ONNX CPU Latency ({dev}):** `p50 = {p50_ms:.2f} ms`, `p95 = {p95_ms:.2f} ms`",
+        "",
+        "| Method | 5-Fold CV Macro-F1 | Idle FPR (All) | Hard-Neg Idle FPR | LORO | Depth MAE | ONNX p95 |",
+        "| --- | ---: | ---: | ---: | :---: | :---: | ---: |",
+    ]
+    for r in results:
+        d_str = f"{r['depth_mae_cm']:.2f} cm" if r["depth_mae_cm"] is not None else "N/A (real unmeasured)"
+        lat_str = f"{r['onnx_p95_ms']:.2f} ms" if r["onnx_p95_ms"] > 0 else "—"
+        lines.append(
+            f"| {r['method']} | {r['cv_macro_f1']*100:.1f}% | {r['idle_fpr_pct']:.1f}% | "
+            f"{r['hard_neg_fpr_pct']:.1f}% | Pending Room 2 | {d_str} | {lat_str} |"
+        )
+    lines.extend([
+        "",
+        "### Per-Class Real Macro-F1 (PingNet Best OOF)",
+        "",
+        "| Gesture | " + " | ".join(g.replace("_", " ").title() for g in PING_GESTURES) + " |",
+        "| --- | " + " | ".join("---:" for _ in PING_GESTURES) + " |",
+        "| F1 | " + " | ".join(f"{best_pc[g]*100:.1f}%" for g in PING_GESTURES) + " |",
+    ])
+    (rep / "ablation_table.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    _render_single_room_charts(results, y_all, best_oof, latencies_ms, rep, rooms[0], len(manifest))
+    print("\n" + "\n".join(lines))
+    return payload
+
+
 def run_evaluation(
     data_dir: str | Path = "ml/data_synthetic",
     artifacts_dir: str | Path = "ml/artifacts",
@@ -201,6 +565,22 @@ def run_evaluation(
     envs = manifest["active_environment"].astype(str).to_numpy()
     rooms = manifest["room"].astype(str).to_numpy()
     root = Path(data_dir)
+    if len(np.unique(rooms)) < 2:
+        return _run_single_room_real_evaluation(
+            manifest=manifest,
+            x_all=x_all,
+            y_all=y_all,
+            d_all=d_all,
+            data_dir=root,
+            art=art,
+            rep=rep,
+            dev=dev,
+            pretrained_doppler=pretrained_doppler,
+            epochs=max(epochs, 75),
+            seed=seed,
+            latency_runs=latency_runs,
+        )
+
     abs_paths = [root / str(p) for p in manifest["path"].astype(str)]
 
     w_split = within_room_split(manifest, seed=seed)

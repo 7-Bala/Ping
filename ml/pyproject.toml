@@ -1,8 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "ping-ml"
 version = "0.1.0"
-description = "Phase 3 Stereo CW-Doppler + FMCW PingNet training, Colab GPU pipeline, and 5-second room adaptation."
+description = "Phase 3/5 Stereo CW-Doppler + FMCW PingNet training, Colab GPU pipeline, and 5-second room adaptation."
 requires-python = ">=3.11"
+
+[tool.setuptools.packages.find]
+include = ["ping_ml*"]
 
 [tool.pytest.ini_options]
 pythonpath = [".", "../backend"]

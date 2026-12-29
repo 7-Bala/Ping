@@ -66,6 +66,10 @@ export class PingSimulator {
     this.adaptedShotCount = 0;
   }
 
+  adaptGestureShot(): void {
+    this.adaptedShotCount += 1;
+  }
+
   setEnvironmentMode(mode: EnvironmentMode): void {
     this.environmentMode = mode;
     if (mode !== 'auto') {

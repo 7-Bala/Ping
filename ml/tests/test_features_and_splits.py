@@ -16,7 +16,7 @@ from ping_ml.features import (
     extract_tabular_features,
     mix_48k_noise_and_reprocess,
 )
-from ping_ml.splits import assert_disjoint_split, loro_splits, louo_splits, within_room_split
+from ping_ml.splits import assert_disjoint_split, loro_splits, louo_splits, stratified_kfold_splits, within_room_split
 
 
 def _make_manifest() -> pd.DataFrame:
@@ -98,3 +98,34 @@ def test_splits_are_strictly_leakage_free() -> None:
         assert train_rooms.isdisjoint(test_rooms)
         assert sup_rooms == test_rooms
         assert set(f.support_idx.tolist()).isdisjoint(set(f.test_idx.tolist()))
+
+
+def test_single_room_single_user_kfold_and_empty_loro_louo() -> None:
+    rows = []
+    idx = 0
+    for sublabel, label in [
+        ("idle", "idle"),
+        ("hard_negative", "idle"),
+        ("wave", "wave"),
+        ("push", "push"),
+    ]:
+        for rep in range(10):
+            rows.append({
+                "path": f"clips/{idx:04d}.npz",
+                "label": label,
+                "sublabel": sublabel,
+                "room": "room_loud",
+                "user": "bala",
+                "rep": rep,
+            })
+            idx += 1
+    df = pd.DataFrame(rows)
+    assert loro_splits(df) == []
+    assert louo_splits(df) == []
+    folds = stratified_kfold_splits(df, n_splits=5, stratify_col="sublabel", seed=42)
+    assert len(folds) == 5
+    covered = []
+    for f in folds:
+        assert_disjoint_split(df, f)
+        covered.extend(f.test_idx.tolist())
+    assert sorted(covered) == list(range(len(df)))

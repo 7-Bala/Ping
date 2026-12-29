@@ -1,3 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ping-backend"
+version = "0.4.0"
+description = "Ping Hybrid Stereo CW-Doppler + FMCW ultrasonic sonar FastAPI backend."
+requires-python = ">=3.11"
+
+[tool.setuptools.packages.find]
+include = ["ping_backend*"]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]

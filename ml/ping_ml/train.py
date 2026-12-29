@@ -30,18 +30,20 @@ class SonarTensorDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor]
         depths: np.ndarray,
         augment: bool = False,
         seed: int = 42,
+        aug_kwargs: dict[str, float | int] | None = None,
     ) -> None:
         self.x = np.asarray(x, dtype=np.float32)
         self.y = np.asarray(y, dtype=np.int64)
         self.depths = np.asarray(depths, dtype=np.float32)
         self.augment = augment
         self.rng = np.random.default_rng(seed)
+        self.aug_kwargs: dict[str, float | int] = aug_kwargs or {}
 
     def __len__(self) -> int:
         return self.x.shape[0]
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        xi = augment_tensor(self.x[idx], self.rng) if self.augment else self.x[idx]
+        xi = augment_tensor(self.x[idx], self.rng, **self.aug_kwargs) if self.augment else self.x[idx]  # type: ignore[arg-type]
         return (
             torch.from_numpy(xi.copy()),
             torch.tensor(self.y[idx], dtype=torch.long),
@@ -116,6 +118,9 @@ def train_pingnet(
     device: torch.device | None = None,
     seed: int = 42,
     verbose: bool = True,
+    aug_kwargs: dict[str, float | int] | None = None,
+    sample_weight_mult: np.ndarray | None = None,
+    idle_fp_penalty: float = 0.0,
 ) -> tuple[PingNet, TemperatureScaler, float]:
     """Trains `PingNet` with class-balanced sampling, cosine LR, and early stopping on val macro-F1."""
     torch.manual_seed(seed)
@@ -126,25 +131,29 @@ def train_pingnet(
     if pretrained_doppler is not None and Path(pretrained_doppler).is_file():
         model.load_pretrained_doppler_encoder(pretrained_doppler)
 
-    # Class-balanced sampler
+    # Class-balanced sampler (optionally boosted on hard-negative idle clips)
     counts = np.bincount(y_train, minlength=len(PING_GESTURES)).astype(np.float64)
     inv_w = np.where(counts > 0, 1.0 / np.maximum(counts, 1.0), 0.0)
     sample_weights = inv_w[y_train]
+    if sample_weight_mult is not None and sample_weight_mult.shape[0] == y_train.shape[0]:
+        sample_weights = sample_weights * np.asarray(sample_weight_mult, dtype=np.float64)
     sampler = WeightedRandomSampler(
         weights=torch.from_numpy(sample_weights).double(),
         num_samples=len(y_train),
         replacement=True,
     )
 
-    train_ds = SonarTensorDataset(x_train, y_train, d_train, augment=True, seed=seed)
+    train_ds = SonarTensorDataset(x_train, y_train, d_train, augment=True, seed=seed, aug_kwargs=aug_kwargs)
     train_loader = DataLoader(train_ds, batch_size=batch_size, sampler=sampler)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs), eta_min=lr * 0.05)
 
     best_f1 = -1.0
+    best_val_loss = float("inf")
     best_state = copy.deepcopy(model.state_dict())
     bad_epochs = 0
+    idle_idx = GESTURE_TO_IDX["idle"]
 
     for epoch in range(1, epochs + 1):
         model.train()
@@ -161,7 +170,16 @@ def train_pingnet(
                 d_loss = F.smooth_l1_loss(depth_pred[valid_d] / 10.0, db[valid_d] / 10.0)
             else:
                 d_loss = torch.zeros((), device=dev)
-            loss = ce + depth_weight * d_loss
+            if idle_fp_penalty > 0.0:
+                idle_mask = yb == idle_idx
+                if torch.any(idle_mask):
+                    probs_idle = torch.softmax(logits[idle_mask], dim=1)
+                    fp_loss = (1.0 - probs_idle[:, idle_idx]).mean()
+                else:
+                    fp_loss = torch.zeros((), device=dev)
+            else:
+                fp_loss = torch.zeros((), device=dev)
+            loss = ce + depth_weight * d_loss + idle_fp_penalty * fp_loss
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             optimizer.step()
@@ -171,9 +189,12 @@ def train_pingnet(
         val_logits, _, _ = infer_outputs(model, x_val, dev)
         val_pred = np.argmax(val_logits, axis=1)
         val_f1 = float(f1_score(y_val, val_pred, average="macro", zero_division=0))
+        val_loss = float(F.cross_entropy(torch.from_numpy(val_logits), torch.from_numpy(y_val)).item())
 
-        if val_f1 > best_f1 + 1e-4:
+        improved = (val_f1 > best_f1 + 1e-4) or (abs(val_f1 - best_f1) <= 1e-4 and val_loss < best_val_loss - 1e-4)
+        if improved:
             best_f1 = val_f1
+            best_val_loss = val_loss
             best_state = copy.deepcopy(model.state_dict())
             bad_epochs = 0
         else:
@@ -181,7 +202,7 @@ def train_pingnet(
 
         if verbose and (epoch == 1 or epoch % 5 == 0 or bad_epochs == 0):
             avg_l = total_loss / max(1, len(train_loader))
-            print(f"  epoch {epoch:02d}/{epochs} | loss={avg_l:.4f} | val_f1={val_f1:.4f} | best={best_f1:.4f}")
+            print(f"  epoch {epoch:02d}/{epochs} | loss={avg_l:.4f} | val_f1={val_f1:.4f} | val_loss={val_loss:.4f} | best={best_f1:.4f}")
 
         if bad_epochs >= patience:
             break

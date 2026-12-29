@@ -11,6 +11,9 @@ interface DevSimulatorBarProps {
   open: boolean;
   onClose: () => void;
   telemetry: PingTelemetry;
+  wsConnected: boolean;
+  simOverride: boolean;
+  onToggleSimOverride: () => void;
   onSelectGesture: (gesture: PingGesture) => void;
   onSelectPresence: (presence: PresenceState) => void;
   onChangeHandDepth: (cm: number | null) => void;
@@ -26,6 +29,9 @@ export function DevSimulatorBar({
   open,
   onClose,
   telemetry,
+  wsConnected,
+  simOverride,
+  onToggleSimOverride,
   onSelectGesture,
   onSelectPresence,
   onChangeHandDepth,
@@ -40,7 +46,22 @@ export function DevSimulatorBar({
     <section className="dev-sim-bar" aria-label="Developer Simulator Controls">
       <div className="dev-sim-head">
         <span className="dev-sim-title">Simulator</span>
-        <span className="dev-sim-hint">1–8 Gestures · 0 Sleep · C Calibrate · H Close</span>
+        {wsConnected && (
+          <button
+            type="button"
+            className={`dev-chip sim-mode-btn ${simOverride ? 'is-active' : ''}`}
+            onClick={onToggleSimOverride}
+            title={
+              simOverride
+                ? 'Resume live ultrasonic sonar stream'
+                : 'Pause live WebSocket frames to test keyboard gestures locally'
+            }
+            aria-pressed={simOverride}
+          >
+            {simOverride ? 'Sim Override' : 'Live Sonar'}
+          </button>
+        )}
+        <span className="dev-sim-hint">1–8 Gestures · 0 Sleep · C Calibrate · Esc Close</span>
         <button
           type="button"
           className="flat-icon-btn"
