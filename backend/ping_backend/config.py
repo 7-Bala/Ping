@@ -1,4 +1,4 @@
-"""Configuration parameters and adaptive environment profiles for Ping FMCW sonar."""
+"""Configuration parameters and adaptive environment profiles for Ping Hybrid Stereo CW-Doppler + FMCW."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ class EnvironmentProfile:
     name: EnvironmentName
     peak_z_thresh: float
     prominence_thresh: float
+    doppler_ratio_thresh: float
     active_bin_ratio_max: float
     min_confirm_frames: int
     min_confidence: float
@@ -37,6 +38,7 @@ ENVIRONMENT_PROFILES: dict[EnvironmentName, EnvironmentProfile] = {
         name="quiet",
         peak_z_thresh=4.5,
         prominence_thresh=2.4,
+        doppler_ratio_thresh=3.2,
         active_bin_ratio_max=0.50,
         min_confirm_frames=3,
         min_confidence=0.62,
@@ -50,6 +52,7 @@ ENVIRONMENT_PROFILES: dict[EnvironmentName, EnvironmentProfile] = {
         name="balanced",
         peak_z_thresh=6.0,
         prominence_thresh=3.0,
+        doppler_ratio_thresh=4.2,
         active_bin_ratio_max=0.50,
         min_confirm_frames=3,
         min_confidence=0.72,
@@ -63,6 +66,7 @@ ENVIRONMENT_PROFILES: dict[EnvironmentName, EnvironmentProfile] = {
         name="loud",
         peak_z_thresh=8.0,
         prominence_thresh=3.8,
+        doppler_ratio_thresh=5.5,
         active_bin_ratio_max=0.45,
         min_confirm_frames=4,
         min_confidence=0.80,
@@ -77,36 +81,54 @@ ENVIRONMENT_PROFILES: dict[EnvironmentName, EnvironmentProfile] = {
 
 @dataclass(slots=True)
 class SonarConfig:
-    """Verified hardware sweet-spot parameters measured on MacBook Air M4."""
+    """Verified MacBook Air M4 Hybrid Stereo CW-Doppler + FMCW acoustic parameters."""
 
     fs: int = 48_000
-    f_start: float = 18_000.0
-    f_end: float = 20_000.0
-    chirp_dur: float = 0.04  # 40 ms chirp -> 25 FPS
-    min_cm: float = 10.0
-    max_cm: float = 90.0
-    tx_gain: float = 0.72  # capped <= 0.85 to avoid speaker harmonics
+    chirp_dur: float = 0.04  # 40 ms block -> 1920 samples, 25 FPS
+
+    # Orthogonal 3-band stereo transmit signal (exact integer cycles for CW tones!)
+    f_left: float = 17_600.0  # 17600 * 0.04 = 704.0 exact cycles (phase-continuous)
+    f_right: float = 18_400.0  # 18400 * 0.04 = 736.0 exact cycles (phase-continuous)
+    cw_amp: float = 0.52
+    f_start: float = 18_950.0  # Shared FMCW range chirp (300 Hz guard above Right Doppler)
+    f_end: float = 20_150.0
+    fmcw_amp: float = 0.24
     tukey_alpha: float = 0.10
 
+    min_cm: float = 10.0
+    max_cm: float = 90.0
+    tx_gain: float = 0.72  # Base scaling reference; max per-channel amplitude capped <= 0.90
+
+    # Stereo CW baseband I/Q demodulator
+    cw_lpf_hz: float = 240.0
+    cw_lpf_order: int = 6
+    cw_decim: int = 48  # 48000 / 48 = 1000 Hz -> 40 complex samples per 40 ms frame
+    cw_fft_len: int = 256  # 256 ms window -> 3.91 Hz/bin (~3.7 cm/s resolution)
+    cw_carrier_hz: float = 12.0
+    cw_doppler_min_hz: float = 18.0
+    cw_doppler_max_hz: float = 220.0
+    cw_spec_bins: int = 32  # Compact -160..+160 Hz slice saved on SonarFrame for Phase 3
+    cw_spec_max_hz: float = 160.0
+
     # Continuous stateful Butterworth SOS bandpass pre-filters
-    bandpass_low_hz: float = 17_700.0
+    bandpass_low_hz: float = 18_800.0
     bandpass_high_hz: float = 20_300.0
     bandpass_order: int = 8
 
-    # Guard-band acoustic ambient noise monitor (speech/room energy below chirp)
+    # Guard-band acoustic ambient noise monitor (speech/room energy below CW tones)
     guard_low_hz: float = 13_500.0
-    guard_high_hz: float = 16_000.0
-    guard_order: int = 6
+    guard_high_hz: float = 15_800.0
+    guard_order: int = 8
     ambient_window_sec: float = 2.5
     env_switch_hysteresis_sec: float = 2.0
 
-    # Ambient guard_rms thresholds (linear float32 RMS in 13.5–16 kHz band)
+    # Ambient guard_rms thresholds (linear float32 RMS in 13.5–15.8 kHz band)
     loud_guard_rms_thresh: float = 0.012
     quiet_guard_rms_thresh: float = 0.0022
     loud_sigma_thresh: float = 0.045
     quiet_sigma_thresh: float = 0.014
 
-    fast_bg_alpha: float = 0.06  # Moving hand echoes (MTI)
+    fast_bg_alpha: float = 0.06  # Moving hand FMCW echoes (MTI)
     slow_bg_alpha: float = 0.004  # Slow 0.1–0.5 Hz chest displacement
 
     warmup_frames: int = 20
@@ -144,6 +166,10 @@ class SonarConfig:
     @property
     def fps(self) -> float:
         return 1.0 / self.chirp_dur
+
+    @property
+    def baseband_fs(self) -> float:
+        return self.fs / float(self.cw_decim)
 
     @property
     def bandwidth_hz(self) -> float:

@@ -5,7 +5,10 @@
 ## Architecture
 
 - **`web/`** — Full-bleed React 19 + TypeScript + Vite stage featuring Microsoft Animated Fluent Emojis (vendored locally for 100% offline use), Apple Memoji studio radial gradients, spring-physics micro-choreography, and a hidden Raw Sonar Proof Drawer (`D`) + Dev Simulator (`H`).
-- **`backend/`** — Python 3.13 + FastAPI + WebSocket (`ws://localhost:8000/ws/ping`) running 48 kHz full-duplex **18–20 kHz FMCW** acoustic sonar (40 ms chirp, 25 FPS), dual-timescale complex MTI clutter subtraction, Stage-1 live room calibration, **NeuroKit2** contactless respiration tracking, and a pluggable gesture classifier (`BaseGestureClassifier` → `DSPKinematicClassifier`).
+- **`backend/`** — Python 3.13 + FastAPI + WebSocket (`ws://localhost:8000/ws/ping`) running a **Hybrid Stereo CW-Doppler + FMCW** acoustic engine at `48 kHz` (`40 ms` / `25 FPS`):
+  - **Left speaker CW tone (`17.6 kHz`, exact 704 cycles/block)** and **Right speaker CW tone (`18.4 kHz`, exact 736 cycles/block)** — phase-continuous, unwindowed, 6× cleaner motion separation, unambiguous signed velocity, and Left-vs-Right lateral sensing for `swipe` and `orbit`.
+  - **Shared FMCW range chirp (`18.95–20.15 kHz`)** — absolute `10–90 cm` depth, static `hold` detection, and 64-bin `sonarRow` waterfall.
+  - **Guard-band noise monitor (`13.5–15.8 kHz`)** — stateful Butterworth SOS filtering, broadband clap blanking, adaptive `quiet` / `balanced` / `loud` environment modes, and **NeuroKit2** CW + FMCW contactless breathing fusion.
 - **`ml/`** — Reserved for Phase 3 (`PingNet` ONNX drop-in classifier).
 
 ## macOS Audio Setup (Critical)

@@ -1,4 +1,4 @@
-"""FastAPI + WebSocket streaming server connecting Ping's noise-immune sonar DSP to `web/`."""
+"""FastAPI + WebSocket streaming server for Ping Hybrid Stereo CW-Doppler + FMCW sonar."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from .classifier import BaseGestureClassifier, DSPKinematicClassifier, KinematicSample
-from .config import ENV_MODES, EnvironmentMode, SonarConfig
+from .config import ENV_MODES, SonarConfig
 from .respiration import RespirationEstimator
 from .schemas import PING_GESTURES, HealthResponse, PingTelemetry
 from .sonar_engine import SonarEngine
@@ -139,6 +139,14 @@ class PingPipelineRuntime:
                 noiseGated=frame.noise_gated,
             )
 
+        # Energy-weighted stereo signed Doppler velocity
+        el_tot = frame.e_l_pos + frame.e_l_neg
+        er_tot = frame.e_r_pos + frame.e_r_neg
+        if el_tot + er_tot > 1e-9:
+            dop_vel = (el_tot * frame.vel_l_cms + er_tot * frame.vel_r_cms) / (el_tot + er_tot)
+        else:
+            dop_vel = 0.0
+
         slow_mag = abs(frame.z_slow)
         track = self.tracker.update(
             frame.fast_energy_z,
@@ -147,6 +155,8 @@ class PingPipelineRuntime:
             fast_mag=frame.fast_mag,
             profile=frame.profile,
             noise_gated=frame.noise_gated,
+            doppler_ratio=frame.doppler_ratio,
+            doppler_vel_cms=dop_vel,
         )
         present = track.presence_state in ("approaching", "seated")
 
@@ -156,6 +166,7 @@ class PingPipelineRuntime:
             present=present,
             gross_motion_z=99.0 if frame.noise_gated else frame.gross_motion_z,
             calibrating=frame.calibrating,
+            cw_slow=frame.cw_r_slow,
         )
 
         cls = self.classifier.update(
@@ -169,6 +180,17 @@ class PingPipelineRuntime:
                 calibrating=frame.calibrating,
                 hand_locked=track.hand_locked,
                 noise_gated=frame.noise_gated,
+                e_l_pos=frame.e_l_pos,
+                e_l_neg=frame.e_l_neg,
+                e_r_pos=frame.e_r_pos,
+                e_r_neg=frame.e_r_neg,
+                vel_l_cms=frame.vel_l_cms,
+                vel_r_cms=frame.vel_r_cms,
+                lr_balance=frame.lr_balance,
+                doppler_ratio_l=frame.doppler_ratio_l,
+                doppler_ratio_r=frame.doppler_ratio_r,
+                doppler_ratio=frame.doppler_ratio,
+                fmcw_locked=track.fmcw_locked,
             ),
             profile=frame.profile,
         )
@@ -241,7 +263,6 @@ def create_app(
     cfg: SonarConfig | None = None,
     classifier: BaseGestureClassifier | None = None,
 ) -> FastAPI:
-    """Creates a configured FastAPI app owning a single shared `PingPipelineRuntime`."""
     config = cfg or SonarConfig()
     runtime = PingPipelineRuntime(config, classifier=classifier)
 
@@ -253,7 +274,11 @@ def create_app(
         finally:
             await runtime.stop()
 
-    app = FastAPI(title="Ping Ultrasonic Sonar Backend", version="0.2.5", lifespan=lifespan)
+    app = FastAPI(
+        title="Ping Hybrid Stereo CW-Doppler + FMCW Backend",
+        version="0.2.6",
+        lifespan=lifespan,
+    )
     app.state.runtime = runtime
 
     app.add_middleware(
@@ -279,6 +304,9 @@ def create_app(
             activeClients=runtime.active_clients,
             environmentMode=runtime.engine.environment_mode,
             activeEnvironment=runtime.engine.active_environment,
+            leftSnrDb=runtime.engine.left_snr_db,
+            rightSnrDb=runtime.engine.right_snr_db,
+            stereoMode=runtime.engine.stereo_mode,
         )
 
     @app.websocket("/ws/ping")

@@ -82,3 +82,6 @@ class HealthResponse(BaseModel):
     activeClients: int
     environmentMode: EnvironmentMode = "auto"
     activeEnvironment: EnvironmentName = "balanced"
+    leftSnrDb: float = 0.0
+    rightSnrDb: float = 0.0
+    stereoMode: bool = False
