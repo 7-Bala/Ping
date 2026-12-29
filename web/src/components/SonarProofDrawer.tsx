@@ -1,0 +1,254 @@
+import { useEffect, useRef } from 'react';
+import type { ProofBuffers } from '../hooks/usePingStream';
+import type { ThemeTokens } from '../theme/palettes';
+import { GESTURE_LABELS, PING_GESTURES, type PingTelemetry } from '../types/telemetry';
+import { SONAR_BINS } from '../utils/telemetrySim';
+
+interface SonarProofDrawerProps {
+  open: boolean;
+  onClose: () => void;
+  telemetry: PingTelemetry;
+  proofRef: React.MutableRefObject<ProofBuffers>;
+  tokens: ThemeTokens;
+  wsUrl: string | null;
+  onReconnect: () => void;
+}
+
+/**
+ * Hidden Raw Sonar Proof Drawer (toggled via `D`, closed by default).
+ * Renders a 25 FPS monochromatic Range-Time heatmap, live breathing trace,
+ * 8-class confidence bars, and p95 latency readout.
+ */
+export function SonarProofDrawer({
+  open,
+  onClose,
+  telemetry,
+  proofRef,
+  tokens,
+  wsUrl,
+  onReconnect,
+}: SonarProofDrawerProps) {
+  const heatmapRef = useRef<HTMLCanvasElement>(null);
+  const breathCanvasRef = useRef<HTMLCanvasElement>(null);
+  const isLightRef = useRef(tokens.isLight);
+  isLightRef.current = tokens.isLight;
+
+  useEffect(() => {
+    if (!open) return;
+
+    let rafId = 0;
+    let lastDraw = 0;
+
+    const render = (now: number) => {
+      if (now - lastDraw >= 40) {
+        lastDraw = now;
+        const light = isLightRef.current;
+
+        // 1. Range-Time Heatmap Canvas (monochromatic tonal scale)
+        const hCanvas = heatmapRef.current;
+        if (hCanvas) {
+          const ctx = hCanvas.getContext('2d');
+          if (ctx) {
+            const w = hCanvas.width;
+            const h = hCanvas.height;
+            ctx.fillStyle = light ? '#F0EEE9' : '#14161B';
+            ctx.fillRect(0, 0, w, h);
+
+            const rows = proofRef.current.sonarRows;
+            if (rows.length > 0) {
+              const colW = w / Math.max(1, rows.length);
+              const binH = h / SONAR_BINS;
+              for (let c = 0; c < rows.length; c++) {
+                const row = rows[c];
+                if (!row) continue;
+                const x = Math.floor(c * colW);
+                const cw = Math.ceil(colW) + 0.5;
+                for (let b = 0; b < SONAR_BINS; b++) {
+                  const v = Math.max(0, Math.min(1, row[b] ?? 0));
+                  if (v < 0.04) continue;
+                  const y = Math.floor(b * binH);
+                  const bh = Math.ceil(binH) + 0.5;
+                  if (light) {
+                    const shade = Math.round(238 - v * 210);
+                    ctx.fillStyle = `rgb(${shade}, ${shade}, ${Math.min(255, shade + 2)})`;
+                  } else {
+                    const shade = Math.round(30 + v * 214);
+                    ctx.fillStyle = `rgb(${shade}, ${shade}, ${Math.min(255, shade + 4)})`;
+                  }
+                  ctx.fillRect(x, y, cw, bh);
+                }
+              }
+            }
+
+            ctx.strokeStyle = light ? 'rgba(29,29,31,0.10)' : 'rgba(255,255,255,0.12)';
+            ctx.lineWidth = 1;
+            for (const frac of [0.25, 0.5, 0.75]) {
+              const y = Math.round(h * frac) + 0.5;
+              ctx.beginPath();
+              ctx.moveTo(0, y);
+              ctx.lineTo(w, y);
+              ctx.stroke();
+            }
+          }
+        }
+
+        // 2. Breathing Waveform Trace Canvas
+        const bCanvas = breathCanvasRef.current;
+        if (bCanvas) {
+          const ctx = bCanvas.getContext('2d');
+          if (ctx) {
+            const w = bCanvas.width;
+            const h = bCanvas.height;
+            ctx.clearRect(0, 0, w, h);
+            ctx.fillStyle = light ? '#F0EEE9' : '#14161B';
+            ctx.fillRect(0, 0, w, h);
+
+            ctx.strokeStyle = light ? 'rgba(29,29,31,0.12)' : 'rgba(255,255,255,0.14)';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(0, Math.round(h / 2) + 0.5);
+            ctx.lineTo(w, Math.round(h / 2) + 0.5);
+            ctx.stroke();
+
+            const samples = proofRef.current.breathSamples;
+            if (samples.length > 1) {
+              ctx.strokeStyle = light ? '#1D1D1F' : '#FFFFFF';
+              ctx.lineWidth = 1.5;
+              ctx.lineJoin = 'round';
+              ctx.beginPath();
+              for (let i = 0; i < samples.length; i++) {
+                const x = (i / (samples.length - 1)) * w;
+                const y = h / 2 - (samples[i] ?? 0) * (h * 0.36);
+                if (i === 0) ctx.moveTo(x, y);
+                else ctx.lineTo(x, y);
+              }
+              ctx.stroke();
+            }
+          }
+        }
+      }
+
+      rafId = window.requestAnimationFrame(render);
+    };
+
+    rafId = window.requestAnimationFrame(render);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [open, proofRef]);
+
+  return (
+    <aside
+      className={`sonar-drawer ${open ? 'is-open' : ''}`}
+      aria-label="Raw Sonar Proof Drawer"
+      aria-hidden={!open}
+    >
+      <div className="drawer-header">
+        <div className="drawer-title-group">
+          <span className="drawer-title">Sonar Proof</span>
+          <span className="drawer-meta tabular-nums">
+            {telemetry.connected ? 'Live WS' : 'Simulator'}
+          </span>
+        </div>
+        <button
+          type="button"
+          className="flat-icon-btn"
+          onClick={onClose}
+          title="Close Sonar Proof (D)"
+          aria-label="Close Sonar Proof"
+        >
+          <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+            <path
+              d="M3 3l8 8M11 3l-8 8"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+            />
+          </svg>
+        </button>
+      </div>
+
+      <section className="drawer-section">
+        <div className="section-label-row">
+          <span>Range-Time MTI</span>
+          <span className="tabular-nums">10–90 cm · 25 fps</span>
+        </div>
+        <canvas
+          ref={heatmapRef}
+          width={296}
+          height={148}
+          className="proof-canvas"
+          aria-label="Range-Time ultrasonic heatmap"
+        />
+        <div className="range-axis tabular-nums">
+          <span>10 cm</span>
+          <span>50 cm</span>
+          <span>90 cm</span>
+        </div>
+      </section>
+
+      <section className="drawer-section">
+        <div className="section-label-row">
+          <span>Breathing Phase</span>
+          <span className="tabular-nums">
+            {telemetry.breathingBpm.toFixed(1)} BPM · {telemetry.breathingValid ? 'Lock' : 'Hold'}
+          </span>
+        </div>
+        <canvas
+          ref={breathCanvasRef}
+          width={296}
+          height={64}
+          className="proof-canvas"
+          aria-label="Contactless breathing waveform trace"
+        />
+      </section>
+
+      <section className="drawer-section">
+        <div className="section-label-row">
+          <span>8-Class Confidence</span>
+          <span className="tabular-nums">{Math.round(telemetry.confidence * 100)}%</span>
+        </div>
+        <div className="prob-list">
+          {PING_GESTURES.map((g) => {
+            const p = Math.max(0, Math.min(1, telemetry.classProbabilities[g] ?? 0));
+            const active = telemetry.gesture === g;
+            return (
+              <div key={g} className={`prob-row ${active ? 'is-active' : ''}`}>
+                <span className="prob-name">{GESTURE_LABELS[g]}</span>
+                <div className="prob-track">
+                  <div className="prob-fill" style={{ width: `${(p * 100).toFixed(1)}%` }} />
+                </div>
+                <span className="prob-val tabular-nums">{Math.round(p * 100)}%</span>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      <section className="drawer-section drawer-metrics">
+        <div className="metric-item">
+          <span className="metric-label">Latency</span>
+          <span className="metric-value tabular-nums">{telemetry.latencyMs.toFixed(1)} ms</span>
+        </div>
+        <div className="metric-item">
+          <span className="metric-label">p95</span>
+          <span className="metric-value tabular-nums">{proofRef.current.p95LatencyMs.toFixed(1)} ms</span>
+        </div>
+        <div className="metric-item">
+          <span className="metric-label">Velocity</span>
+          <span className="metric-value tabular-nums">
+            {telemetry.handVelCms >= 0 ? '+' : ''}
+            {telemetry.handVelCms.toFixed(0)} cm/s
+          </span>
+        </div>
+      </section>
+
+      {wsUrl && !telemetry.connected && (
+        <div className="drawer-footer">
+          <span className="drawer-foot-note tabular-nums">Offline · {wsUrl}</span>
+          <button type="button" className="flat-text-btn" onClick={onReconnect}>
+            Reconnect
+          </button>
+        </div>
+      )}
+    </aside>
+  );
+}

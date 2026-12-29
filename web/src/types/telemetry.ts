@@ -1,0 +1,85 @@
+export type PingGesture =
+  | 'idle'
+  | 'wave'
+  | 'push'
+  | 'pull'
+  | 'hold'
+  | 'double_tap'
+  | 'orbit'
+  | 'swipe';
+
+export type PresenceState = 'absent' | 'approaching' | 'seated' | 'leaving';
+
+export const PING_GESTURES: readonly PingGesture[] = [
+  'idle',
+  'wave',
+  'push',
+  'pull',
+  'hold',
+  'double_tap',
+  'orbit',
+  'swipe',
+] as const;
+
+export const PRESENCE_STATES: readonly PresenceState[] = [
+  'absent',
+  'approaching',
+  'seated',
+  'leaving',
+] as const;
+
+export const GESTURE_LABELS: Record<PingGesture, string> = {
+  idle: 'Idle',
+  wave: 'Wave',
+  push: 'Push',
+  pull: 'Pull',
+  hold: 'Hold',
+  double_tap: 'Double Tap',
+  orbit: 'Orbit',
+  swipe: 'Swipe',
+};
+
+export interface PingTelemetry {
+  gesture: PingGesture;
+  confidence: number; // 0..1
+  classProbabilities: Record<PingGesture, number>;
+  presenceState: PresenceState;
+  handCm: number | null; // 10..90 or null
+  handVelCms: number; // signed cm/s (+ approaching, - receding)
+  breathingBpm: number; // 6..30
+  breathingPhase: number; // 0..2*PI continuous phase
+  breathingValid: boolean;
+  calibrating: boolean;
+  calibrationProgress: number; // 0..1
+  latencyMs: number;
+  sonarRow?: number[]; // optional 64-bin live MTI slice for proof drawer
+  connected: boolean;
+}
+
+export type PingCommand =
+  | { type: 'calibrate_room'; durationSec: number }
+  | { type: 'ping' };
+
+export type StageVisualState =
+  | PingGesture
+  | 'absent'
+  | 'calibrating';
+
+export function createUniformProbabilities(
+  active: PingGesture,
+  confidence: number,
+): Record<PingGesture, number> {
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(confidence) ? confidence : 0));
+  const remainder = 1 - clamped;
+  const share = remainder / (PING_GESTURES.length - 1);
+  return {
+    idle: active === 'idle' ? clamped : share,
+    wave: active === 'wave' ? clamped : share,
+    push: active === 'push' ? clamped : share,
+    pull: active === 'pull' ? clamped : share,
+    hold: active === 'hold' ? clamped : share,
+    double_tap: active === 'double_tap' ? clamped : share,
+    orbit: active === 'orbit' ? clamped : share,
+    swipe: active === 'swipe' ? clamped : share,
+  };
+}
