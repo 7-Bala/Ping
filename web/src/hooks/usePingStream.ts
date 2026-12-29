@@ -167,6 +167,14 @@ function parseIncomingTelemetry(raw: string, fallback: PingTelemetry): PingTelem
       typeof parsed.adaptedShotCount === 'number' && Number.isFinite(parsed.adaptedShotCount)
         ? Math.max(0, Math.round(parsed.adaptedShotCount))
         : fallback.adaptedShotCount,
+    alsActive: typeof parsed.alsActive === 'boolean' ? parsed.alsActive : fallback.alsActive,
+    imuActive: typeof parsed.imuActive === 'boolean' ? parsed.imuActive : fallback.imuActive,
+    chassisVeto:
+      typeof parsed.chassisVeto === 'boolean' ? parsed.chassisVeto : fallback.chassisVeto,
+    roomProfileLoaded:
+      typeof parsed.roomProfileLoaded === 'boolean'
+        ? parsed.roomProfileLoaded
+        : fallback.roomProfileLoaded,
   };
 }
 

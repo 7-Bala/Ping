@@ -1,8 +1,9 @@
 {
-  "mode": "real_single_room_5fold_cv",
-  "device": "cuda",
+  "mode": "phase6_real_5fold_cv",
+  "device": "mps",
   "dataset_clips": 135,
   "hard_negative_clips": 15,
+  "aug_factor": 12,
   "rooms": [
     "room_loud"
   ],
@@ -12,33 +13,21 @@
   "louo_status": "Pending User 2",
   "loro_status": "Pending Room 2",
   "depth_mae_status": "N/A (real unmeasured)",
+  "fusion_weights": [
+    0.2498,
+    0.4996,
+    0.1007,
+    0.1499
+  ],
   "params": 60594,
-  "deploy_val_f1": 0.3833,
-  "deploy_temperature": 0.5805,
-  "cv_fold_raw_f1s": [
-    0.3159,
-    0.2122,
-    0.4153,
-    0.2873,
-    0.1635
-  ],
-  "cv_fold_proto_f1s": [
-    0.4036,
-    0.2759,
-    0.5319,
-    0.4832,
-    0.2068
-  ],
-  "onnx_max_abs_diff": 2.384185791015625e-07,
-  "onnx_p50_ms": 0.823,
-  "onnx_p95_ms": 0.996,
+  "onnx_max_abs_diff": 3.814697265625e-06,
+  "hybrid_bundle_bytes": 38861,
+  "hybrid_p50_ms": 2.382,
+  "hybrid_p95_ms": 2.431,
   "results": [
     {
       "method": "DSP Kinematic Baseline (Phase 2.6)",
       "cv_macro_f1": 0.1176,
-      "within_room_f1": 0.1176,
-      "louo_f1": null,
-      "loro_f1": null,
       "per_class_f1": {
         "idle": 0.4839,
         "wave": 0.0952,
@@ -55,20 +44,35 @@
       "onnx_p95_ms": 0.0
     },
     {
-      "method": "LightGBM Tabular Baseline",
-      "cv_macro_f1": 0.5221,
-      "within_room_f1": 0.5221,
-      "louo_f1": null,
-      "loro_f1": null,
+      "method": "LightGBM Kinematic Baseline (72-d)",
+      "cv_macro_f1": 0.4885,
       "per_class_f1": {
-        "idle": 0.8065,
-        "wave": 0.4,
-        "push": 0.4516,
-        "pull": 0.3077,
-        "hold": 0.7333,
-        "double_tap": 0.1429,
-        "orbit": 0.7097,
-        "swipe": 0.625
+        "idle": 0.7619,
+        "wave": 0.3871,
+        "push": 0.5,
+        "pull": 0.2941,
+        "hold": 0.7586,
+        "double_tap": 0.1739,
+        "orbit": 0.4516,
+        "swipe": 0.5806
+      },
+      "idle_fpr_pct": 20.0,
+      "hard_neg_fpr_pct": 20.0,
+      "depth_mae_cm": null,
+      "onnx_p95_ms": 0.0
+    },
+    {
+      "method": "MiniROCKET + Ridge (RobuCIR 12\u00d7)",
+      "cv_macro_f1": 0.4877,
+      "per_class_f1": {
+        "idle": 0.7692,
+        "wave": 0.2424,
+        "push": 0.4828,
+        "pull": 0.32,
+        "hold": 0.8276,
+        "double_tap": 0.2143,
+        "orbit": 0.4828,
+        "swipe": 0.5625
       },
       "idle_fpr_pct": 16.67,
       "hard_neg_fpr_pct": 13.33,
@@ -76,46 +80,40 @@
       "onnx_p95_ms": 0.0
     },
     {
-      "method": "PingNet (Real-Trained)",
-      "cv_macro_f1": 0.3252,
-      "within_room_f1": 0.3252,
-      "louo_f1": null,
-      "loro_f1": null,
+      "method": "PingNet (Pretrained + RobuCIR)",
+      "cv_macro_f1": 0.3219,
       "per_class_f1": {
-        "idle": 0.4643,
-        "wave": 0.25,
-        "push": 0.2286,
-        "pull": 0.359,
-        "hold": 0.5455,
-        "double_tap": 0.0952,
-        "orbit": 0.3333,
-        "swipe": 0.3256
+        "idle": 0.6275,
+        "wave": 0.1765,
+        "push": 0.4444,
+        "pull": 0.3529,
+        "hold": 0.4,
+        "double_tap": 0.1364,
+        "orbit": 0.2308,
+        "swipe": 0.2069
       },
-      "idle_fpr_pct": 56.67,
-      "hard_neg_fpr_pct": 46.67,
+      "idle_fpr_pct": 46.67,
+      "hard_neg_fpr_pct": 60.0,
       "depth_mae_cm": null,
-      "onnx_p95_ms": 0.996
+      "onnx_p95_ms": 2.431
     },
     {
-      "method": "PingNet + Prototypes (Real-Trained)",
-      "cv_macro_f1": 0.4069,
-      "within_room_f1": 0.4069,
-      "louo_f1": null,
-      "loro_f1": null,
+      "method": "PingNet Hybrid (MiniROCKET + PingNet + DTW + Protos)",
+      "cv_macro_f1": 0.5132,
       "per_class_f1": {
-        "idle": 0.6129,
-        "wave": 0.0952,
-        "push": 0.4348,
-        "pull": 0.4375,
-        "hold": 0.5385,
-        "double_tap": 0.2941,
-        "orbit": 0.4516,
-        "swipe": 0.3902
+        "idle": 0.7619,
+        "wave": 0.2424,
+        "push": 0.64,
+        "pull": 0.3571,
+        "hold": 0.8,
+        "double_tap": 0.2759,
+        "orbit": 0.4828,
+        "swipe": 0.5455
       },
-      "idle_fpr_pct": 36.67,
-      "hard_neg_fpr_pct": 26.67,
+      "idle_fpr_pct": 20.0,
+      "hard_neg_fpr_pct": 20.0,
       "depth_mae_cm": null,
-      "onnx_p95_ms": 0.996
+      "onnx_p95_ms": 2.431
     }
   ]
 }

@@ -65,6 +65,12 @@ class PingTelemetry(BaseModel):
     onnxAvailable: bool = False
     adaptedShotCount: int = 0
 
+    # Phase 6 optional MacBook SPU sensor fusion & persistent Viva Room Lock status
+    alsActive: bool = False
+    imuActive: bool = False
+    chassisVeto: bool = False
+    roomProfileLoaded: bool = False
+
     @model_validator(mode="after")
     def _validate_probabilities(self) -> PingTelemetry:
         for g in PING_GESTURES:
@@ -94,3 +100,11 @@ class HealthResponse(BaseModel):
     onnxAvailable: bool = False
     modelPath: str | None = None
     adaptedShotCount: int = 0
+    alsActive: bool = False
+    imuActive: bool = False
+    chassisVeto: bool = False
+    roomProfileLoaded: bool = False
+    hybridAvailable: bool = False
+    spuMode: str = "acoustic_only"
+    leftFreqs: list[float] = Field(default_factory=list)
+    rightFreqs: list[float] = Field(default_factory=list)

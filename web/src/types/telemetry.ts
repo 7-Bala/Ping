@@ -96,6 +96,12 @@ export interface PingTelemetry {
   classifierMode: ClassifierMode;
   onnxAvailable: boolean;
   adaptedShotCount: number;
+
+  // Phase 6 optional MacBook SPU fusion & persistent Viva Room Lock status
+  alsActive: boolean;
+  imuActive: boolean;
+  chassisVeto: boolean;
+  roomProfileLoaded: boolean;
 }
 
 export type PingCommand =

@@ -18,6 +18,7 @@ from .onnx_classifier import PingNetONNXClassifier
 from .respiration import RespirationEstimator
 from .schemas import PING_GESTURES, HealthResponse, PingTelemetry
 from .sonar_engine import SonarEngine
+from .spu_sensors import SPUSensorFusion
 from .tracker import HandAndPresenceTracker
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,7 @@ class PingPipelineRuntime:
         self.engine = SonarEngine(self.cfg)
         self.respiration = RespirationEstimator(self.cfg)
         self.tracker = HandAndPresenceTracker(self.cfg)
+        self.spu = SPUSensorFusion(enable_io=self.cfg.enable_spu)
         self.dsp_classifier = DSPKinematicClassifier()
         if classifier is not None:
             self.onnx_classifier: PingNetONNXClassifier | None = (
@@ -48,6 +50,8 @@ class PingPipelineRuntime:
             self.onnx_classifier = PingNetONNXClassifier(
                 model_path=self.cfg.model_path,
                 proto_path=self.cfg.proto_path,
+                hybrid_bundle_path=self.cfg.hybrid_bundle_path,
+                live_room_profile_path=self.cfg.live_room_profile_path,
             )
             want_onnx = (self.cfg.classifier_mode or "onnx") == "onnx"
             if want_onnx and self.onnx_classifier.available:
@@ -102,6 +106,7 @@ class PingPipelineRuntime:
 
     async def start(self) -> None:
         self._stop_event.clear()
+        self.spu.start()
         self.engine.start()
         self._task = asyncio.create_task(self._run_loop(), name="ping-dsp-loop")
 
@@ -115,6 +120,7 @@ class PingPipelineRuntime:
                 pass
             self._task = None
         self.engine.stop()
+        self.spu.stop()
 
     async def register_client(self, ws: WebSocket) -> None:
         await ws.accept()
@@ -143,6 +149,7 @@ class PingPipelineRuntime:
             except (TypeError, ValueError):
                 dur_f = self.cfg.default_calibration_sec
             self.engine.start_calibration(dur_f)
+            self.spu.reset_calibration()
             self.dsp_classifier.reset()
             if self.onnx_classifier is not None:
                 self.onnx_classifier.reset_pending_state()
@@ -205,6 +212,10 @@ class PingPipelineRuntime:
                 classifierMode=self._classifier_mode,
                 onnxAvailable=self.onnx_available,
                 adaptedShotCount=self.adapted_shot_count,
+                alsActive=False,
+                imuActive=False,
+                chassisVeto=False,
+                roomProfileLoaded=bool(self.onnx_classifier and self.onnx_classifier.room_profile_loaded),
             )
 
         # Keep ONNX rolling 40-frame window warm in all modes for zero-downtime live switching
@@ -247,31 +258,38 @@ class PingPipelineRuntime:
             cw_slow=frame.cw_r_slow,
         )
 
-        cls = self.classifier.update(
-            KinematicSample(
-                timestamp=eff_ts,
-                hand_cm=track.hand_cm,
-                hand_vel_cms=track.hand_vel_cms,
-                energy_z=track.peak_z,
-                spectral_spread=track.spectral_spread,
-                present=present,
-                calibrating=frame.calibrating,
-                hand_locked=track.hand_locked,
-                noise_gated=frame.noise_gated,
-                e_l_pos=frame.e_l_pos,
-                e_l_neg=frame.e_l_neg,
-                e_r_pos=frame.e_r_pos,
-                e_r_neg=frame.e_r_neg,
-                vel_l_cms=frame.vel_l_cms,
-                vel_r_cms=frame.vel_r_cms,
-                lr_balance=frame.lr_balance,
-                doppler_ratio_l=frame.doppler_ratio_l,
-                doppler_ratio_r=frame.doppler_ratio_r,
-                doppler_ratio=frame.doppler_ratio,
-                fmcw_locked=track.fmcw_locked,
-            ),
-            profile=frame.profile,
+        spu_snap = self.spu.snapshot(calibrating=frame.calibrating)
+        sample = KinematicSample(
+            timestamp=eff_ts,
+            hand_cm=track.hand_cm,
+            hand_vel_cms=track.hand_vel_cms,
+            energy_z=track.peak_z,
+            spectral_spread=track.spectral_spread,
+            present=present,
+            calibrating=frame.calibrating,
+            hand_locked=track.hand_locked,
+            noise_gated=frame.noise_gated,
+            e_l_pos=frame.e_l_pos,
+            e_l_neg=frame.e_l_neg,
+            e_r_pos=frame.e_r_pos,
+            e_r_neg=frame.e_r_neg,
+            vel_l_cms=frame.vel_l_cms,
+            vel_r_cms=frame.vel_r_cms,
+            lr_balance=frame.lr_balance,
+            doppler_ratio_l=frame.doppler_ratio_l,
+            doppler_ratio_r=frame.doppler_ratio_r,
+            doppler_ratio=frame.doppler_ratio,
+            fmcw_locked=track.fmcw_locked,
         )
+        if isinstance(self.classifier, PingNetONNXClassifier):
+            cls = self.classifier.update(
+                sample,
+                profile=frame.profile,
+                chassis_veto=spu_snap.chassis_veto,
+                als_hold_assist=spu_snap.als_hold_assist,
+            )
+        else:
+            cls = self.classifier.update(sample, profile=frame.profile)
 
         # Fuse ONNX auxiliary depth estimate when hand is locked and FMCW range peak is weak
         hand_cm = track.hand_cm
@@ -309,6 +327,10 @@ class PingPipelineRuntime:
             classifierMode=self._classifier_mode,
             onnxAvailable=self.onnx_available,
             adaptedShotCount=self.adapted_shot_count,
+            alsActive=spu_snap.als_active,
+            imuActive=spu_snap.imu_active,
+            chassisVeto=spu_snap.chassis_veto,
+            roomProfileLoaded=bool(self.onnx_classifier and self.onnx_classifier.room_profile_loaded),
         )
 
     async def _broadcast(self, text: str) -> None:
@@ -387,6 +409,7 @@ def create_app(
 
     @app.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
+        spu_snap = runtime.spu.snapshot()
         return HealthResponse(
             status="ok",
             mode="mock" if config.mock_audio else "live",
@@ -404,6 +427,14 @@ def create_app(
             onnxAvailable=runtime.onnx_available,
             modelPath=config.model_path if runtime.onnx_available else None,
             adaptedShotCount=runtime.adapted_shot_count,
+            alsActive=spu_snap.als_active,
+            imuActive=spu_snap.imu_active,
+            chassisVeto=spu_snap.chassis_veto,
+            roomProfileLoaded=bool(runtime.onnx_classifier and runtime.onnx_classifier.room_profile_loaded),
+            hybridAvailable=bool(runtime.onnx_classifier and runtime.onnx_classifier.hybrid_available),
+            spuMode=spu_snap.spu_mode,
+            leftFreqs=list(config.f_left_tones),
+            rightFreqs=list(config.f_right_tones),
         )
 
     @app.websocket("/ws/ping")

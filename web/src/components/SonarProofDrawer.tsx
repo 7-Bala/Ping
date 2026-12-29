@@ -37,9 +37,11 @@ const ENV_LABELS: Record<EnvironmentMode, string> = {
 };
 
 const CLASSIFIER_LABELS: Record<ClassifierMode, string> = {
-  onnx: 'PingNet ONNX',
+  onnx: 'PingNet Hybrid',
   dsp: 'DSP Rules',
 };
+
+const VIVA_SHOTS_PER_GESTURE = 2;
 
 /**
  * Hidden Raw Sonar Proof Drawer (toggled via `D`, closed by default).
@@ -60,10 +62,44 @@ export function SonarProofDrawer({
   onResetAdaptation,
 }: SonarProofDrawerProps) {
   const [adaptGesture, setAdaptGesture] = useState<PingGesture>('wave');
+  const [vivaStep, setVivaStep] = useState<number | null>(null);
+  const [vivaPhase, setVivaPhase] = useState<'ready' | 'capture'>('ready');
+  const [vivaDone, setVivaDone] = useState(false);
   const heatmapRef = useRef<HTMLCanvasElement>(null);
   const breathCanvasRef = useRef<HTMLCanvasElement>(null);
   const isLightRef = useRef(tokens.isLight);
   isLightRef.current = tokens.isLight;
+
+  const vivaQueue: readonly { gesture: PingGesture; shot: number }[] = ADAPTABLE_GESTURES.flatMap(
+    (gesture) => Array.from({ length: VIVA_SHOTS_PER_GESTURE }, (_, k) => ({ gesture, shot: k + 1 })),
+  );
+
+  // Guided 30-second Viva Room Lock wizard timer (2s ready -> 1.2s burst -> auto-capture)
+  useEffect(() => {
+    if (vivaStep === null) return;
+    const item = vivaQueue[vivaStep];
+    if (!item) {
+      setVivaStep(null);
+      setVivaDone(true);
+      return;
+    }
+    if (vivaPhase === 'ready') {
+      const t = window.setTimeout(() => setVivaPhase('capture'), 2000);
+      return () => window.clearTimeout(t);
+    }
+    const t = window.setTimeout(() => {
+      onAdaptGestureShot(item.gesture);
+      if (vivaStep + 1 >= vivaQueue.length) {
+        setVivaStep(null);
+        setVivaDone(true);
+      } else {
+        setVivaPhase('ready');
+        setVivaStep(vivaStep + 1);
+      }
+    }, 1200);
+    return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [vivaStep, vivaPhase]);
 
   useEffect(() => {
     if (!open) return;
@@ -249,7 +285,7 @@ export function SonarProofDrawer({
         <div className="section-label-row">
           <span>Classifier</span>
           <span className="tabular-nums">
-            {telemetry.classifierMode === 'onnx' ? 'ONNX Runtime' : 'Kinematic'}
+            {telemetry.classifierMode === 'onnx' ? 'Hybrid ONNX' : 'Kinematic'}
           </span>
         </div>
         <div className="clf-segmented" role="radiogroup" aria-label="Classifier engine">
@@ -278,11 +314,19 @@ export function SonarProofDrawer({
         </div>
         <div className="adapt-status-row tabular-nums">
           <span>
-            Room Norm + Prototypes
+            {telemetry.roomProfileLoaded ? 'Room Locked' : 'Room Norm + Prototypes'}
             {telemetry.adaptedShotCount > 0 ? ` · ${telemetry.adaptedShotCount} live shots` : ''}
           </span>
-          {telemetry.adaptedShotCount > 0 && (
-            <button type="button" className="adapt-reset-link" onClick={onResetAdaptation}>
+          {(telemetry.adaptedShotCount > 0 || telemetry.roomProfileLoaded) && (
+            <button
+              type="button"
+              className="adapt-reset-link"
+              onClick={() => {
+                setVivaDone(false);
+                setVivaStep(null);
+                onResetAdaptation();
+              }}
+            >
               Reset
             </button>
           )}
@@ -306,13 +350,43 @@ export function SonarProofDrawer({
             disabled={telemetry.connected && (telemetry.classifierMode !== 'onnx' || !telemetry.onnxAvailable)}
             title={
               telemetry.connected && telemetry.classifierMode !== 'onnx'
-                ? 'Switch to PingNet ONNX to capture a live Stage-2 shot'
-                : `Capture 1-shot prototype for ${GESTURE_LABELS[adaptGesture]}`
+                ? 'Switch to PingNet Hybrid to capture a live Stage-2 shot'
+                : `Capture 1-shot prototype + DTW trajectory for ${GESTURE_LABELS[adaptGesture]}`
             }
             onClick={() => onAdaptGestureShot(adaptGesture)}
           >
             Capture Shot
           </button>
+        </div>
+        <div className="viva-wizard-box">
+          {vivaStep === null ? (
+            <button
+              type="button"
+              className="viva-lock-btn"
+              disabled={telemetry.connected && (telemetry.classifierMode !== 'onnx' || !telemetry.onnxAvailable)}
+              onClick={() => {
+                setVivaDone(false);
+                setVivaPhase('ready');
+                setVivaStep(0);
+              }}
+            >
+              {vivaDone ? 'Room locked ✓ · Re-run Viva Lock' : 'Viva Room Lock (2 shots/gesture)'}
+            </button>
+          ) : (
+            <div className="viva-active-row tabular-nums">
+              <span className={`viva-prompt ${vivaPhase === 'capture' ? 'is-live' : ''}`}>
+                {vivaPhase === 'ready' ? 'Ready' : 'Perform now'}:{' '}
+                {GESTURE_LABELS[vivaQueue[vivaStep]!.gesture]} ({vivaQueue[vivaStep]!.shot}/{VIVA_SHOTS_PER_GESTURE})
+              </span>
+              <button
+                type="button"
+                className="adapt-reset-link"
+                onClick={() => setVivaStep(null)}
+              >
+                Stop
+              </button>
+            </div>
+          )}
         </div>
       </section>
 
@@ -414,6 +488,18 @@ export function SonarProofDrawer({
           </span>
         </div>
       </section>
+
+      <div className="sensor-status-line tabular-nums">
+        <span>100Hz Multi-Tone</span>
+        <span className="sep">·</span>
+        <span className={telemetry.alsActive ? 'sensor-on' : ''}>
+          ALS: {telemetry.alsActive ? 'On' : 'Off'}
+        </span>
+        <span className="sep">·</span>
+        <span className={telemetry.chassisVeto ? 'sensor-veto' : telemetry.imuActive ? 'sensor-on' : ''}>
+          IMU Veto: {telemetry.chassisVeto ? 'Hold' : telemetry.imuActive ? 'On' : 'Off'}
+        </span>
+      </div>
 
       {wsUrl && !telemetry.connected && (
         <div className="drawer-footer">

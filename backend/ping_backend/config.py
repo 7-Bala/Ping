@@ -20,6 +20,8 @@ CLASSIFIER_MODES: tuple[ClassifierMode, ...] = ("onnx", "dsp")
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MODEL_PATH = str(_REPO_ROOT / "ml" / "artifacts" / "pingnet.onnx")
 DEFAULT_PROTO_PATH = str(_REPO_ROOT / "ml" / "artifacts" / "prototypes.npz")
+DEFAULT_HYBRID_BUNDLE_PATH = str(_REPO_ROOT / "ml" / "artifacts" / "hybrid_bundle.npz")
+DEFAULT_LIVE_ROOM_PROFILE_PATH = str(_REPO_ROOT / "ml" / "artifacts" / "live_room_profile.npz")
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,38 +95,44 @@ class SonarConfig:
     fs: int = 48_000
     chirp_dur: float = 0.04  # 40 ms block -> 1920 samples, 25 FPS
 
-    # Orthogonal 3-band stereo transmit signal (exact integer cycles for CW tones!)
-    f_left: float = 17_600.0  # 17600 * 0.04 = 704.0 exact cycles (phase-continuous)
-    f_right: float = 18_400.0  # 18400 * 0.04 = 736.0 exact cycles (phase-continuous)
-    cw_amp: float = 0.52
-    f_start: float = 18_950.0  # Shared FMCW range chirp (300 Hz guard above Right Doppler)
-    f_end: float = 20_150.0
-    fmcw_amp: float = 0.24
+    # Orthogonal 5-band stereo transmit signal (4 multi-tone CW + FMCW range/breathing assist)
+    # Measured on MacBook Air M4 live idle sweep: replaces noisy 17.6 kHz (dop_mu=0.0594 -> 0.0023!)
+    f_left_tones: tuple[float, float] = (16_800.0, 17_400.0)  # 672 & 696 exact cycles / 40 ms
+    f_right_tones: tuple[float, float] = (18_200.0, 18_800.0)  # 728 & 752 exact cycles / 40 ms
+    f_left: float = 17_400.0  # Primary Left tone alias
+    f_right: float = 18_200.0  # Primary Right tone alias
+    cw_amp: float = 0.30  # Per tone -> 0.60 total CW + 0.20 FMCW = 0.80 max (<= 0.85 safe!)
+    f_start: float = 19_350.0  # Lightweight FMCW range/breathing chirp (550 Hz guard above 18.8 kHz)
+    f_end: float = 20_350.0
+    fmcw_amp: float = 0.20
     tukey_alpha: float = 0.10
 
     min_cm: float = 10.0
     max_cm: float = 90.0
-    tx_gain: float = 0.72  # Base scaling reference; max per-channel amplitude capped <= 0.90
+    tx_gain: float = 0.72  # Base scaling reference; max per-channel amplitude capped <= 0.85
 
-    # Stereo CW baseband I/Q demodulator
+    # 100 Hz sub-frame Stereo CW baseband I/Q demodulator + MRC
+    subframe_count: int = 4  # 4 x 10 ms (480 samples) sub-hops per 40 ms CoreAudio block = 100 Hz
     cw_lpf_hz: float = 240.0
     cw_lpf_order: int = 6
-    cw_decim: int = 48  # 48000 / 48 = 1000 Hz -> 40 complex samples per 40 ms frame
-    cw_fft_len: int = 256  # 256 ms window -> 3.91 Hz/bin (~3.7 cm/s resolution)
-    cw_carrier_hz: float = 12.0
-    cw_doppler_min_hz: float = 18.0
+    cw_decim: int = 48  # 48000 / 48 = 1000 Hz -> 10 complex samples per 10 ms sub-hop
+    cw_fft_len: int = 64  # Sharp 64 ms Hann window (eliminates Phase 5 256 ms FFT blur!)
+    cw_carrier_hz: float = 16.0
+    cw_doppler_min_hz: float = 20.0
     cw_doppler_max_hz: float = 220.0
-    cw_spec_bins: int = 32  # Compact -160..+160 Hz slice saved on SonarFrame for Phase 3
+    cw_spec_bins: int = 32  # Compact -160..+160 Hz slice saved on SonarFrame
     cw_spec_max_hz: float = 160.0
 
     # Continuous stateful Butterworth SOS bandpass pre-filters
-    bandpass_low_hz: float = 18_800.0
-    bandpass_high_hz: float = 20_300.0
+    bandpass_low_hz: float = 19_200.0
+    bandpass_high_hz: float = 20_500.0
     bandpass_order: int = 8
 
-    # Guard-band acoustic ambient noise monitor (speech/room energy below CW tones)
-    guard_low_hz: float = 13_500.0
-    guard_high_hz: float = 15_800.0
+    # Guard-band acoustic ambient noise monitor (speech/claps/knocks below CW tones)
+    guard_low_hz: float = 15_000.0
+    guard_high_hz: float = 16_300.0
+    speech_low_hz: float = 2_000.0
+    speech_high_hz: float = 12_000.0
     guard_order: int = 8
     ambient_window_sec: float = 2.5
     env_switch_hysteresis_sec: float = 2.0
@@ -157,10 +165,13 @@ class SonarConfig:
     device_in: int | str | None = None
     device_out: int | str | None = None
 
-    # Phase 4 live ONNX Runtime PingNet classifier & Option B prototype bundle
+    # Phase 4/6 live ONNX Runtime PingNet Hybrid classifier & persistent room lock
     classifier_mode: ClassifierMode | None = None
     model_path: str = field(default_factory=lambda: DEFAULT_MODEL_PATH)
     proto_path: str = field(default_factory=lambda: DEFAULT_PROTO_PATH)
+    hybrid_bundle_path: str = field(default_factory=lambda: DEFAULT_HYBRID_BUNDLE_PATH)
+    live_room_profile_path: str = field(default_factory=lambda: DEFAULT_LIVE_ROOM_PROFILE_PATH)
+    enable_spu: bool = True
 
     def __post_init__(self) -> None:
         self.tx_gain = max(0.05, min(0.85, float(self.tx_gain)))

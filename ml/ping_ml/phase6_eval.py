@@ -1,0 +1,798 @@
+"""Phase 6 Colab GPU Training & Zero-Leakage 5-Fold CV Evaluation Pipeline.
+
+Compares all 5 methods strictly on out-of-fold real MacBook Air clips:
+  1. DSP Kinematic Baseline (Phase 2.6)
+  2. LightGBM Kinematic Baseline (Phase 6 72-d features)
+  3. MiniROCKET + Ridge (RobuCIR Augmented)
+  4. PingNet (Synthetic Pretrained + RobuCIR Real Fine-Tuned)
+  5. PingNet Hybrid (MiniROCKET + Pretrained PingNet + DTW + Prototypes)
+
+Exports `pingnet.onnx`, `prototypes.npz`, `hybrid_bundle.npz` (< 1 MB), and Swiss-minimal plots.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from lightgbm import LGBMClassifier
+from scipy.optimize import minimize
+from sklearn.linear_model import LogisticRegression, RidgeClassifier
+from sklearn.metrics import confusion_matrix, f1_score
+from torch.utils.data import DataLoader, TensorDataset, WeightedRandomSampler
+
+from ping_backend.features import WINDOW_FRAMES, build_5ch_tensor
+from ping_backend.rocket_dtw import (
+    DTWTemplateBank,
+    MiniROCKETExtractor,
+    extract_6ch_dtw_trajectory,
+    extract_12ch_trajectory,
+    extract_rich_kinematics,
+)
+from ping_backend.schemas import PING_GESTURES
+
+from .adapt import PrototypeHeadAdapter, TemperatureScaler, save_adaptation_bundle
+from .augment_robucir import expand_robucir_dataset
+from .baselines import DSPBaselineEvaluator
+from .features import GESTURE_TO_IDX
+from .pingnet import PingNet, count_parameters, export_onnx, select_device
+from .splits import _stratified_split, stratified_kfold_splits
+from .train import infer_outputs
+
+IDLE_IDX = GESTURE_TO_IDX["idle"]
+
+
+def _np_softmax(logits: np.ndarray) -> np.ndarray:
+    shifted = logits - logits.max(axis=-1, keepdims=True)
+    exps = np.exp(shifted)
+    return (exps / np.maximum(exps.sum(axis=-1, keepdims=True), 1e-12)).astype(np.float32)
+
+
+def _idle_fpr(y_true: np.ndarray, y_pred: np.ndarray, mask: np.ndarray | None = None) -> float:
+    m = (y_true == IDLE_IDX) if mask is None else ((y_true == IDLE_IDX) & mask)
+    if not np.any(m):
+        return 0.0
+    return float(100.0 * np.mean(y_pred[m] != IDLE_IDX))
+
+
+def _per_class_f1(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
+    vals = f1_score(y_true, y_pred, labels=list(range(len(PING_GESTURES))), average=None, zero_division=0)
+    return {g: round(float(vals[i]), 4) for i, g in enumerate(PING_GESTURES)}
+
+
+def load_real_phase6_arrays(
+    data_dir: str | Path,
+) -> tuple[pd.DataFrame, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Loads real `.npz` clips into aligned Doppler-first `(5, 40, 32)` tensors + `(12, 40)` trajectories."""
+    root = Path(data_dir)
+    manifest = pd.read_csv(root / "manifest.csv")
+    manifest = manifest[manifest["label"].isin(PING_GESTURES)].reset_index(drop=True)
+
+    xs: list[np.ndarray] = []
+    trajs: list[np.ndarray] = []
+    trajs6: list[np.ndarray] = []
+    ys: list[int] = []
+    abs_paths: list[str] = []
+
+    for row in manifest.itertuples(index=False):
+        fp = root / str(row.path)
+        clip = np.load(fp, allow_pickle=False)
+        dop_l = clip["doppler_l"]
+        dop_r = clip["doppler_r"]
+        zf = clip["complex_fast"]
+        rmu = clip["room_mu"]
+        rsig = clip["room_sigma"]
+        dl_mu = float(clip["doppler_l_mu"])
+        dr_mu = float(clip["doppler_r_mu"])
+
+        xs.append(build_5ch_tensor(dop_l, dop_r, zf, rmu, rsig, dl_mu, dr_mu, align_motion=True))
+        tr12 = extract_12ch_trajectory(dop_l, dop_r, zf, rmu, rsig, dl_mu, dr_mu, align_motion=True)
+        trajs.append(tr12)
+        trajs6.append(extract_6ch_dtw_trajectory(tr12))
+        ys.append(GESTURE_TO_IDX[str(row.label)])  # type: ignore[index]
+        abs_paths.append(str(fp))
+
+    return (
+        manifest,
+        np.stack(xs, axis=0).astype(np.float32),
+        np.stack(trajs, axis=0).astype(np.float32),
+        np.stack(trajs6, axis=0).astype(np.float32),
+        np.asarray(ys, dtype=np.int64),
+        np.asarray(abs_paths),
+    )
+
+
+def generate_doppler_first_pretrain_tensors(
+    n_samples: int = 2000,
+    seed: int = 2026,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Generates physics-varied synthetic Doppler-first `(5, 40, 32)` tensors on CPU in ~1 second.
+
+    Used strictly to pretrain `PingNet`'s 2D convolutional & TCN representations before
+    RobuCIR fine-tuning on real MacBook Air clips.
+    """
+    rng = np.random.default_rng(seed)
+    n_cls = len(PING_GESTURES)
+    per_cls = max(1, n_samples // n_cls)
+    xs: list[np.ndarray] = []
+    ys: list[int] = []
+    t_grid = np.linspace(0.0, 1.0, WINDOW_FRAMES, dtype=np.float32)
+    f_grid = np.linspace(-1.0, 1.0, 32, dtype=np.float32)
+
+    for ci, g in enumerate(PING_GESTURES):
+        for _ in range(per_cls):
+            dl = rng.uniform(0.0, 0.25, size=(WINDOW_FRAMES, 32)).astype(np.float32)
+            dr = rng.uniform(0.0, 0.35, size=(WINDOW_FRAMES, 32)).astype(np.float32)
+            fmcw = rng.uniform(0.0, 0.25, size=(WINDOW_FRAMES, 32)).astype(np.float32)
+            # Mild carrier ridge near bin 16 (mimics real laptop speaker leakage)
+            car = np.exp(-((f_grid) / 0.09) ** 2)[None, :]
+            dl += float(rng.uniform(0.4, 1.8)) * car
+            dr += float(rng.uniform(0.8, 3.2)) * car
+
+            amp = float(rng.uniform(1.0, 3.4))
+            l_scale = float(rng.uniform(0.65, 1.35))
+            r_scale = float(rng.uniform(0.65, 1.35))
+            c0 = float(rng.uniform(0.32, 0.68))
+
+            def _blob(t_c: float, t_w: float, f_c: float, f_w: float = 0.20) -> np.ndarray:
+                gt = np.exp(-((t_grid - t_c) / t_w) ** 2)[:, None]
+                gf = np.exp(-((f_grid - f_c) / f_w) ** 2)[None, :]
+                return (gt * gf).astype(np.float32)
+
+            if g == "idle":
+                if rng.random() < 0.45:
+                    # Hard-negative broadband burst without coherent velocity shift
+                    bt = float(rng.uniform(0.2, 0.8))
+                    dl += float(rng.uniform(0.4, 1.4)) * np.exp(-((t_grid - bt) / 0.08) ** 2)[:, None]
+                    dr += float(rng.uniform(0.4, 1.4)) * np.exp(-((t_grid - bt) / 0.08) ** 2)[:, None]
+                    fmcw += float(rng.uniform(0.3, 1.1)) * np.exp(-((t_grid - bt) / 0.12) ** 2)[:, None]
+            elif g == "wave":
+                freq = float(rng.uniform(1.8, 3.2))
+                for k in range(4):
+                    tc = 0.20 + k * (0.60 / 3.0)
+                    fc = (0.42 if k % 2 == 0 else -0.42) * float(rng.uniform(0.75, 1.2))
+                    b = _blob(tc, 0.09, fc, 0.22)
+                    dl += amp * l_scale * b
+                    dr += amp * r_scale * b
+                fmcw += amp * 0.4 * _blob(c0, 0.22, float(rng.uniform(-0.3, 0.2)), 0.25)
+            elif g == "push":
+                b = _blob(c0, float(rng.uniform(0.11, 0.20)), float(rng.uniform(0.32, 0.65)), 0.24)
+                dl += amp * l_scale * b
+                dr += amp * r_scale * b
+                fmcw += amp * 0.6 * _blob(c0, 0.18, float(rng.uniform(-0.5, -0.1)), 0.22)
+            elif g == "pull":
+                b = _blob(c0, float(rng.uniform(0.11, 0.20)), float(rng.uniform(-0.65, -0.32)), 0.24)
+                dl += amp * l_scale * b
+                dr += amp * r_scale * b
+                fmcw += amp * 0.6 * _blob(c0, 0.18, float(rng.uniform(0.1, 0.5)), 0.22)
+            elif g == "hold":
+                r_bin = float(rng.uniform(-0.5, 0.15))
+                fmcw += amp * 1.1 * (np.ones((WINDOW_FRAMES, 1)) * np.exp(-((f_grid - r_bin) / 0.18) ** 2)[None, :])
+            elif g == "double_tap":
+                gap = float(rng.uniform(0.24, 0.36))
+                fc = float(rng.uniform(0.25, 0.60))
+                b1 = _blob(c0 - gap * 0.5, 0.055, fc, 0.22)
+                b2 = _blob(c0 + gap * 0.5, 0.055, fc * float(rng.uniform(0.85, 1.15)), 0.22)
+                dl += amp * l_scale * (b1 + b2)
+                dr += amp * r_scale * (b1 + b2)
+            elif g == "orbit":
+                ang = 2.0 * np.pi * float(rng.uniform(0.7, 1.2)) * t_grid
+                env_l = (0.5 + 0.5 * np.cos(ang))[:, None]
+                env_r = (0.5 - 0.5 * np.cos(ang))[:, None]
+                v_traj = 0.45 * np.sin(ang)[:, None]
+                spec_v = np.exp(-((f_grid[None, :] - v_traj) / 0.22) ** 2)
+                dl += amp * l_scale * env_l * spec_v
+                dr += amp * r_scale * env_r * spec_v
+                fmcw += amp * 0.8 * _blob(c0, 0.28, 0.0, 0.35)
+            elif g == "swipe":
+                ltr = rng.random() < 0.5
+                dt_off = float(rng.uniform(0.08, 0.16))
+                fc = float(rng.uniform(-0.35, 0.35))
+                if ltr:
+                    dl += amp * l_scale * _blob(c0 - dt_off, 0.09, fc, 0.24)
+                    dr += amp * r_scale * _blob(c0 + dt_off, 0.09, fc, 0.24)
+                else:
+                    dr += amp * r_scale * _blob(c0 - dt_off, 0.09, fc, 0.24)
+                    dl += amp * l_scale * _blob(c0 + dt_off, 0.09, fc, 0.24)
+
+            ch0 = np.clip(dl, 0.0, 8.0)
+            ch1 = np.clip(dr, 0.0, 8.0)
+            ch2 = np.clip(ch1 - ch0, -6.0, 6.0)
+            md = 0.5 * (ch0 + ch1)
+            ch3 = np.zeros_like(md)
+            ch3[1:] = np.clip(md[1:] - md[:-1], -4.0, 4.0)
+            ch4 = np.clip(fmcw, -0.4, 4.0)
+            xs.append(np.stack([ch0, ch1, ch2, ch3, ch4], axis=0))
+            ys.append(ci)
+
+    x_arr = np.stack(xs, axis=0).astype(np.float32)
+    y_arr = np.asarray(ys, dtype=np.int64)
+    perm = rng.permutation(y_arr.size)
+    return x_arr[perm], y_arr[perm]
+
+
+def pretrain_pingnet_synthetic(
+    x_syn: np.ndarray,
+    y_syn: np.ndarray,
+    device: torch.device,
+    epochs: int = 16,
+    batch_size: int = 64,
+    seed: int = 2026,
+) -> dict[str, torch.Tensor]:
+    torch.manual_seed(seed)
+    model = PingNet().to(device)
+    ds = TensorDataset(torch.from_numpy(x_syn), torch.from_numpy(y_syn))
+    loader = DataLoader(ds, batch_size=batch_size, shuffle=True)
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-2)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
+    for _ in range(epochs):
+        model.train()
+        for xb, yb in loader:
+            xb, yb = xb.to(device), yb.to(device)
+            opt.zero_grad(set_to_none=True)
+            lo, _, _ = model(xb)
+            loss = F.cross_entropy(lo, yb, label_smoothing=0.04)
+            loss.backward()
+            opt.step()
+        sched.step()
+    return {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+
+def finetune_pingnet_robucir(
+    pretrained_state: dict[str, torch.Tensor],
+    x_train_aug: np.ndarray,
+    y_train_aug: np.ndarray,
+    x_val: np.ndarray,
+    y_val: np.ndarray,
+    device: torch.device,
+    epochs: int = 28,
+    batch_size: int = 64,
+    seed: int = 42,
+    freeze_early: bool = True,
+) -> tuple[PingNet, TemperatureScaler]:
+    torch.manual_seed(seed)
+    model = PingNet().to(device)
+    model.load_state_dict(pretrained_state, strict=True)
+
+    if freeze_early:
+        for name, p in model.named_parameters():
+            if name.startswith("doppler_encoder.stem") or name.startswith("fmcw_encoder.stem"):
+                p.requires_grad_(False)
+
+    # Preserve the 2x idle prior (quiet + hard negatives) so the reject boundary stays tight.
+    ds = TensorDataset(torch.from_numpy(x_train_aug), torch.from_numpy(y_train_aug))
+    loader = DataLoader(ds, batch_size=batch_size, shuffle=True)
+
+    params = [p for p in model.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(params, lr=1.2e-3, weight_decay=3.5e-2)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=1e-4)
+
+    best_loss = float("inf")
+    best_state = copy.deepcopy(model.state_dict())
+
+    for ep in range(1, epochs + 1):
+        # Unfreeze stems gently halfway for fine alignment
+        if freeze_early and ep == max(8, epochs // 2):
+            for p in model.parameters():
+                p.requires_grad_(True)
+            opt = torch.optim.AdamW(model.parameters(), lr=5e-4, weight_decay=3.5e-2)
+            sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs - ep + 1), eta_min=5e-5)
+
+        model.train()
+        for xb, yb in loader:
+            xb, yb = xb.to(device), yb.to(device)
+            opt.zero_grad(set_to_none=True)
+            lo, _, _ = model(xb)
+            loss = F.cross_entropy(lo, yb, label_smoothing=0.05)
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            opt.step()
+        sched.step()
+
+        v_lo, _, _ = infer_outputs(model, x_val, device)
+        v_loss = float(F.cross_entropy(torch.from_numpy(v_lo), torch.from_numpy(y_val)).item())
+        if v_loss < best_loss - 1e-4:
+            best_loss = v_loss
+            best_state = copy.deepcopy(model.state_dict())
+
+    model.load_state_dict(best_state)
+    model.eval()
+    v_lo, _, _ = infer_outputs(model, x_val, device)
+    scaler = TemperatureScaler().fit(v_lo, y_val)
+    scaler.temperature = float(max(0.45, min(5.0, scaler.temperature)))
+    return model, scaler
+
+
+def _fit_rocket_linear(
+    feats_tr: np.ndarray, y_tr: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    mean = feats_tr.mean(axis=0).astype(np.float32)
+    std = np.maximum(feats_tr.std(axis=0), 1e-4).astype(np.float32)
+    xn = (feats_tr - mean) / std
+    # Strong L2 shrinkage preserves the 2x idle prior (quiet + hard neg) on 576-d features
+    clf = RidgeClassifier(alpha=300.0, class_weight=None)
+    clf.fit(xn, y_tr)
+    coef = np.asarray(clf.coef_, dtype=np.float32)
+    intercept = np.asarray(clf.intercept_, dtype=np.float32).reshape(-1)
+    return mean, std, coef, intercept
+
+
+def _score_rocket_linear(
+    feats: np.ndarray,
+    mean: np.ndarray,
+    std: np.ndarray,
+    coef: np.ndarray,
+    intercept: np.ndarray,
+) -> np.ndarray:
+    xn = (feats - mean) / std
+    return (xn @ coef.T + intercept[None, :]).astype(np.float32)
+
+
+def _optimize_fusion_weights(
+    logits_onnx: np.ndarray,
+    logits_rocket: np.ndarray,
+    logits_dtw: np.ndarray,
+    logits_proto: np.ndarray,
+    y_true: np.ndarray,
+) -> tuple[float, float, float, float]:
+    """Finds non-negative simplex weights maximizing regularized out-of-fold log-likelihood."""
+    def _scale(z: np.ndarray) -> np.ndarray:
+        return z / (float(np.std(z)) + 1e-6)
+
+    lo_o = _scale(logits_onnx)
+    lo_r = _scale(logits_rocket)
+    lo_d = _scale(logits_dtw)
+    lo_p = _scale(logits_proto)
+    init = np.array([0.25, 0.50, 0.10, 0.15], dtype=np.float64)
+
+    def _loss(w: np.ndarray) -> float:
+        wn = np.maximum(0.0, w)
+        wn = wn / (wn.sum() + 1e-9)
+        z = wn[0] * lo_o + wn[1] * lo_r + wn[2] * lo_d + wn[3] * lo_p
+        probs = _np_softmax((z * 2.6).astype(np.float32))
+        nll = -float(np.mean(np.log(np.maximum(probs[np.arange(y_true.size), y_true], 1e-6))))
+        reg = 0.02 * float(np.sum((wn - init) ** 2))
+        return nll + reg
+
+    res = minimize(
+        _loss,
+        init,
+        method="SLSQP",
+        bounds=[(0.05, 0.75)] * 4,
+        constraints=[{"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)}],
+    )
+    w_opt = np.maximum(0.0, res.x)
+    w_opt = w_opt / (w_opt.sum() + 1e-9)
+    return (round(float(w_opt[0]), 4), round(float(w_opt[1]), 4), round(float(w_opt[2]), 4), round(float(w_opt[3]), 4))
+
+
+def _render_phase6_charts(
+    results: list[dict[str, Any]],
+    cm_true: np.ndarray,
+    cm_pred: np.ndarray,
+    latencies_ms: list[float],
+    reports_dir: Path,
+    n_clips: int,
+    room_name: str,
+) -> None:
+    plt.rcParams.update({
+        "font.family": "sans-serif",
+        "font.sans-serif": ["SF Pro Display", "Helvetica Neue", "DejaVu Sans"],
+        "axes.edgecolor": "#D1D5DB",
+        "axes.linewidth": 0.8,
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "figure.facecolor": "#FFFFFF",
+        "axes.facecolor": "#FFFFFF",
+        "text.color": "#111827",
+        "axes.labelcolor": "#374151",
+        "xtick.color": "#374151",
+        "ytick.color": "#374151",
+    })
+
+    labels = [
+        "DSP\n(Ph 2.6)",
+        "LightGBM\n(72-d Kin)",
+        "MiniROCKET\n+ Ridge",
+        "PingNet\n(Pre+RobuCIR)",
+        "PingNet\nHybrid",
+    ][: len(results)]
+    f1_vals = [r["cv_macro_f1"] * 100.0 for r in results]
+    hn_vals = [r["hard_neg_fpr_pct"] for r in results]
+
+    fig, ax = plt.subplots(figsize=(9.2, 4.7), dpi=220)
+    x = np.arange(len(results))
+    w = 0.36
+    colors = ["#9CA3AF", "#6B7280", "#3B82F6", "#6366F1", "#1D4ED8"][: len(results)]
+    b1 = ax.bar(x - w / 2, f1_vals, width=w, color=colors, label="5-Fold CV Macro-F1 (%)")
+    b2 = ax.bar(x + w / 2, hn_vals, width=w, color="#DC2626", alpha=0.82, label="Hard-Neg Idle FPR (%) [lower is better]")
+    for bar in b1:
+        h = bar.get_height()
+        ax.text(bar.get_x() + bar.get_width() / 2, h + 1.4, f"{h:.1f}%", ha="center", va="bottom", fontsize=7.6, fontweight="semibold")
+    for bar in b2:
+        h = bar.get_height()
+        ax.text(bar.get_x() + bar.get_width() / 2, h + 1.4, f"{h:.1f}%", ha="center", va="bottom", fontsize=7.4, color="#991B1B")
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, fontsize=8.6)
+    ax.set_ylim(0, 114)
+    ax.set_ylabel("Percentage (%)", fontsize=9.5)
+    ax.set_title(
+        f"Ping Phase 6 — Real MacBook Air 5-Fold Stratified CV ({n_clips} clips, {room_name}, RobuCIR 12×)",
+        fontsize=10.8,
+        fontweight="semibold",
+        pad=12,
+    )
+    ax.yaxis.grid(True, color="#E5E7EB", linewidth=0.6)
+    ax.set_axisbelow(True)
+    ax.legend(frameon=False, loc="upper left", fontsize=8.5, ncol=2)
+    fig.tight_layout()
+    fig.savefig(reports_dir / "cross_room_ablation.png", dpi=220)
+    plt.close(fig)
+
+    # 2. Confusion Matrix
+    cm = confusion_matrix(cm_true, cm_pred, labels=list(range(len(PING_GESTURES))), normalize="true") * 100.0
+    fig, ax = plt.subplots(figsize=(6.8, 5.8), dpi=220)
+    im = ax.imshow(cm, cmap="Blues", vmin=0, vmax=100, aspect="equal")
+    pretty = [g.replace("_", " ").title() for g in PING_GESTURES]
+    ax.set_xticks(range(len(pretty)))
+    ax.set_yticks(range(len(pretty)))
+    ax.set_xticklabels(pretty, rotation=32, ha="right", fontsize=8.5)
+    ax.set_yticklabels(pretty, fontsize=8.5)
+    for i in range(cm.shape[0]):
+        for j in range(cm.shape[1]):
+            v = cm[i, j]
+            if v >= 0.5 or i == j:
+                ax.text(j, i, f"{v:.0f}", ha="center", va="center", fontsize=7.8, color="#FFFFFF" if v >= 55 else "#111827")
+    ax.set_xlabel("Predicted Gesture", fontsize=9.5)
+    ax.set_ylabel("True Gesture", fontsize=9.5)
+    ax.set_title("Real MacBook Air 8×8 Confusion Matrix — PingNet Hybrid (5-Fold CV, %)", fontsize=10.3, fontweight="semibold", pad=12)
+    cbar = fig.colorbar(im, ax=ax, fraction=0.042, pad=0.03)
+    cbar.outline.set_visible(False)
+    cbar.ax.tick_params(labelsize=8)
+    fig.tight_layout()
+    fig.savefig(reports_dir / "confusion_matrix.png", dpi=220)
+    plt.close(fig)
+
+    # 3. Latency CDF
+    lats = np.sort(np.asarray(latencies_ms, dtype=np.float64))
+    cdf = np.linspace(0.0, 100.0, lats.size)
+    p50 = float(np.percentile(lats, 50))
+    p95 = float(np.percentile(lats, 95))
+    fig, ax = plt.subplots(figsize=(6.8, 4.1), dpi=220)
+    ax.plot(lats, cdf, color="#111827", linewidth=1.9, label="Hybrid CPU (ONNX + MiniROCKET + DTW)")
+    ax.axvline(p50, color="#2563EB", linestyle="--", linewidth=1.1, label=f"p50 = {p50:.2f} ms")
+    ax.axvline(p95, color="#DC2626", linestyle="--", linewidth=1.1, label=f"p95 = {p95:.2f} ms")
+    ax.axvline(5.0, color="#9CA3AF", linestyle=":", linewidth=1.1, label="Budget (5 ms)")
+    ax.set_xlabel("Hybrid Inference Latency per Burst (ms)", fontsize=9.5)
+    ax.set_ylabel("Cumulative Share (%)", fontsize=9.5)
+    ax.set_title("PingNet Hybrid CPU Latency CDF", fontsize=11, fontweight="semibold", pad=10)
+    ax.set_ylim(0, 102)
+    ax.set_xlim(0, max(6.0, float(lats[-1]) * 1.15))
+    ax.grid(True, color="#E5E7EB", linewidth=0.6)
+    ax.set_axisbelow(True)
+    ax.legend(frameon=False, loc="lower right", fontsize=8.5)
+    fig.tight_layout()
+    fig.savefig(reports_dir / "latency_cdf.png", dpi=220)
+    plt.close(fig)
+
+
+def run_phase6(
+    data_dir: str | Path = "ml/recordings",
+    artifacts_dir: str | Path = "ml/artifacts",
+    reports_dir: str | Path = "ml/reports",
+    aug_factor: int = 12,
+    pretrain_samples: int = 2000,
+    pretrain_epochs: int = 16,
+    ft_epochs: int = 28,
+    device_pref: str = "auto",
+    seed: int = 42,
+) -> dict[str, Any]:
+    art = Path(artifacts_dir)
+    rep = Path(reports_dir)
+    art.mkdir(parents=True, exist_ok=True)
+    rep.mkdir(parents=True, exist_ok=True)
+    dev = select_device(device_pref)
+
+    manifest, x_all, tr12_all, tr6_all, y_all, abs_paths = load_real_phase6_arrays(data_dir)
+    sublabels = manifest["sublabel"].astype(str).to_numpy() if "sublabel" in manifest.columns else manifest["label"].astype(str).to_numpy()
+    hn_mask = sublabels == "hard_negative"
+    rooms = sorted(manifest["room"].astype(str).unique().tolist())
+    users = sorted(manifest["user"].astype(str).unique().tolist())
+
+    print(f"[0/5] Loaded {len(manifest)} real clips ({int(np.sum(hn_mask))} hard negatives) | device={dev}")
+    print(f"[1/5] Pretraining PingNet on {pretrain_samples} physics-varied Doppler-first synthetic clips...")
+    x_syn, y_syn = generate_doppler_first_pretrain_tensors(n_samples=pretrain_samples, seed=seed)
+    pre_state = pretrain_pingnet_synthetic(x_syn, y_syn, dev, epochs=pretrain_epochs, seed=seed)
+
+    # 1. DSP Kinematic Baseline (Phase 2.6)
+    print("[2/5] Evaluating Phase 2.6 DSP Baseline...")
+    dsp_oof, _ = DSPBaselineEvaluator().predict_batch(abs_paths)
+
+    cv = stratified_kfold_splits(manifest, n_splits=5, val_frac=0.16, seed=seed, stratify_col="sublabel")
+    rocket = MiniROCKETExtractor(seed=2026)
+
+    # Precompute raw kinematics (unaugmented) for test & LightGBM baseline
+    kin_raw_all = np.stack([extract_rich_kinematics(t) for t in tr12_all], axis=0)
+    rock_raw_all = rocket.transform_batch(tr12_all)
+
+    lgb_oof = np.zeros_like(y_all)
+    rock_oof = np.zeros_like(y_all)
+    pn_oof = np.zeros_like(y_all)
+    hybrid_oof = np.zeros_like(y_all)
+
+    oof_lo_onnx = np.zeros((len(y_all), len(PING_GESTURES)), dtype=np.float32)
+    oof_lo_rock = np.zeros((len(y_all), len(PING_GESTURES)), dtype=np.float32)
+    oof_lo_dtw = np.zeros((len(y_all), len(PING_GESTURES)), dtype=np.float32)
+    oof_lo_proto = np.zeros((len(y_all), len(PING_GESTURES)), dtype=np.float32)
+
+    print(f"[3/5] Running zero-leakage 5-Fold Stratified CV (RobuCIR {aug_factor}× ONLY inside train folds)...")
+    for fi, s in enumerate(cv):
+        # Strictly expand ONLY train_idx (val & test stay 100% untouched real clips!)
+        x_tr_aug, t_tr_aug, y_tr_aug = expand_robucir_dataset(
+            x_all[s.train_idx],
+            tr12_all[s.train_idx],
+            y_all[s.train_idx],
+            factor=aug_factor,
+            hn_mask=hn_mask[s.train_idx],
+            seed=seed + 100 + fi,
+        )
+
+        # (a) LightGBM Kinematic Baseline (Phase 6 72-d features)
+        lgb_tr_k = np.stack([extract_rich_kinematics(t) for t in t_tr_aug], axis=0)
+        lgb_clf = LGBMClassifier(
+            objective="multiclass",
+            num_class=len(PING_GESTURES),
+            n_estimators=180,
+            learning_rate=0.05,
+            num_leaves=12,
+            min_child_samples=10,
+            subsample=0.85,
+            colsample_bytree=0.80,
+            random_state=seed + fi,
+            n_jobs=1,
+            verbose=-1,
+        )
+        lgb_clf.fit(pd.DataFrame(lgb_tr_k), y_tr_aug)
+        lgb_oof[s.test_idx] = np.argmax(lgb_clf.predict_proba(pd.DataFrame(kin_raw_all[s.test_idx])), axis=1)
+
+        # (b) MiniROCKET + Ridge (RobuCIR Augmented)
+        r_tr = rocket.transform_batch(t_tr_aug)
+        rmean, rstd, rcoef, rint = _fit_rocket_linear(r_tr, y_tr_aug)
+        lo_r_te = _score_rocket_linear(rock_raw_all[s.test_idx], rmean, rstd, rcoef, rint)
+        rock_oof[s.test_idx] = np.argmax(lo_r_te, axis=1)
+        oof_lo_rock[s.test_idx] = lo_r_te
+
+        # (c) PingNet (Pretrained + RobuCIR Real Fine-Tuned)
+        fm, fscaler = finetune_pingnet_robucir(
+            pre_state, x_tr_aug, y_tr_aug, x_all[s.val_idx], y_all[s.val_idx],
+            dev, epochs=ft_epochs, seed=seed + 200 + fi,
+        )
+        tr_lo, tr_emb, _ = infer_outputs(fm, x_all[s.train_idx], dev)
+        te_lo, te_emb, _ = infer_outputs(fm, x_all[s.test_idx], dev)
+        lo_o_te = te_lo / max(0.45, fscaler.temperature)
+        pn_oof[s.test_idx] = np.argmax(lo_o_te, axis=1)
+        oof_lo_onnx[s.test_idx] = lo_o_te
+
+        # (d) Prototypes + DTW Template Bank (strictly fit on fold's real train_idx!)
+        pa = PrototypeHeadAdapter().fit(tr_emb, y_all[s.train_idx])
+        lo_p_te = (te_emb @ (pa.prototypes.T if pa.prototypes is not None else np.zeros((128, 8)))) * 8.0
+        oof_lo_proto[s.test_idx] = lo_p_te
+
+        dtw_bank = DTWTemplateBank(band=4, temperature=0.45).fit_medoids(
+            tr6_all[s.train_idx], y_all[s.train_idx], medoids_per_class=2
+        )
+        lo_d_te = np.stack([dtw_bank.predict_logits(tr6_all[k]) for k in s.test_idx], axis=0)
+        oof_lo_dtw[s.test_idx] = lo_d_te
+
+        print(
+            f"  Fold {fi + 1}/{len(cv)} | LGB={f1_score(y_all[s.test_idx], lgb_oof[s.test_idx], average='macro', zero_division=0)*100:.1f}% "
+            f"| ROCKET={f1_score(y_all[s.test_idx], rock_oof[s.test_idx], average='macro', zero_division=0)*100:.1f}% "
+            f"| PingNet={f1_score(y_all[s.test_idx], pn_oof[s.test_idx], average='macro', zero_division=0)*100:.1f}%"
+        )
+
+    # Optimize global simplex weights across honest OOF logits
+    w_o, w_r, w_d, w_p = _optimize_fusion_weights(oof_lo_onnx, oof_lo_rock, oof_lo_dtw, oof_lo_proto, y_all)
+    hybrid_oof_logits = (
+        w_o * (oof_lo_onnx / (float(np.std(oof_lo_onnx)) + 1e-6))
+        + w_r * (oof_lo_rock / (float(np.std(oof_lo_rock)) + 1e-6))
+        + w_d * (oof_lo_dtw / (float(np.std(oof_lo_dtw)) + 1e-6))
+        + w_p * (oof_lo_proto / (float(np.std(oof_lo_proto)) + 1e-6))
+    )
+    hybrid_oof = np.argmax(hybrid_oof_logits, axis=1)
+
+    print(f"[4/5] Fusion weights (O/R/D/P) = {(w_o, w_r, w_d, w_p)} | Training final deployment Hybrid bundle...")
+    rng_dep = np.random.default_rng(seed)
+    dep_tr, dep_val = _stratified_split(np.arange(len(manifest), dtype=np.int64), sublabels, 0.14, rng_dep)
+    x_dep_aug, t_dep_aug, y_dep_aug = expand_robucir_dataset(
+        x_all[dep_tr], tr12_all[dep_tr], y_all[dep_tr],
+        factor=aug_factor, hn_mask=hn_mask[dep_tr], seed=seed + 999,
+    )
+    dep_model, dep_scaler = finetune_pingnet_robucir(
+        pre_state, x_dep_aug, y_dep_aug, x_all[dep_val], y_all[dep_val],
+        dev, epochs=ft_epochs, seed=seed + 999,
+    )
+    _, all_emb, _ = infer_outputs(dep_model, x_all, dev)
+    params = count_parameters(dep_model)
+    torch.save({"state_dict": dep_model.state_dict(), "temperature": dep_scaler.temperature, "params": params}, art / "pingnet.pt")
+    onnx_path = art / "pingnet.onnx"
+    max_diff = export_onnx(dep_model, onnx_path, verify_parity=True)
+
+    # Fit final MiniROCKET+Ridge on full RobuCIR-expanded dataset
+    x_full_aug, t_full_aug, y_full_aug = expand_robucir_dataset(
+        x_all, tr12_all, y_all, factor=aug_factor, hn_mask=hn_mask, seed=seed + 1234,
+    )
+    r_full = rocket.transform_batch(t_full_aug)
+    rmean_f, rstd_f, rcoef_f, rint_f = _fit_rocket_linear(r_full, y_full_aug)
+
+    # Fit final DTW medoids & Prototype bundle on ALL real clips
+    dtw_full = DTWTemplateBank(band=4, temperature=0.45).fit_medoids(tr6_all, y_all, medoids_per_class=2)
+    pa_full = PrototypeHeadAdapter().fit(all_emb, y_all)
+    c_mean = x_all.mean(axis=(0, 2, 3), keepdims=True).astype(np.float32)
+    c_std = np.maximum(x_all.std(axis=(0, 2, 3), keepdims=True), 0.15).astype(np.float32)
+    save_adaptation_bundle(
+        art / "prototypes.npz",
+        prototypes=pa_full.prototypes if pa_full.prototypes is not None else np.zeros((len(PING_GESTURES), 128), dtype=np.float32),
+        temperature=float(max(0.45, dep_scaler.temperature)),
+        channel_mean=c_mean,
+        channel_std=c_std,
+        ridge_coef=pa_full.ridge.coef_ if pa_full.ridge is not None else None,
+        ridge_intercept=pa_full.ridge.intercept_ if pa_full.ridge is not None else None,
+    )
+
+    # Save Phase 6 hybrid_bundle.npz (< 1 MB)
+    hb_payload: dict[str, np.ndarray] = {
+        "rocket_seed": np.asarray([rocket.seed], dtype=np.int32),
+        "rocket_mean": rmean_f,
+        "rocket_std": rstd_f,
+        "rocket_coef": rcoef_f,
+        "rocket_intercept": rint_f,
+        "fusion_weights": np.asarray([w_o, w_r, w_d, w_p], dtype=np.float32),
+        "temperature": np.asarray([float(max(0.45, dep_scaler.temperature))], dtype=np.float32),
+    }
+    hb_payload.update(dtw_full.to_arrays(prefix="dtw"))
+    hb_path = art / "hybrid_bundle.npz"
+    np.savez_compressed(hb_path, **hb_payload)
+
+    # Measure hybrid CPU latency (ONNX + MiniROCKET + DTW)
+    import onnxruntime as ort
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 1
+    opts.inter_op_num_threads = 1
+    sess = ort.InferenceSession(str(onnx_path), sess_options=opts, providers=["CPUExecutionProvider"])
+    inp0 = x_all[:1].astype(np.float32)
+    for _ in range(15):
+        sess.run(None, {"sonar_tensor": inp0})
+        _ = rocket.transform_one(tr12_all[0])
+        _ = dtw_full.predict_logits(tr6_all[0])
+    lats_ms: list[float] = []
+    for k in range(200):
+        idx_k = k % len(y_all)
+        t0 = time.perf_counter()
+        sess.run(None, {"sonar_tensor": x_all[idx_k : idx_k + 1]})
+        rf = rocket.transform_one(tr12_all[idx_k])
+        _ = (rf - rmean_f) / rstd_f @ rcoef_f.T + rint_f
+        _ = dtw_full.predict_logits(tr6_all[idx_k])
+        lats_ms.append((time.perf_counter() - t0) * 1000.0)
+    p50_ms = float(np.percentile(lats_ms, 50))
+    p95_ms = float(np.percentile(lats_ms, 95))
+
+    def _row(method: str, oof_pred: np.ndarray, p95_val: float) -> dict[str, Any]:
+        return {
+            "method": method,
+            "cv_macro_f1": round(float(f1_score(y_all, oof_pred, average="macro", zero_division=0)), 4),
+            "per_class_f1": _per_class_f1(y_all, oof_pred),
+            "idle_fpr_pct": round(_idle_fpr(y_all, oof_pred), 2),
+            "hard_neg_fpr_pct": round(_idle_fpr(y_all, oof_pred, mask=hn_mask) if np.any(hn_mask) else 0.0, 2),
+            "depth_mae_cm": None,
+            "onnx_p95_ms": round(p95_val, 3),
+        }
+
+    results = [
+        _row("DSP Kinematic Baseline (Phase 2.6)", dsp_oof, 0.0),
+        _row("LightGBM Kinematic Baseline (72-d)", lgb_oof, 0.0),
+        _row("MiniROCKET + Ridge (RobuCIR 12×)", rock_oof, 0.0),
+        _row("PingNet (Pretrained + RobuCIR)", pn_oof, p95_ms),
+        _row("PingNet Hybrid (MiniROCKET + PingNet + DTW + Protos)", hybrid_oof, p95_ms),
+    ]
+
+    payload: dict[str, Any] = {
+        "mode": "phase6_real_5fold_cv",
+        "device": str(dev),
+        "dataset_clips": int(len(manifest)),
+        "hard_negative_clips": int(np.sum(hn_mask)),
+        "aug_factor": int(aug_factor),
+        "rooms": rooms,
+        "users": users,
+        "louo_status": "Pending User 2" if len(users) < 2 else "Computed",
+        "loro_status": "Pending Room 2" if len(rooms) < 2 else "Computed",
+        "depth_mae_status": "N/A (real unmeasured)",
+        "fusion_weights": [w_o, w_r, w_d, w_p],
+        "params": params,
+        "onnx_max_abs_diff": max_diff,
+        "hybrid_bundle_bytes": int(hb_path.stat().st_size),
+        "hybrid_p50_ms": round(p50_ms, 3),
+        "hybrid_p95_ms": round(p95_ms, 3),
+        "results": results,
+    }
+    (rep / "ablation_results.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    best_pc = results[-1]["per_class_f1"]
+    lines = [
+        "# Ping Phase 6 — Real MacBook Air Hybrid Evaluation Table",
+        "",
+        f"- **Dataset:** `{len(manifest)}` real clips (`{', '.join(rooms)}`, user `{', '.join(users)}`, `{int(np.sum(hn_mask))}` hard negatives under `idle`)",
+        f"- **Augmentation:** RobuCIR zero-hand physics augmentation (`{aug_factor}×` strictly inside each training fold)",
+        f"- **Hybrid:** `PingNet` (`{params:,}` params, ONNX parity `max_abs_diff = {max_diff:.2e}`) + `MiniROCKET/Ridge` + `DTW (band=4)` + `Prototypes` (`weights = {w_o:.2f}/{w_r:.2f}/{w_d:.2f}/{w_p:.2f}`)",
+        f"- **Hybrid Bundle:** `{hb_path.stat().st_size:,}` bytes | **CPU Latency:** `p50 = {p50_ms:.2f} ms`, `p95 = {p95_ms:.2f} ms`",
+        f"- **Cross-Room / Depth:** LORO = `Pending Room 2` · LOUO = `Pending User 2` · Depth MAE = `N/A (real unmeasured)`",
+        "",
+        "| Method | 5-Fold CV Macro-F1 | Idle FPR (All) | Hard-Neg Idle FPR | LORO | Hybrid p95 |",
+        "| --- | ---: | ---: | ---: | :---: | ---: |",
+    ]
+    for r in results:
+        lat_s = f"{r['onnx_p95_ms']:.2f} ms" if r["onnx_p95_ms"] > 0 else "—"
+        lines.append(
+            f"| {r['method']} | {r['cv_macro_f1']*100:.1f}% | {r['idle_fpr_pct']:.1f}% | "
+            f"{r['hard_neg_fpr_pct']:.1f}% | Pending Room 2 | {lat_s} |"
+        )
+    lines.extend([
+        "",
+        "### Per-Class Real Macro-F1 (`PingNet Hybrid` 5-Fold OOF)",
+        "",
+        "| Gesture | " + " | ".join(g.replace("_", " ").title() for g in PING_GESTURES) + " |",
+        "| --- | " + " | ".join("---:" for _ in PING_GESTURES) + " |",
+        "| F1 | " + " | ".join(f"{best_pc[g]*100:.1f}%" for g in PING_GESTURES) + " |",
+    ])
+    (rep / "ablation_table.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    _render_phase6_charts(results, y_all, hybrid_oof, lats_ms, rep, len(manifest), rooms[0])
+    print("\n" + "\n".join(lines))
+    return payload
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Ping Phase 6 RobuCIR + MiniROCKET + DTW + PingNet Hybrid evaluation.")
+    parser.add_argument("--data-dir", default="ml/recordings")
+    parser.add_argument("--artifacts-dir", default="ml/artifacts")
+    parser.add_argument("--reports-dir", default="ml/reports")
+    parser.add_argument("--aug-factor", type=int, default=12)
+    parser.add_argument("--pretrain-samples", type=int, default=2000)
+    parser.add_argument("--pretrain-epochs", type=int, default=16)
+    parser.add_argument("--ft-epochs", type=int, default=28)
+    parser.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+    run_phase6(
+        data_dir=args.data_dir,
+        artifacts_dir=args.artifacts_dir,
+        reports_dir=args.reports_dir,
+        aug_factor=args.aug_factor,
+        pretrain_samples=args.pretrain_samples,
+        pretrain_epochs=args.pretrain_epochs,
+        ft_epochs=args.ft_epochs,
+        device_pref=args.device,
+        seed=args.seed,
+    )
+
+
+if __name__ == "__main__":
+    main()

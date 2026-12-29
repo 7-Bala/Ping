@@ -96,7 +96,29 @@ def record_gestures(
     include_hard_negatives: bool,
     out_dir: Path,
     mock: bool = False,
-) -> None:
+    auto_pace: bool = False,
+    classes: list[str] | None = None,
+    dry_run: bool = False,
+) -> int:
+    selected = [g for g in (classes or list(PING_GESTURES)) if g in PING_GESTURES]
+    if not selected:
+        raise ValueError(f"No valid gestures in --classes; choose from {PING_GESTURES}")
+
+    plan: list[tuple[str, str, str]] = []
+    for g in selected:
+        for _ in range(reps):
+            plan.append((g, g, f"Perform '{g.upper()}'"))
+    if include_hard_negatives:
+        for hn in HARD_NEGATIVE_PROMPTS:
+            for _ in range(max(2, reps // 4)):
+                plan.append(("idle", "hard_negative", f"HARD NEGATIVE — {hn} (no hand gesture!)"))
+
+    if dry_run:
+        print(f"[DRY RUN] Would record {len(plan)} clips (classes={selected}, auto_pace={auto_pace}, room={room}, user={user})")
+        for i, (lbl, sub, prompt) in enumerate(plan[:5]):
+            print(f"  [{i + 1}/{len(plan)}] {lbl}/{sub}: {prompt}")
+        return len(plan)
+
     cfg = SonarConfig(startup_calibration_sec=0.0, mock_audio=mock)
     engine = SonarEngine(cfg)
     engine.start()
@@ -104,26 +126,25 @@ def record_gestures(
     clips_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = out_dir / "manifest.csv"
 
+    saved = 0
     try:
         _run_calibration(engine, 5.0)
-        plan: list[tuple[str, str, str]] = []
-        for g in PING_GESTURES:
-            for r in range(reps):
-                plan.append((g, g, f"Perform '{g.upper()}'"))
-        if include_hard_negatives:
-            for i, hn in enumerate(HARD_NEGATIVE_PROMPTS):
-                for r in range(max(2, reps // 4)):
-                    plan.append(("idle", "hard_negative", f"HARD NEGATIVE — {hn} (no hand gesture!)"))
-
-        print(f"Recording {len(plan)} clips into {out_dir} (room={room}, user={user}).")
-        print("Controls after each clip: [Enter] keep | [r] redo | [q] quit\n")
+        print(f"Recording {len(plan)} clips into {out_dir} (room={room}, user={user}, auto_pace={auto_pace}).")
+        if auto_pace:
+            print("Hands-free mode active: NO Enter keypresses needed (zero desk-tap contamination)!\n")
+        else:
+            print("Controls after each clip: [Enter] keep | [r] redo | [q] quit\n")
 
         for idx, (label, sublabel, prompt) in enumerate(plan):
             while True:
-                input(f"[{idx + 1}/{len(plan)}] {prompt} — press Enter when ready...")
+                if auto_pace:
+                    print(f"[{idx + 1}/{len(plan)}] {prompt} — get ready...")
+                    time.sleep(0.9)
+                else:
+                    input(f"[{idx + 1}/{len(plan)}] {prompt} — press Enter when ready...")
                 for c in (3, 2, 1):
                     print(f"  {c}...")
-                    time.sleep(0.35)
+                    time.sleep(0.32 if auto_pace else 0.35)
                 print("  REC ●")
                 frames, raw_chunks = _collect_frames(engine, WINDOW_FRAMES)
                 max_prom = float(np.max([max(f.doppler_ratio, float(np.max(f.fast_energy_z))) for f in frames]))
@@ -135,12 +156,13 @@ def record_gestures(
                     f"L={frames[-1].left_snr_db:.1f}dB R={frames[-1].right_snr_db:.1f}dB "
                     f"prom={max_prom:.2f}x peak={peak_raw:.2f}"
                 )
-                ans = input("  Keep? [Enter=yes, r=redo, q=quit]: ").strip().lower()
-                if ans == "r":
-                    print("  Redoing clip...")
-                    continue
-                if ans == "q":
-                    return
+                if not auto_pace:
+                    ans = input("  Keep? [Enter=yes, r=redo, q=quit]: ").strip().lower()
+                    if ans == "r":
+                        print("  Redoing clip...")
+                        continue
+                    if ans == "q":
+                        return saved
                 ts = int(time.time() * 1000)
                 rel_path = f"clips/{room}_{user}_{sublabel}_{idx:03d}_{ts}.npz"
                 np.savez_compressed(
@@ -151,8 +173,8 @@ def record_gestures(
                     complex_slow=np.stack([f.z_slow for f in frames], axis=0).astype(np.complex64),
                     room_mu=engine.room_mu.astype(np.float32),
                     room_sigma=engine.room_sigma.astype(np.float32),
-                    doppler_l_mu=np.float32(getattr(engine, "_doppler_l_mu", 0.004)),
-                    doppler_r_mu=np.float32(getattr(engine, "_doppler_r_mu", 0.004)),
+                    doppler_l_mu=np.float32(engine.doppler_l_mu),
+                    doppler_r_mu=np.float32(engine.doppler_r_mu),
                     hand_cm_est=np.float32(-1.0),
                     active_environment=np.asarray(env_now),
                     ambient_noise_db=np.float32(amb_db),
@@ -171,7 +193,12 @@ def record_gestures(
                     "left_snr_db": frames[-1].left_snr_db,
                     "right_snr_db": frames[-1].right_snr_db,
                 })
+                saved += 1
+                if auto_pace:
+                    print("  ✓ Auto-saved (resting 0.8s)...\n")
+                    time.sleep(0.8)
                 break
+        return saved
     finally:
         engine.stop()
 
@@ -259,13 +286,27 @@ def main() -> None:
     parser.add_argument("--reps", type=int, default=20)
     parser.add_argument("--bpm", type=float, default=15.0)
     parser.add_argument("--include-hard-negatives", action="store_true")
+    parser.add_argument("--auto-pace", action="store_true", help="Hands-free countdown recording (zero Enter taps)")
+    parser.add_argument("--classes", default=None, help="Comma-separated gesture subset, e.g., wave,double_tap")
+    parser.add_argument("--dry-run", action="store_true", help="Print recording plan without opening audio hardware")
     parser.add_argument("--out-dir", default="ml/recordings")
     parser.add_argument("--mock", action="store_true")
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
+    cls_list = [s.strip() for s in args.classes.split(",") if s.strip()] if args.classes else None
     if args.mode == "gesture":
-        record_gestures(args.room, args.user, args.reps, args.include_hard_negatives, out_dir, mock=args.mock)
+        record_gestures(
+            args.room,
+            args.user,
+            args.reps,
+            args.include_hard_negatives,
+            out_dir,
+            mock=args.mock,
+            auto_pace=args.auto_pace,
+            classes=cls_list,
+            dry_run=args.dry_run,
+        )
     else:
         record_breathing(args.room, args.user, args.reps, args.bpm, out_dir, mock=args.mock)
 

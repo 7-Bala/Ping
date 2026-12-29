@@ -567,6 +567,87 @@ body,
   font-weight: 600;
 }
 
+.viva-wizard-box {
+  margin-top: 2px;
+}
+
+.viva-lock-btn {
+  width: 100%;
+  appearance: none;
+  background-color: transparent;
+  color: var(--ink-muted);
+  border: 1px dashed var(--hairline);
+  border-radius: 6px;
+  height: 26px;
+  padding: 0 10px;
+  font-family: var(--font-stack);
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.viva-lock-btn:hover:not(:disabled) {
+  background-color: var(--hover-bg);
+  color: var(--ink);
+}
+
+.viva-lock-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.viva-active-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--hairline);
+  font-size: 11px;
+  color: var(--ink);
+}
+
+.viva-prompt.is-live {
+  color: #34d399;
+  font-weight: 600;
+}
+
+[data-polarity='light'] .viva-prompt.is-live {
+  color: #15803d;
+}
+
+.sensor-status-line {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 10px;
+  color: var(--ink-subtle);
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+}
+
+.sensor-status-line .sensor-on {
+  color: #34d399;
+}
+
+.sensor-status-line .sensor-veto {
+  color: #fbbf24;
+  font-weight: 600;
+}
+
+[data-polarity='light'] .sensor-status-line .sensor-on {
+  color: #15803d;
+}
+
+[data-polarity='light'] .sensor-status-line .sensor-veto {
+  color: #b45309;
+}
+
 .env-seg-btn {
   appearance: none;
   border: none;

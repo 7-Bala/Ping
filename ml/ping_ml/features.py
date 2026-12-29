@@ -13,6 +13,7 @@ from ping_backend.features import (
     FREQ_BINS,
     NUM_CHANNELS,
     WINDOW_FRAMES,
+    align_motion_window,
     build_5ch_tensor,
     pad_or_center_crop_time as _pad_or_center_crop_time,
     pool_to_bins as _pool_to_bins,
@@ -33,6 +34,7 @@ def build_tensor_from_arrays(
     doppler_r_mu: float,
     target_t: int = WINDOW_FRAMES,
     target_f: int = FREQ_BINS,
+    align_motion: bool = True,
 ) -> np.ndarray:
     """Delegates directly to `ping_backend.features.build_5ch_tensor` for zero train/serve skew."""
     return build_5ch_tensor(
@@ -45,6 +47,7 @@ def build_tensor_from_arrays(
         doppler_r_mu=doppler_r_mu,
         target_t=target_t,
         target_f=target_f,
+        align_motion=align_motion,
     )
 
 

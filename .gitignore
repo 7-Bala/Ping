@@ -67,9 +67,11 @@ checkpoints/
 runs/
 wandb/
 
-# Track compact verified Phase 3 deployment artifacts (< 2 MB total)
+# Track compact verified deployment artifacts (< 2 MB total)
 !ml/artifacts/pingnet.onnx
 !ml/artifacts/prototypes.npz
+!ml/artifacts/hybrid_bundle.npz
+ml/artifacts/live_room_profile.npz
 
 # Secrets & Local Config
 .env

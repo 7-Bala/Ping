@@ -42,7 +42,8 @@ def test_direct_path_lock_and_range_recovery() -> None:
         assert frame.locked
         sub_bin, _ = parabolic_peak_bin(frame.fast_mag)
         est_cm = (cfg.min_bin + sub_bin) * cfg.cm_per_sample
-        assert abs(est_cm - target_cm) <= 4.0, f"expected ~{target_cm} cm, got {est_cm:.2f} cm"
+        # 1.0 kHz lightweight FMCW assist (19.35–20.35 kHz) with simultaneous 48 cm torso echo
+        assert abs(est_cm - target_cm) <= 5.0, f"expected ~{target_cm} cm, got {est_cm:.2f} cm"
         assert len(frame.sonar_row) == 64
         assert all(0.0 <= v <= 1.0 for v in frame.sonar_row)
 

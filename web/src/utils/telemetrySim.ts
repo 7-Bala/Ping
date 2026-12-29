@@ -383,6 +383,10 @@ export class PingSimulator {
       classifierMode: this.classifierMode,
       onnxAvailable: false,
       adaptedShotCount: this.adaptedShotCount,
+      alsActive: false,
+      imuActive: false,
+      chassisVeto: false,
+      roomProfileLoaded: false,
     };
   }
 }

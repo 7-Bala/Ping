@@ -8,7 +8,15 @@ import os
 
 import uvicorn
 
-from .config import CLASSIFIER_MODES, DEFAULT_MODEL_PATH, DEFAULT_PROTO_PATH, ENV_MODES, SonarConfig
+from .config import (
+    CLASSIFIER_MODES,
+    DEFAULT_HYBRID_BUNDLE_PATH,
+    DEFAULT_LIVE_ROOM_PROFILE_PATH,
+    DEFAULT_MODEL_PATH,
+    DEFAULT_PROTO_PATH,
+    ENV_MODES,
+    SonarConfig,
+)
 from .server import create_app
 
 
@@ -44,6 +52,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to Option B prototypes.npz adaptation bundle",
     )
     parser.add_argument(
+        "--hybrid-bundle",
+        default=DEFAULT_HYBRID_BUNDLE_PATH,
+        help="Path to Phase 6 hybrid_bundle.npz (MiniROCKET + DTW + fusion weights)",
+    )
+    parser.add_argument(
+        "--room-profile",
+        default=DEFAULT_LIVE_ROOM_PROFILE_PATH,
+        help="Path to persistent live_room_profile.npz (Viva Room Lock)",
+    )
+    parser.add_argument(
+        "--no-spu",
+        action="store_true",
+        help="Disable optional MacBook SPU (ALS/IMU) sidecar listener",
+    )
+    parser.add_argument(
         "--tx-gain",
         type=float,
         default=0.72,
@@ -68,6 +91,9 @@ def main() -> None:
         classifier_mode=args.classifier,
         model_path=args.model_path,
         proto_path=args.proto_path,
+        hybrid_bundle_path=args.hybrid_bundle,
+        live_room_profile_path=args.room_profile,
+        enable_spu=not args.no_spu,
     )
     application = create_app(cfg)
     uvicorn.run(application, host=args.host, port=args.port, log_level=args.log_level)

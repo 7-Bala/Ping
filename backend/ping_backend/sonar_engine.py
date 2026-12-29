@@ -1,4 +1,4 @@
-"""Hybrid Stereo CW-Doppler (17.6 kHz L / 18.4 kHz R) + FMCW (18.95–20.15 kHz) acoustic engine."""
+"""Phase 6 100 Hz Sub-Frame Multi-Tone Stereo CW-Doppler (MRC + LLAP I/Q) + FMCW acoustic engine."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import queue
 import threading
 import time
 from collections import Counter, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from scipy.signal import butter, sosfilt
@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(slots=True)
 class SonarFrame:
-    """Processed Hybrid Stereo CW-Doppler + FMCW frame produced by `SonarEngine`."""
+    """Processed 100 Hz sub-frame Multi-Tone Stereo CW-Doppler + FMCW frame."""
 
     timestamp: float
     frame_index: int
@@ -52,7 +52,7 @@ class SonarFrame:
     guard_rms: float
     ambient_noise_db: float
     noise_gated: bool
-    # Phase 2.6 Stereo CW-Doppler features & Phase 3 PingNet tensors
+    # Phase 2.6 / 6 Stereo CW-Doppler features (MRC-combined over 2 tones/side)
     e_l_pos: float
     e_l_neg: float
     e_r_pos: float
@@ -63,12 +63,17 @@ class SonarFrame:
     doppler_ratio_l: float
     doppler_ratio_r: float
     doppler_ratio: float
-    doppler_spec_l: np.ndarray  # 32-bin -160..+160 Hz normalized slice
-    doppler_spec_r: np.ndarray  # 32-bin -160..+160 Hz normalized slice
-    cw_r_slow: complex  # DC-removed slow 18.4 kHz I/Q for NeuroKit2 breathing
+    doppler_spec_l: np.ndarray  # 32-bin -160..+160 Hz MRC normalized slice
+    doppler_spec_r: np.ndarray  # 32-bin -160..+160 Hz MRC normalized slice
+    cw_r_slow: complex  # DC-removed slow Right CW I/Q for NeuroKit2 breathing
     left_snr_db: float
     right_snr_db: float
     stereo_mode: bool
+    # Phase 6 100 Hz sub-frame kinematics & ultrasonic-to-broadband guard ratio
+    subframe_kinematics: np.ndarray = field(
+        default_factory=lambda: np.zeros((4, 8), dtype=np.float32)
+    )
+    ultrasonic_guard_ratio: float = 1.0
 
 
 def _tukey_win(cfg: SonarConfig) -> np.ndarray:
@@ -96,11 +101,11 @@ def _downsample_spectrum(freqs: np.ndarray, power: np.ndarray, max_hz: float, bi
 
 
 class MockSonarSource:
-    """2D physics-accurate stereo speaker (L x=-12 cm, R x=+12 cm -> mic x=0) echo synthesizer.
+    """2D physics-accurate multi-tone stereo speaker (L x=-12 cm, R x=+12 cm -> mic x=0) synthesizer.
 
-    Produces continuous-phase 17.6 kHz Left CW, 18.4 kHz Right CW, and 18.95–20.15 kHz FMCW
-    chirp echoes so the REAL demodulator, FFT Doppler analyzer, matched filter, NeuroKit2
-    estimator, and classifier run end-to-end.
+    Emits all 4 exact-integer CW tones (`f_left_tones`, `f_right_tones`) plus FMCW chirp echoes
+    so the real 100 Hz sub-frame MRC demodulator, LLAP static-vector filter, matched filter,
+    NeuroKit2 estimator, and hybrid classifier execute end-to-end.
     """
 
     LEFT_SPK_X = -12.0
@@ -123,7 +128,6 @@ class MockSonarSource:
         self._frame_idx = 0
         self._direct_delay_samples = 8
 
-        # Optional deterministic overrides for unit tests
         self.breathing_bpm: float = 15.0
         self.chest_cm: float = 48.0
         self.chest_amp_cm: float = 0.11
@@ -131,7 +135,6 @@ class MockSonarSource:
         self._suppress_hand: bool = False
         self._pending_claps: deque[float] = deque()
 
-        # Manual 2D target override: callable(t_abs) -> (x_cm, z_cm, gain) | None
         self._manual_target_fn: object | None = None
         self._manual_hand_xz: tuple[float, float] | None = None
         self._manual_hand_gain: float = 0.42
@@ -143,7 +146,6 @@ class MockSonarSource:
         self._manual_hand_gain = gain
 
     def set_trajectory(self, fn: object) -> None:
-        """Sets custom trajectory callable `fn(t_abs_array) -> (x_cm, z_cm, gain)`."""
         self.scripted = False
         self._manual_target_fn = fn
 
@@ -170,38 +172,32 @@ class MockSonarSource:
         return gain * np.sin(2.0 * np.pi * freq * (t_abs - delay_s))
 
     def _scripted_xz(self, t_abs: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Smooth 2D demo choreography exercising all 8 gestures through stereo physics."""
         t0 = float(t_abs[0]) % 36.0
         n = t_abs.size
         zeros = np.zeros(n, dtype=np.float64)
         if t0 < 5.5:
             return zeros, np.full(n, 35.0), zeros
         if t0 < 9.0:
-            # Wave: rapid oscillating radial motion (~2.0 Hz)
             tau = t_abs % 36.0 - 5.5
             z = 34.0 + 7.5 * np.sin(2.0 * np.pi * 2.0 * tau)
             return zeros, z, np.full(n, 0.36)
         if t0 < 11.2:
             return zeros, np.full(n, 35.0), zeros
         if t0 < 12.6:
-            # Push: strong approach toward laptop
             tau = np.clip((t_abs % 36.0 - 11.2) / 1.4, 0.0, 1.0)
             return zeros, 62.0 - 38.0 * tau, np.full(n, 0.40)
         if t0 < 15.0:
             return zeros, np.full(n, 35.0), zeros
         if t0 < 16.4:
-            # Pull: strong recede away from laptop
             tau = np.clip((t_abs % 36.0 - 15.0) / 1.4, 0.0, 1.0)
             return zeros, 24.0 + 38.0 * tau, np.full(n, 0.40)
         if t0 < 18.8:
             return zeros, np.full(n, 35.0), zeros
         if t0 < 22.0:
-            # Hold: calm static palm at 30 cm
             return zeros, np.full(n, 30.0), np.full(n, 0.46)
         if t0 < 24.2:
             return zeros, np.full(n, 35.0), zeros
         if t0 < 25.8:
-            # Double tap: two crisp brief radial pulses separated by ~340 ms
             tau = t_abs % 36.0 - 24.2
             g1 = np.exp(-((tau - 0.25) / 0.065) ** 2)
             g2 = np.exp(-((tau - 0.65) / 0.065) ** 2)
@@ -210,12 +206,10 @@ class MockSonarSource:
         if t0 < 28.0:
             return zeros, np.full(n, 35.0), zeros
         if t0 < 32.0:
-            # Orbit: circular (x, z) trajectory modulating lr_balance and radial velocity out of phase
             tau = t_abs % 36.0 - 28.0
             ang = 2.0 * np.pi * 0.72 * tau
             return 22.0 * np.cos(ang), 34.0 + 10.0 * np.sin(ang), np.full(n, 0.36)
         if t0 < 33.4:
-            # Swipe: lateral Left -> Right pass across stereo speakers
             tau = np.clip((t_abs % 36.0 - 32.0) / 0.85, 0.0, 1.0)
             active = ((t_abs % 36.0 - 32.0) <= 0.85).astype(np.float64)
             x = -34.0 + 68.0 * tau
@@ -255,22 +249,22 @@ class MockSonarSource:
         t_abs = self._frame_idx * self.cfg.chirp_dur + self._t_local
         self._frame_idx += 1
 
-        # 1. Direct speaker-to-mic acoustic coupling (strong carrier for both CW channels + FMCW)
-        rx = (
-            self._cw_echo(t_abs, self.cfg.f_left, 0.0, 0.60)
-            + self._cw_echo(t_abs, self.cfg.f_right, 0.0, 0.60)
-            + self._fmcw_echo(0.0, 0.42)
-        )
+        # 1. Direct speaker-to-mic acoustic coupling (all 4 multi-tone CW carriers + FMCW)
+        rx = self._fmcw_echo(0.0, 0.36)
+        for fl in self.cfg.f_left_tones:
+            rx += self._cw_echo(t_abs, fl, 0.0, 0.32)
+        for fr in self.cfg.f_right_tones:
+            rx += self._cw_echo(t_abs, fr, 0.0, 0.32)
 
         # 2. Static room clutter reflections (FMCW)
         rx += self._fmcw_echo(42.0, 0.08) + self._fmcw_echo(72.0, 0.06)
 
         if self.present:
-            # 3. Physically accurate chest breathing (15.0 BPM sinusoidal displacement)
+            # 3. Physically accurate chest breathing
             breath_hz = self.breathing_bpm / 60.0
             chest_disp = self.chest_amp_cm * np.sin(2.0 * np.pi * breath_hz * t_abs)
             chest_z = self.chest_cm + chest_disp
-            rx += self._cw_echo(t_abs, self.cfg.f_right, 2.0 * chest_z, 0.14)
+            rx += self._cw_echo(t_abs, self.cfg.f_right_tones[0], 2.0 * chest_z, 0.14)
             rx += self._fmcw_echo(float(np.mean(chest_z)), 0.14)
 
             # 4. 2D stereo hand reflector
@@ -294,11 +288,12 @@ class MockSonarSource:
                     d_r = np.sqrt((x_cm - self.RIGHT_SPK_X) ** 2 + z_cm * z_cm)
                     path_l = d_l + d_mic
                     path_r = d_r + d_mic
-                    # Realistic stereo acoustic proximity weighting for Left vs Right speaker
                     att_l = 1.0 / (1.0 + (d_l / 22.0) ** 2.2)
                     att_r = 1.0 / (1.0 + (d_r / 22.0) ** 2.2)
-                    rx += self._cw_echo(t_abs, self.cfg.f_left, path_l, h_gain * att_l)
-                    rx += self._cw_echo(t_abs, self.cfg.f_right, path_r, h_gain * att_r)
+                    for fl in self.cfg.f_left_tones:
+                        rx += self._cw_echo(t_abs, fl, path_l, 0.58 * h_gain * att_l)
+                    for fr in self.cfg.f_right_tones:
+                        rx += self._cw_echo(t_abs, fr, path_r, 0.58 * h_gain * att_r)
                     mean_z = float(np.clip(np.mean(z_cm), self.cfg.min_cm, self.cfg.max_cm))
                     mean_g = float(np.mean(h_gain)) * 0.65
                     rx += self._fmcw_echo(mean_z, mean_g)
@@ -307,35 +302,44 @@ class MockSonarSource:
         return rx.astype(np.float32)
 
 
+class _ToneDemodState:
+    """Phase-continuous baseband I/Q state for one CW tone with LLAP LEVD static-vector tracker."""
+
+    def __init__(self, freq_hz: float, t_block: np.ndarray, lpf_sos: np.ndarray, fft_len: int) -> None:
+        self.freq_hz = float(freq_hz)
+        self.lo = np.exp(-1j * 2.0 * np.pi * self.freq_hz * t_block)
+        self.zi = np.zeros((lpf_sos.shape[0], 2), dtype=np.complex128)
+        self.ring = np.zeros(fft_len, dtype=np.complex128)
+        self.static_vec: complex | None = None
+        self.last_carrier: float = 1e-6
+
+
 class SonarEngine:
-    """Hybrid Stereo CW-Doppler + FMCW acoustic DSP pipeline with loud-room noise immunity."""
+    """Phase 6 100 Hz sub-frame Multi-Tone Stereo CW-Doppler (MRC + LLAP) + FMCW DSP pipeline."""
 
     def __init__(self, cfg: SonarConfig | None = None) -> None:
         self.cfg = cfg or SonarConfig()
         self._n = self.cfg.n_samples
+        self._sub_n = max(1, self._n // max(1, self.cfg.subframe_count))
         t = np.arange(self._n, dtype=np.float64) / self.cfg.fs
         self._tukey = _tukey_win(self.cfg)
         self._slope = self.cfg.bandwidth_hz / self.cfg.chirp_dur
 
-        # Exact integer-cycle CW tones (NO windowing -> phase-continuous across frames!)
-        cw_l = self.cfg.cw_amp * np.sin(2.0 * np.pi * self.cfg.f_left * t)
-        cw_r = self.cfg.cw_amp * np.sin(2.0 * np.pi * self.cfg.f_right * t)
+        # Exact integer-cycle orthogonal CW tones (NO windowing -> phase-continuous!)
+        cw_l = sum(self.cfg.cw_amp * np.sin(2.0 * np.pi * fl * t) for fl in self.cfg.f_left_tones)
+        cw_r = sum(self.cfg.cw_amp * np.sin(2.0 * np.pi * fr * t) for fr in self.cfg.f_right_tones)
         fmcw = (
             self.cfg.fmcw_amp
             * self._tukey
             * np.cos(2.0 * np.pi * (self.cfg.f_start * t + 0.5 * self._slope * t * t))
         )
 
-        # Orthogonal stereo transmit buffers (peak sum <= 0.76 * gain_scale <= 0.90)
+        # Peak per-channel <= 2*0.30 + 0.20 = 0.80 (strictly capped <= 0.85)
         self._base_tx_left = (cw_l + fmcw).astype(np.float32)
         self._base_tx_right = (cw_r + fmcw).astype(np.float32)
         self._base_tx_mono = (0.5 * (cw_l + cw_r) + fmcw).astype(np.float32)
         self._gain_scale: float = 1.0
-        self._stereo_mode: bool = True  # updated on start() from real hardware capability
-
-        # Phase-continuous complex local oscillators for CW demodulation
-        self._lo_l = np.exp(-1j * 2.0 * np.pi * self.cfg.f_left * t)
-        self._lo_r = np.exp(-1j * 2.0 * np.pi * self.cfg.f_right * t)
+        self._stereo_mode: bool = True
 
         # Stateful 6th-order Butterworth SOS low-pass filters for complex baseband I/Q
         self._cw_lpf_sos = butter(
@@ -345,12 +349,16 @@ class SonarEngine:
             fs=self.cfg.fs,
             output="sos",
         )
-        self._cw_zi_l = np.zeros((self._cw_lpf_sos.shape[0], 2), dtype=np.complex128)
-        self._cw_zi_r = np.zeros((self._cw_lpf_sos.shape[0], 2), dtype=np.complex128)
+        self._left_states = [
+            _ToneDemodState(f, t, self._cw_lpf_sos, self.cfg.cw_fft_len)
+            for f in self.cfg.f_left_tones
+        ]
+        self._right_states = [
+            _ToneDemodState(f, t, self._cw_lpf_sos, self.cfg.cw_fft_len)
+            for f in self.cfg.f_right_tones
+        ]
 
-        # Rolling 256-sample complex baseband ring buffers (1000 Hz -> 256 ms window)
-        self._cw_ring_l = np.zeros(self.cfg.cw_fft_len, dtype=np.complex128)
-        self._cw_ring_r = np.zeros(self.cfg.cw_fft_len, dtype=np.complex128)
+        # Sharp 64 ms Hann-windowed centered complex FFT (1000 Hz baseband)
         self._cw_win = hann(self.cfg.cw_fft_len).astype(np.float64)
         self._cw_freqs = np.fft.fftshift(
             np.fft.fftfreq(self.cfg.cw_fft_len, d=1.0 / self.cfg.baseband_fs)
@@ -367,8 +375,8 @@ class SonarEngine:
         # Precompute SNR FFT masks over 1920-pt Hann-windowed rx frame
         self._rx_win = hann(self._n).astype(np.float64)
         self._rx_freqs = np.fft.rfftfreq(self._n, d=1.0 / self.cfg.fs)
-        self._snr_left_mask = np.abs(self._rx_freqs - self.cfg.f_left) <= 35.0
-        self._snr_right_mask = np.abs(self._rx_freqs - self.cfg.f_right) <= 35.0
+        self._snr_left_masks = [np.abs(self._rx_freqs - f) <= 35.0 for f in self.cfg.f_left_tones]
+        self._snr_right_masks = [np.abs(self._rx_freqs - f) <= 35.0 for f in self.cfg.f_right_tones]
         self._snr_noise_mask = (self._rx_freqs >= self.cfg.guard_low_hz) & (
             self._rx_freqs <= self.cfg.guard_high_hz
         )
@@ -385,7 +393,7 @@ class SonarEngine:
         )
         self._bp_zi = np.zeros((self._bp_sos.shape[0], 2), dtype=np.float64)
 
-        # Guard-band 8th-order SOS bandpass (13.5–15.8 kHz) pure acoustic noise probe
+        # Guard-band ultrasonic probe (15.0–16.3 kHz) + broadband speech/knock probe (2–12 kHz)
         self._guard_sos = butter(
             self.cfg.guard_order,
             [self.cfg.guard_low_hz, self.cfg.guard_high_hz],
@@ -394,6 +402,14 @@ class SonarEngine:
             output="sos",
         )
         self._guard_zi = np.zeros((self._guard_sos.shape[0], 2), dtype=np.float64)
+        self._speech_sos = butter(
+            6,
+            [self.cfg.speech_low_hz, self.cfg.speech_high_hz],
+            btype="bandpass",
+            fs=self.cfg.fs,
+            output="sos",
+        )
+        self._speech_zi = np.zeros((self._speech_sos.shape[0], 2), dtype=np.float64)
 
         # Single-FFT analytic bandpass + Hann-windowed circular matched filter for FMCW
         ref = fmcw * hann(self._n)
@@ -427,7 +443,7 @@ class SonarEngine:
         self._cal_dop_r: list[float] = []
         self._cal_progress = 0.0
 
-        # Adaptive environment state & rolling 2.5 s guard-band RMS history
+        # Adaptive environment state & rolling 2.5 s guard/speech RMS history
         self._env_mode: EnvironmentMode = self.cfg.environment_mode
         self._active_env: EnvironmentName = (
             "balanced" if self._env_mode == "auto" else self._env_mode
@@ -436,6 +452,7 @@ class SonarEngine:
         self._env_candidate_time: float = 0.0
         guard_maxlen = max(12, int(round(self.cfg.ambient_window_sec * self.cfg.fps)))
         self._guard_history: deque[float] = deque(maxlen=guard_maxlen)
+        self._speech_history: deque[float] = deque(maxlen=guard_maxlen)
         self._last_ambient_db: float = -60.0
         self._last_frame_ts: float | None = None
 
@@ -451,11 +468,11 @@ class SonarEngine:
 
     @property
     def tx_left(self) -> np.ndarray:
-        return np.clip(self._base_tx_left * self._gain_scale, -0.90, 0.90)
+        return np.clip(self._base_tx_left * self._gain_scale, -0.85, 0.85)
 
     @property
     def tx_right(self) -> np.ndarray:
-        return np.clip(self._base_tx_right * self._gain_scale, -0.90, 0.90)
+        return np.clip(self._base_tx_right * self._gain_scale, -0.85, 0.85)
 
     @property
     def stereo_mode(self) -> bool:
@@ -530,9 +547,9 @@ class SonarEngine:
 
     def _sync_tx_gain(self) -> None:
         target = self.active_profile.tx_gain_target
-        # Scale base 0.76 peak safely up to <= 0.90 in loud mode
         scale = target / 0.72
-        max_allowed = 0.90 / max(1e-3, self.cfg.cw_amp + self.cfg.fmcw_amp)
+        peak_base = max(1e-3, 2.0 * self.cfg.cw_amp + self.cfg.fmcw_amp)
+        max_allowed = 0.85 / peak_base
         self._gain_scale = max(0.1, min(max_allowed, scale))
 
     def start(self) -> None:
@@ -541,7 +558,7 @@ class SonarEngine:
         self._running = True
         if self.cfg.mock_audio:
             self._stereo_mode = True
-            logger.info("SonarEngine started in MOCK stereo CW+FMCW mode (48 kHz)")
+            logger.info("SonarEngine started in MOCK 100 Hz multi-tone stereo mode (48 kHz)")
             return
 
         import sounddevice as sd
@@ -576,25 +593,25 @@ class SonarEngine:
                 txl = self._base_tx_left
                 txr = self._base_tx_right
                 if end <= n:
-                    outdata[:, 0] = np.clip(txl[c:end] * scale, -0.90, 0.90)
-                    outdata[:, 1] = np.clip(txr[c:end] * scale, -0.90, 0.90)
+                    outdata[:, 0] = np.clip(txl[c:end] * scale, -0.85, 0.85)
+                    outdata[:, 1] = np.clip(txr[c:end] * scale, -0.85, 0.85)
                     self._tx_cursor = 0 if end == n else end
                 else:
                     first = n - c
-                    outdata[:first, 0] = np.clip(txl[c:] * scale, -0.90, 0.90)
-                    outdata[first:, 0] = np.clip(txl[: frames - first] * scale, -0.90, 0.90)
-                    outdata[:first, 1] = np.clip(txr[c:] * scale, -0.90, 0.90)
-                    outdata[first:, 1] = np.clip(txr[: frames - first] * scale, -0.90, 0.90)
+                    outdata[:first, 0] = np.clip(txl[c:] * scale, -0.85, 0.85)
+                    outdata[first:, 0] = np.clip(txl[: frames - first] * scale, -0.85, 0.85)
+                    outdata[:first, 1] = np.clip(txr[c:] * scale, -0.85, 0.85)
+                    outdata[first:, 1] = np.clip(txr[: frames - first] * scale, -0.85, 0.85)
                     self._tx_cursor = frames - first
             else:
                 txm = self._base_tx_mono
                 if end <= n:
-                    outdata[:, 0] = np.clip(txm[c:end] * scale, -0.90, 0.90)
+                    outdata[:, 0] = np.clip(txm[c:end] * scale, -0.85, 0.85)
                     self._tx_cursor = 0 if end == n else end
                 else:
                     first = n - c
-                    outdata[:first, 0] = np.clip(txm[c:] * scale, -0.90, 0.90)
-                    outdata[first:, 0] = np.clip(txm[: frames - first] * scale, -0.90, 0.90)
+                    outdata[:first, 0] = np.clip(txm[c:] * scale, -0.85, 0.85)
+                    outdata[first:, 0] = np.clip(txm[: frames - first] * scale, -0.85, 0.85)
                     self._tx_cursor = frames - first
 
             rx = indata[:, 0].copy()
@@ -621,8 +638,10 @@ class SonarEngine:
         stream.start()
         self._stream = stream
         logger.info(
-            "SonarEngine started live CoreAudio stream at %d Hz (stereo=%s)",
+            "SonarEngine started live 100 Hz multi-tone CoreAudio stream at %d Hz (L=%s, R=%s, stereo=%s)",
             self.cfg.fs,
+            self.cfg.f_left_tones,
+            self.cfg.f_right_tones,
             self._stereo_mode,
         )
 
@@ -669,6 +688,8 @@ class SonarEngine:
             self._bg_fast = None
             self._bg_slow = None
             self._cw_r_slow_bg = None
+            for st in (*self._left_states, *self._right_states):
+                st.static_vec = None
 
     def _classify_raw_env(self, med_guard: float) -> EnvironmentName:
         if not self._calibrated:
@@ -706,29 +727,82 @@ class SonarEngine:
 
         return self._active_env
 
-    def _compute_cw_doppler(
+    def _mrc_side_spectrum(
+        self,
+        states: list[_ToneDemodState],
+    ) -> tuple[float, float, float, np.ndarray]:
+        """Combines 2 orthogonal CW tones per speaker via SNR-weighted Maximal-Ratio Combining."""
+        freqs = self._cw_freqs
+        pos_m = self._cw_pos_mask
+        neg_m = self._cw_neg_mask
+        band_m = pos_m | neg_m
+        f_band = freqs[band_m]
+
+        specs: list[np.ndarray] = []
+        weights: list[float] = []
+        vel_num = 0.0
+        vel_den = 0.0
+
+        for st in states:
+            spec = np.abs(np.fft.fftshift(np.fft.fft(st.ring * self._cw_win))) ** 2
+            car_p = float(np.sum(spec[self._cw_carrier_mask])) + 1e-12
+            st.last_carrier = car_p
+            norm_spec = spec / car_p
+            specs.append(norm_spec)
+            weights.append(car_p)
+
+            p_b = norm_spec[band_m]
+            w_b = float(np.sum(p_b)) * car_p
+            if w_b > 1e-12:
+                v_tone = float(np.sum(f_band * p_b) / (float(np.sum(p_b)) + 1e-12)) * (
+                    SPEED_OF_SOUND_CM_S / (2.0 * st.freq_hz)
+                )
+                vel_num += w_b * v_tone
+                vel_den += w_b
+
+        w_sum = sum(weights) + 1e-12
+        mrc = sum((w / w_sum) * sp for w, sp in zip(weights, specs))
+        e_pos = float(np.sum(mrc[pos_m]))
+        e_neg = float(np.sum(mrc[neg_m]))
+        vel = (vel_num / vel_den) if vel_den > 1e-12 else 0.0
+        return e_pos, e_neg, vel, mrc
+
+    def _compute_cw_doppler_100hz(
         self, arr: np.ndarray, skip_ring_update: bool = False
-    ) -> tuple[float, float, float, float, float, float, float, np.ndarray, np.ndarray, complex]:
-        """Runs phase-continuous complex I/Q demodulation + 256-pt Hann FFT for L & R CW."""
+    ) -> tuple[
+        float,
+        float,
+        float,
+        float,
+        float,
+        float,
+        float,
+        np.ndarray,
+        np.ndarray,
+        complex,
+        np.ndarray,
+    ]:
+        """Runs 100 Hz (4 × 10 ms sub-hop) multi-tone MRC + LLAP LEVD static-vector Doppler."""
+        decim = self.cfg.cw_decim
+        sub_count = max(1, self.cfg.subframe_count)
+        sub_n = self._n // sub_count
+        sub_kin = np.zeros((sub_count, 8), dtype=np.float32)
+
+        # Mix & low-pass all 4 tones continuously across the 40 ms block (zero boundary clicks)
+        bb_left_all: list[np.ndarray] = []
+        bb_right_all: list[np.ndarray] = []
         if not skip_ring_update:
-            mix_l = arr * self._lo_l
-            mix_r = arr * self._lo_r
+            for st in self._left_states:
+                lp, st.zi = sosfilt(self._cw_lpf_sos, arr * st.lo, zi=st.zi)
+                bb_left_all.append(lp[::decim])
+            for st in self._right_states:
+                lp, st.zi = sosfilt(self._cw_lpf_sos, arr * st.lo, zi=st.zi)
+                bb_right_all.append(lp[::decim])
 
-            lp_l, self._cw_zi_l = sosfilt(self._cw_lpf_sos, mix_l, zi=self._cw_zi_l)
-            lp_r, self._cw_zi_r = sosfilt(self._cw_lpf_sos, mix_r, zi=self._cw_zi_r)
-
-            decim = self.cfg.cw_decim
-            bb_l = lp_l[::decim]
-            bb_r = lp_r[::decim]
-            k = bb_l.size
-
-            self._cw_ring_l = np.roll(self._cw_ring_l, -k)
-            self._cw_ring_r = np.roll(self._cw_ring_r, -k)
-            self._cw_ring_l[-k:] = bb_l
-            self._cw_ring_r[-k:] = bb_r
-
-            # Frame-averaged slow Right CW I/Q for contactless breathing (DC-removed via slow EMA)
-            cw_r_mean = complex(np.mean(bb_r))
+        cw_r_slow = 0j
+        if not skip_ring_update and bb_right_all:
+            # Frame-averaged slow Right CW (primary clean tone) for NeuroKit2 breathing
+            cw_r_mean = complex(np.mean(bb_right_all[0]))
             if self._cw_r_slow_bg is None:
                 self._cw_r_slow_bg = cw_r_mean
             cw_r_slow = cw_r_mean - self._cw_r_slow_bg
@@ -736,69 +810,97 @@ class SonarEngine:
                 (1.0 - self.cfg.slow_bg_alpha) * self._cw_r_slow_bg
                 + self.cfg.slow_bg_alpha * cw_r_mean
             )
-        else:
-            cw_r_slow = 0j
 
-        # 256-pt Hann-windowed centered complex FFT
-        spec_l = np.abs(np.fft.fftshift(np.fft.fft(self._cw_ring_l * self._cw_win))) ** 2
-        spec_r = np.abs(np.fft.fftshift(np.fft.fft(self._cw_ring_r * self._cw_win))) ** 2
+        e_l_pos = e_l_neg = e_r_pos = e_r_neg = vel_l = vel_r = lr_bal = 0.0
+        mrc_l = np.zeros(self.cfg.cw_fft_len, dtype=np.float64)
+        mrc_r = np.zeros(self.cfg.cw_fft_len, dtype=np.float64)
 
-        car_l = float(np.sum(spec_l[self._cw_carrier_mask])) + 1e-12
-        car_r = float(np.sum(spec_r[self._cw_carrier_mask])) + 1e-12
+        bb_per_sub = max(1, (sub_n // decim))
+        for s_idx in range(sub_count):
+            if not skip_ring_update:
+                s0 = s_idx * bb_per_sub
+                s1 = s0 + bb_per_sub
+                for st, bb in zip(self._left_states, bb_left_all):
+                    seg = bb[s0:s1]
+                    if seg.size > 0:
+                        # LLAP-style LEVD static-vector tracking (preserves slow drift, subtracts DC)
+                        seg_m = complex(np.mean(seg))
+                        if st.static_vec is None:
+                            st.static_vec = seg_m
+                        else:
+                            st.static_vec = 0.996 * st.static_vec + 0.004 * seg_m
+                        st.ring = np.roll(st.ring, -seg.size)
+                        st.ring[-seg.size :] = seg
+                for st, bb in zip(self._right_states, bb_right_all):
+                    seg = bb[s0:s1]
+                    if seg.size > 0:
+                        seg_m = complex(np.mean(seg))
+                        if st.static_vec is None:
+                            st.static_vec = seg_m
+                        else:
+                            st.static_vec = 0.996 * st.static_vec + 0.004 * seg_m
+                        st.ring = np.roll(st.ring, -seg.size)
+                        st.ring[-seg.size :] = seg
 
-        pos_m = self._cw_pos_mask
-        neg_m = self._cw_neg_mask
-        freqs = self._cw_freqs
+            elp, eln, vl, ml = self._mrc_side_spectrum(self._left_states)
+            erp, ern, vr, mr = self._mrc_side_spectrum(self._right_states)
+            elt = elp + eln
+            ert = erp + ern
+            dr_l = elt / max(self._doppler_l_mu, 1e-6)
+            dr_r = ert / max(self._doppler_r_mu, 1e-6)
+            lb = float((dr_r - dr_l) / (dr_r + dr_l + 1e-12))
+            sub_kin[s_idx] = (elp, eln, erp, ern, vl, vr, lb, max(dr_l, dr_r))
 
-        e_l_pos = float(np.sum(spec_l[pos_m])) / car_l
-        e_l_neg = float(np.sum(spec_l[neg_m])) / car_l
-        e_r_pos = float(np.sum(spec_r[pos_m])) / car_r
-        e_r_neg = float(np.sum(spec_r[neg_m])) / car_r
+            e_l_pos += elp
+            e_l_neg += eln
+            e_r_pos += erp
+            e_r_neg += ern
+            vel_l += vl
+            vel_r += vr
+            lr_bal += lb
+            mrc_l += ml
+            mrc_r += mr
 
-        band_m = pos_m | neg_m
-        p_band_l = spec_l[band_m]
-        p_band_r = spec_r[band_m]
-        f_band = freqs[band_m]
+        inv_s = 1.0 / float(sub_count)
+        e_l_pos *= inv_s
+        e_l_neg *= inv_s
+        e_r_pos *= inv_s
+        e_r_neg *= inv_s
+        vel_l *= inv_s
+        vel_r *= inv_s
+        lr_bal *= inv_s
+        mrc_l *= inv_s
+        mrc_r *= inv_s
 
-        sum_l = float(np.sum(p_band_l))
-        sum_r = float(np.sum(p_band_r))
-        vel_l_cms = (
-            float(np.sum(f_band * p_band_l) / sum_l) * (SPEED_OF_SOUND_CM_S / (2.0 * self.cfg.f_left))
-            if sum_l > 1e-12
-            else 0.0
-        )
-        vel_r_cms = (
-            float(np.sum(f_band * p_band_r) / sum_r) * (SPEED_OF_SOUND_CM_S / (2.0 * self.cfg.f_right))
-            if sum_r > 1e-12
-            else 0.0
-        )
-
-        e_l_tot = e_l_pos + e_l_neg
-        e_r_tot = e_r_pos + e_r_neg
-        lr_balance = float((e_r_tot - e_l_tot) / (e_r_tot + e_l_tot + 1e-12))
-
-        dop_spec_l = _downsample_spectrum(freqs, spec_l / car_l, self.cfg.cw_spec_max_hz, self.cfg.cw_spec_bins)
-        dop_spec_r = _downsample_spectrum(freqs, spec_r / car_r, self.cfg.cw_spec_max_hz, self.cfg.cw_spec_bins)
+        dop_spec_l = _downsample_spectrum(self._cw_freqs, mrc_l, self.cfg.cw_spec_max_hz, self.cfg.cw_spec_bins)
+        dop_spec_r = _downsample_spectrum(self._cw_freqs, mrc_r, self.cfg.cw_spec_max_hz, self.cfg.cw_spec_bins)
 
         return (
             e_l_pos,
             e_l_neg,
             e_r_pos,
             e_r_neg,
-            vel_l_cms,
-            vel_r_cms,
-            lr_balance,
+            vel_l,
+            vel_r,
+            lr_bal,
             dop_spec_l,
             dop_spec_r,
             cw_r_slow,
+            sub_kin,
         )
 
     def _compute_cw_snrs(self, arr: np.ndarray) -> tuple[float, float]:
         pwr = np.abs(np.fft.rfft(arr * self._rx_win)) ** 2
         noise_bins = pwr[self._snr_noise_mask]
         noise_med = float(np.median(noise_bins)) + 1e-18 if noise_bins.size else 1e-12
-        pk_l = float(np.max(pwr[self._snr_left_mask])) if np.any(self._snr_left_mask) else 1e-12
-        pk_r = float(np.max(pwr[self._snr_right_mask])) if np.any(self._snr_right_mask) else 1e-12
+        pk_l = max(
+            (float(np.max(pwr[m])) for m in self._snr_left_masks if np.any(m)),
+            default=1e-12,
+        )
+        pk_r = max(
+            (float(np.max(pwr[m])) for m in self._snr_right_masks if np.any(m)),
+            default=1e-12,
+        )
         return (
             round(10.0 * math.log10(max(1e-18, pk_l) / noise_med), 1),
             round(10.0 * math.log10(max(1e-18, pk_r) / noise_med), 1),
@@ -821,15 +923,19 @@ class SonarEngine:
         idx = self._frame_index
         self._frame_index += 1
 
-        # 1. Guard-band acoustic ambient noise monitor (13.5–15.8 kHz)
+        # 1. Ultrasonic guard-band (15.0–16.3 kHz) + broadband speech/knock probe (2–12 kHz)
         guard_arr, self._guard_zi = sosfilt(self._guard_sos, arr, zi=self._guard_zi)
         guard_rms = float(np.sqrt(np.mean(guard_arr * guard_arr)))
+        speech_arr, self._speech_zi = sosfilt(self._speech_sos, arr, zi=self._speech_zi)
+        speech_rms = float(np.sqrt(np.mean(speech_arr * speech_arr)))
         ambient_db = float(20.0 * math.log10(guard_rms + 1e-9))
         self._last_ambient_db = ambient_db
 
         has_guard_hist = len(self._guard_history) >= 8
         med_guard = float(np.median(self._guard_history)) if self._guard_history else guard_rms
+        med_speech = float(np.median(self._speech_history)) if self._speech_history else speech_rms
         self._guard_history.append(guard_rms)
+        self._speech_history.append(speech_rms)
 
         with self._lock:
             active_env = self._update_environment(med_guard, dt)
@@ -841,7 +947,7 @@ class SonarEngine:
             and guard_rms > profile.transient_mult * med_guard
         )
 
-        # 2. Stereo CW Baseband I/Q Demodulator (freeze ring & filter state during clap spikes)
+        # 2. 100 Hz sub-frame Multi-Tone MRC Stereo CW Doppler + LLAP I/Q
         (
             e_l_pos,
             e_l_neg,
@@ -853,7 +959,8 @@ class SonarEngine:
             dop_spec_l,
             dop_spec_r,
             cw_r_slow,
-        ) = self._compute_cw_doppler(arr, skip_ring_update=guard_jump)
+            sub_kin,
+        ) = self._compute_cw_doppler_100hz(arr, skip_ring_update=guard_jump)
 
         if idx % 5 == 0 or idx == self.cfg.warmup_frames:
             self._last_left_snr_db, self._last_right_snr_db = self._compute_cw_snrs(arr)
@@ -864,7 +971,13 @@ class SonarEngine:
         doppler_ratio_r = e_r_tot / max(self._doppler_r_mu, 1e-6)
         doppler_ratio = max(doppler_ratio_l, doppler_ratio_r)
 
-        # 3. FMCW Range Channel (stateful 8th-order SOS bandpass 18.8–20.3 kHz + matched filter)
+        # Ultrasonic-to-broadband ratio separates true hand echoes from speech/claps/knocks
+        speech_jump = speech_rms / max(med_speech, 1e-4)
+        guard_jump_ratio = guard_rms / max(med_guard, 1e-4)
+        ambient_jump = max(1.0, 0.5 * (speech_jump + guard_jump_ratio))
+        ultrasonic_guard_ratio = float(doppler_ratio / ambient_jump)
+
+        # 3. FMCW Range Channel (lightweight static-range / hold / breathing assist)
         bp_arr, self._bp_zi = sosfilt(self._bp_sos, arr, zi=self._bp_zi)
         z = np.fft.ifft(np.fft.fft(bp_arr) * self._matched_filter)
         mag = np.abs(z)
@@ -913,6 +1026,8 @@ class SonarEngine:
                 left_snr_db=self._last_left_snr_db,
                 right_snr_db=self._last_right_snr_db,
                 stereo_mode=self._stereo_mode,
+                subframe_kinematics=np.zeros((self.cfg.subframe_count, 8), dtype=np.float32),
+                ultrasonic_guard_ratio=1.0,
             )
 
         if self._direct_bin is None:
@@ -961,9 +1076,11 @@ class SonarEngine:
                     left_snr_db=self._last_left_snr_db,
                     right_snr_db=self._last_right_snr_db,
                     stereo_mode=self._stereo_mode,
+                    subframe_kinematics=sub_kin,
+                    ultrasonic_guard_ratio=ultrasonic_guard_ratio,
                 )
 
-        # Direct-path align & phase lock (guarded when |z0| < 1e-3)
+        # Direct-path align & phase lock
         z_shift = np.roll(z, -self._direct_bin)
         z0 = z_shift[0]
         z0_mag = float(abs(z0))
@@ -990,7 +1107,11 @@ class SonarEngine:
                 noise_floor = max(med * 1.4826, float(np.std(fast_mag)) * 0.9, 0.03)
                 fast_energy_z = np.maximum(0.0, (fast_mag - med) / noise_floor)
 
-            blast_ratio = float(np.mean(fast_energy_z > 2.5)) if fast_energy_z.size else 0.0
+            # Relative blast check: a true broadband impulse lifts most bins near peak,
+            # whereas a strong nearby hand produces a localized peak with low sidelobes.
+            peak_z = float(np.max(fast_energy_z)) if fast_energy_z.size else 0.0
+            blast_thresh = max(2.5, 0.35 * peak_z)
+            blast_ratio = float(np.mean(fast_energy_z > blast_thresh)) if fast_energy_z.size else 0.0
             noise_gated = bool(guard_jump or blast_ratio > profile.blast_bin_ratio)
 
             if not noise_gated:
@@ -1003,7 +1124,7 @@ class SonarEngine:
                     + self.cfg.slow_bg_alpha * z_range
                 )
 
-            # 4. Unified Room Calibration (FMCW + Stereo CW Doppler idle floors)
+            # 4. Unified Room Calibration (FMCW + Multi-Tone Stereo CW Doppler idle floors)
             cal_active = self._calibrating
             cal_progress = self._cal_progress
             if self._calibrating:
@@ -1031,7 +1152,6 @@ class SonarEngine:
                     dr_med = float(np.median(dr))
                     dl_p95 = float(np.percentile(dl, 95))
                     dr_p95 = float(np.percentile(dr, 95))
-                    # Guard against speaker/room CW sideband bursts (e.g. ±25/50 Hz idle peaks)
                     self._doppler_l_mu = max(dl_med, dl_p95 * 0.85, 1e-4)
                     self._doppler_r_mu = max(dr_med, dr_p95 * 0.85, 1e-4)
                     self._doppler_l_sigma = max(1.4826 * float(np.median(np.abs(dl - dl_med))), 1e-4)
@@ -1101,4 +1221,6 @@ class SonarEngine:
             left_snr_db=self._last_left_snr_db,
             right_snr_db=self._last_right_snr_db,
             stereo_mode=self._stereo_mode,
+            subframe_kinematics=sub_kin,
+            ultrasonic_guard_ratio=ultrasonic_guard_ratio,
         )
