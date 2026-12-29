@@ -1107,12 +1107,15 @@ class SonarEngine:
                 noise_floor = max(med * 1.4826, float(np.std(fast_mag)) * 0.9, 0.03)
                 fast_energy_z = np.maximum(0.0, (fast_mag - med) / noise_floor)
 
-            # Relative blast check: a true broadband impulse lifts most bins near peak,
-            # whereas a strong nearby hand produces a localized peak with low sidelobes.
+            # Broadband impulse gate: a genuine clap/bang spikes the guard/speech bands (15–16.3 kHz
+            # or 2–12 kHz). Never self-gate a smooth close-range ultrasonic hand reflection as noise!
             peak_z = float(np.max(fast_energy_z)) if fast_energy_z.size else 0.0
             blast_thresh = max(2.5, 0.35 * peak_z)
             blast_ratio = float(np.mean(fast_energy_z > blast_thresh)) if fast_energy_z.size else 0.0
-            noise_gated = bool(guard_jump or blast_ratio > profile.blast_bin_ratio)
+            is_broadband_blast = (blast_ratio > profile.blast_bin_ratio) and (
+                guard_jump_ratio > 1.8 or speech_jump > 2.2
+            )
+            noise_gated = bool(guard_jump or is_broadband_blast)
 
             if not noise_gated:
                 self._bg_fast = (

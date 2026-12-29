@@ -198,7 +198,13 @@ class DSPKinematicClassifier(BaseGestureClassifier):
                 self._pending_gesture = best_gesture
                 self._pending_count = 1
 
-            needed = max(2, prof.min_confirm_frames - 1) if pulse_verified else prof.min_confirm_frames
+            needed = (
+                max(2, prof.min_confirm_frames - 1)
+                if pulse_verified
+                else max(3, prof.min_confirm_frames)
+                if best_gesture in ("push", "pull")
+                else prof.min_confirm_frames
+            )
             if self._pending_count >= needed:
                 self._active_gesture = best_gesture
                 self._latch_until = now + (prof.latch_ms / 1000.0)

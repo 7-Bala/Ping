@@ -83,8 +83,9 @@ export function SonarProofDrawer({
       setVivaDone(true);
       return;
     }
+    // Guided Viva Room Lock wizard timer (1.6s ready -> 2.0s live capture window -> peak-burst extract)
     if (vivaPhase === 'ready') {
-      const t = window.setTimeout(() => setVivaPhase('capture'), 2000);
+      const t = window.setTimeout(() => setVivaPhase('capture'), 1600);
       return () => window.clearTimeout(t);
     }
     const t = window.setTimeout(() => {
@@ -96,7 +97,7 @@ export function SonarProofDrawer({
         setVivaPhase('ready');
         setVivaStep(vivaStep + 1);
       }
-    }, 1200);
+    }, 2000);
     return () => window.clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [vivaStep, vivaPhase]);
@@ -499,6 +500,15 @@ export function SonarProofDrawer({
         <span className={telemetry.chassisVeto ? 'sensor-veto' : telemetry.imuActive ? 'sensor-on' : ''}>
           IMU Veto: {telemetry.chassisVeto ? 'Hold' : telemetry.imuActive ? 'On' : 'Off'}
         </span>
+      </div>
+      <div className="sensor-status-line tabular-nums" aria-label="Live classifier gate status">
+        <span>Gate: {telemetry.gateStatus || 'Ready'}</span>
+        {(telemetry.lastShotPeakRatio ?? 0) > 0 && (
+          <>
+            <span className="sep">·</span>
+            <span>Last Shot: {(telemetry.lastShotPeakRatio ?? 0).toFixed(1)}×</span>
+          </>
+        )}
       </div>
 
       {wsUrl && !telemetry.connected && (

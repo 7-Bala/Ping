@@ -175,6 +175,14 @@ function parseIncomingTelemetry(raw: string, fallback: PingTelemetry): PingTelem
       typeof parsed.roomProfileLoaded === 'boolean'
         ? parsed.roomProfileLoaded
         : fallback.roomProfileLoaded,
+    gateStatus:
+      typeof parsed.gateStatus === 'string' && parsed.gateStatus.length > 0
+        ? parsed.gateStatus
+        : fallback.gateStatus ?? 'Ready',
+    lastShotPeakRatio:
+      typeof parsed.lastShotPeakRatio === 'number' && Number.isFinite(parsed.lastShotPeakRatio)
+        ? Math.max(0, parsed.lastShotPeakRatio)
+        : fallback.lastShotPeakRatio ?? 0,
   };
 }
 

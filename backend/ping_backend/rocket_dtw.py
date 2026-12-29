@@ -338,6 +338,118 @@ class MiniROCKETExtractor:
         return np.stack([self.transform_one(t) for t in trajs], axis=0).astype(np.float32)
 
 
+def extract_room_signature(traj_12: np.ndarray) -> np.ndarray:
+    """168-d room-matching signature: 72-d kinematics + 12x8 temporal envelope summary."""
+    t = np.asarray(traj_12, dtype=np.float32)
+    k72 = extract_rich_kinematics(t)
+    c_len, t_len = t.shape
+    if t_len == 40:
+        t8 = t.reshape(c_len, 8, 5).mean(axis=2).reshape(-1)
+    else:
+        src_x = np.linspace(0.0, 1.0, t_len, dtype=np.float64)
+        dst_x = np.linspace(0.0, 1.0, 8, dtype=np.float64)
+        t8 = np.stack([np.interp(dst_x, src_x, t[c]) for c in range(c_len)], axis=0).reshape(-1)
+    return np.nan_to_num(
+        np.concatenate([k72, t8.astype(np.float32)], axis=0),
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0,
+    ).astype(np.float32)
+
+
+def compute_room_match_logits(
+    traj_6: np.ndarray,
+    kin_vec: np.ndarray,
+    dtw_bank: DTWTemplateBank,
+    live_kin_templates: dict[PingGesture, list[np.ndarray]],
+    idle_kin_baseline: np.ndarray | None = None,
+    dtw_temp: float = 0.34,
+    kin_scale: float = 6.0,
+    motion_active: bool = True,
+) -> tuple[np.ndarray, int]:
+    """Sharp room-first logits blending live DTW trajectories + room-standardized cosine similarity.
+
+    Standardizing across all locked live shots cancels the common positive-energy offset so
+    every gesture points in a distinct direction (`wave != push != pull != hold != ...`).
+    Returns `(logits_8, num_locked_non_idle_gestures)`.
+    """
+    q_dtw = np.asarray(traj_6, dtype=np.float32)
+    q_raw = np.asarray(kin_vec, dtype=np.float32)
+
+    # Collect matching-dimension live templates across all non-idle classes for room standardization
+    all_vecs: list[np.ndarray] = []
+    for g in PING_GESTURES:
+        if g == "idle":
+            continue
+        for tk in live_kin_templates.get(g, []):
+            if tk.size == q_raw.size:
+                all_vecs.append(tk)
+
+    use_std = len(all_vecs) >= 2
+    if use_std:
+        mat = np.stack(all_vecs, axis=0)
+        mu_room = mat.mean(axis=0)
+        sd_room = np.maximum(mat.std(axis=0), 0.25)
+        q_c = (q_raw - mu_room) / sd_room
+    elif idle_kin_baseline is not None and idle_kin_baseline.size == q_raw.size:
+        mu_room = idle_kin_baseline
+        sd_room = np.ones_like(q_raw)
+        q_c = q_raw - mu_room
+    else:
+        mu_room = np.zeros_like(q_raw)
+        sd_room = np.ones_like(q_raw)
+        q_c = q_raw
+    q_norm = float(np.linalg.norm(q_c)) + 1e-6
+
+    logits = np.full(len(PING_GESTURES), -4.5, dtype=np.float32)
+    locked_active = 0
+
+    for ci, g in enumerate(PING_GESTURES):
+        if g == "idle":
+            if idle_kin_baseline is not None and idle_kin_baseline.size == q_raw.size:
+                idle_dist = float(np.linalg.norm(q_raw - idle_kin_baseline)) / (
+                    float(np.linalg.norm(idle_kin_baseline)) + 4.0
+                )
+                logits[ci] = (
+                    float(2.8 - 2.6 * idle_dist)
+                    if not motion_active
+                    else float(-2.6 - 1.0 * idle_dist)
+                )
+            else:
+                logits[ci] = 2.0 if not motion_active else -2.6
+            continue
+
+        live_dtw = dtw_bank.live_templates.get(g, [])
+        live_kin = [tk for tk in live_kin_templates.get(g, []) if tk.size == q_raw.size]
+        if not live_dtw and not live_kin:
+            continue
+        locked_active += 1
+
+        d_score = -4.0
+        if live_dtw:
+            best_d = min(banded_dtw_distance(q_dtw, tmpl, band=dtw_bank.band) for tmpl in live_dtw)
+            d_score = float((1.55 - best_d) / max(0.12, dtw_temp))
+
+        k_score = -4.0
+        if live_kin:
+            best_cos = -1.0
+            for tk in live_kin:
+                t_c = (tk - mu_room) / sd_room
+                cos = float(np.dot(q_c, t_c) / (q_norm * (float(np.linalg.norm(t_c)) + 1e-6)))
+                if cos > best_cos:
+                    best_cos = cos
+            k_score = float(best_cos * kin_scale)
+
+        if live_dtw and live_kin:
+            logits[ci] = 0.35 * d_score + 0.65 * k_score
+        elif live_kin:
+            logits[ci] = k_score
+        else:
+            logits[ci] = d_score
+
+    return logits, locked_active
+
+
 def banded_dtw_distance(a: np.ndarray, b: np.ndarray, band: int = 4) -> float:
     """Fast Sakoe-Chiba banded DTW distance between two `(C, T)` multivariate sequences."""
     _, t_a = a.shape

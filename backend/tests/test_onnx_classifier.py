@@ -238,13 +238,14 @@ def test_missing_model_falls_back_gracefully_to_dsp() -> None:
         assert h["classifierMode"] == "dsp"
 
 
-def test_websocket_onnx_health_live_switch_and_adaptation() -> None:
+def test_websocket_onnx_health_live_switch_and_adaptation(tmp_path: Path) -> None:
     cfg = SonarConfig(
         warmup_frames=2,
         lock_frames=3,
         startup_calibration_sec=0.0,
         mock_audio=True,
         classifier_mode="onnx",
+        live_room_profile_path=str(tmp_path / "live_room_profile.npz"),
     )
     app = create_app(cfg)
 

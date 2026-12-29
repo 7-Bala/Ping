@@ -190,3 +190,135 @@ def test_persistent_live_room_profile_save_load_and_reset(tmp_path: Path) -> Non
     assert not profile_path.exists()
     assert not clf2.room_profile_loaded
     assert clf2.adapted_shot_count == 0
+
+
+def _phase65_traj(name: str, t0: float, jit: float = 1.0):
+    if name == "wave":
+        return lambda t: (
+            np.zeros_like(t),
+            32.0 + 9.0 * np.sin(2.0 * np.pi * 2.2 * (t - t0) * jit),
+            np.where((t >= t0) & (t <= t0 + 1.1), 0.48, 0.0),
+        )
+    if name == "push":
+        return lambda t: (
+            np.zeros_like(t),
+            58.0 - 38.0 * np.clip((t - t0) / (0.8 * jit), 0.0, 1.0),
+            np.where((t >= t0) & (t <= t0 + 0.8 * jit), 0.50, 0.0),
+        )
+    if name == "pull":
+        return lambda t: (
+            np.zeros_like(t),
+            22.0 + 38.0 * np.clip((t - t0) / (0.8 * jit), 0.0, 1.0),
+            np.where((t >= t0) & (t <= t0 + 0.8 * jit), 0.50, 0.0),
+        )
+    if name == "hold":
+        return lambda t: (
+            np.zeros_like(t),
+            np.full_like(t, 28.0),
+            np.where((t >= t0) & (t <= t0 + 1.4), 0.52, 0.0),
+        )
+    if name == "double_tap":
+        def _fn(t: np.ndarray):
+            tau = t - t0
+            g = np.maximum(
+                np.exp(-((tau - 0.25) / 0.065) ** 2),
+                np.exp(-((tau - 0.65) / 0.065) ** 2),
+            )
+            return np.zeros_like(t), 26.0 - 11.0 * g, 0.52 * np.where(g > 0.18, g, 0.0)
+        return _fn
+    if name == "orbit":
+        return lambda t: (
+            22.0 * np.cos(2.0 * np.pi * 0.85 * (t - t0) * jit),
+            32.0 + 10.0 * np.sin(2.0 * np.pi * 0.85 * (t - t0) * jit),
+            np.where((t >= t0) & (t <= t0 + 1.25), 0.48, 0.0),
+        )
+    return lambda t: (
+        -34.0 + 70.0 * np.clip((t - t0) / (0.72 * jit), 0.0, 1.0),
+        np.full_like(t, 24.0),
+        np.where((t >= t0) & (t <= t0 + 0.72 * jit), 0.52, 0.0),
+    )
+
+
+def test_phase65_all_7_gestures_trigger_after_room_lock_and_loud_idle_zero_fp(tmp_path: Path) -> None:
+    from ping_backend.server import PingPipelineRuntime
+
+    cfg = SonarConfig(
+        warmup_frames=6,
+        lock_frames=6,
+        startup_calibration_sec=1.6,
+        environment_mode="balanced",
+        mock_audio=True,
+        live_room_profile_path=str(tmp_path / "live_room_profile.npz"),
+    )
+    rt = PingPipelineRuntime(cfg)
+    assert rt.onnx_classifier is not None
+    src = rt.engine.mock_source
+    assert src is not None
+    src.set_noise_profile("balanced")
+    src.chest_amp_cm = 0.0
+    src.set_target(None)
+    rt.engine.start()
+
+    t = 0.0
+    for _ in range(70):
+        rt._step_once(src.next_frame(), timestamp=t)
+        t += 0.04
+
+    active_gestures = [g for g in PING_GESTURES if g != "idle"]
+    # Simulate Viva Room Lock (2 shots/gesture, with 0.4s quiet tail after gesture before capture!)
+    for g in active_gestures:
+        for jit in (0.96, 1.05):
+            src.set_trajectory(_phase65_traj(g, t, jit))
+            for _ in range(36):
+                rt._step_once(src.next_frame(), timestamp=t)
+                t += 0.04
+            src.set_target(None)
+            for _ in range(10):
+                rt._step_once(src.next_frame(), timestamp=t)
+                t += 0.04
+            assert rt.onnx_classifier.record_support_shot(g) is True
+            # Peak-burst extraction must capture the real gesture (> 10x), NOT the quiet tail!
+            assert rt.onnx_classifier.last_shot_peak_ratio >= 10.0, f"{g} captured quiet tail: {rt.onnx_classifier.last_shot_peak_ratio}"
+            for _ in range(15):
+                rt._step_once(src.next_frame(), timestamp=t)
+                t += 0.04
+
+    # Held-out bursts (speed jitter ±12%): all 7 active gestures leave idle and match exact class!
+    exact = 0
+    total = 0
+    for g in active_gestures:
+        for jit in (0.89, 1.12):
+            rt.onnx_classifier.reset_pending_state()
+            src.set_trajectory(_phase65_traj(g, t, jit))
+            fired: list[tuple[str, float]] = []
+            for _ in range(52):
+                tel = rt._step_once(src.next_frame(), timestamp=t)
+                t += 0.04
+                if tel.gesture != "idle":
+                    fired.append((tel.gesture, tel.confidence))
+            src.set_target(None)
+            for _ in range(25):
+                rt._step_once(src.next_frame(), timestamp=t)
+                t += 0.04
+            total += 1
+            assert fired, f"{g} (jit={jit}) stayed stuck on idle!"
+            assert fired[0][0] == g, f"expected {g}, got {fired[0][0]} (conf={fired[0][1]:.2f})"
+            if g != "hold":
+                assert max(c for _, c in fired) >= 0.70, f"{g} confidence too low: {fired}"
+            exact += 1
+    assert exact == total
+
+    # 10 s loud room idle + 5 claps -> 0 false positives
+    src.set_noise_profile("loud")
+    src.set_target(None)
+    rt.onnx_classifier.reset_pending_state()
+    fp = 0
+    for i in range(250):
+        if i in (30, 80, 130, 180, 220):
+            src.inject_clap(0.95)
+        tel = rt._step_once(src.next_frame(), timestamp=t)
+        t += 0.04
+        if tel.gesture != "idle":
+            fp += 1
+    assert fp == 0, f"expected 0 loud-idle+clap false positives, got {fp}"
+

@@ -102,6 +102,10 @@ export interface PingTelemetry {
   imuActive: boolean;
   chassisVeto: boolean;
   roomProfileLoaded: boolean;
+
+  // Phase 6.5 live gate & shot capture diagnostics
+  gateStatus?: string;
+  lastShotPeakRatio?: number;
 }
 
 export type PingCommand =

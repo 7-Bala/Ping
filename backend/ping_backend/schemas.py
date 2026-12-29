@@ -71,6 +71,10 @@ class PingTelemetry(BaseModel):
     chassisVeto: bool = False
     roomProfileLoaded: bool = False
 
+    # Phase 6.5 live gate & shot capture diagnostics
+    gateStatus: str = "Ready"
+    lastShotPeakRatio: float = 0.0
+
     @model_validator(mode="after")
     def _validate_probabilities(self) -> PingTelemetry:
         for g in PING_GESTURES:

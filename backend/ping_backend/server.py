@@ -331,6 +331,14 @@ class PingPipelineRuntime:
             imuActive=spu_snap.imu_active,
             chassisVeto=spu_snap.chassis_veto,
             roomProfileLoaded=bool(self.onnx_classifier and self.onnx_classifier.room_profile_loaded),
+            gateStatus=(
+                self.onnx_classifier.gate_status
+                if isinstance(self.classifier, PingNetONNXClassifier)
+                else ("Calibrating" if frame.calibrating else (f"Matched: {cls.gesture.replace('_', ' ').title()}" if cls.gesture != "idle" else "Ready"))
+            ),
+            lastShotPeakRatio=(
+                self.onnx_classifier.last_shot_peak_ratio if self.onnx_classifier is not None else 0.0
+            ),
         )
 
     async def _broadcast(self, text: str) -> None:

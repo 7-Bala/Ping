@@ -233,7 +233,7 @@ class HandAndPresenceTracker:
             and fmcw_prom >= prof.prominence_thresh
             and active_bin_ratio <= prof.active_bin_ratio_max
         )
-        doppler_valid = (not noise_gated) and doppler_ratio >= prof.doppler_ratio_thresh
+        doppler_valid = (not noise_gated) and doppler_ratio >= prof.doppler_ratio_thresh * 0.85
 
         spread = (
             float(np.sum(fast_energy_z >= (0.5 * peak_z))) / max(1.0, float(fast_energy_z.size))
