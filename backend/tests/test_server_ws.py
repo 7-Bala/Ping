@@ -1,0 +1,61 @@
+"""End-to-end FastAPI + WebSocket tests in mock sonar mode."""
+
+from __future__ import annotations
+
+import json
+
+import numpy as np
+from fastapi.testclient import TestClient
+
+from ping_backend.config import SonarConfig
+from ping_backend.schemas import PING_GESTURES, PingTelemetry
+from ping_backend.server import create_app
+
+
+def test_health_and_websocket_stream_and_calibration() -> None:
+    cfg = SonarConfig(warmup_frames=2, lock_frames=3, mock_audio=True)
+    app = create_app(cfg)
+
+    with TestClient(app) as client:
+        # 1. Health endpoint
+        r = client.get("/health")
+        assert r.status_code == 200
+        health = r.json()
+        assert health["status"] == "ok"
+        assert health["mode"] == "mock"
+        assert health["sampleRate"] == 48_000
+        assert health["fStart"] == 18_000.0
+        assert health["fEnd"] == 20_000.0
+        assert isinstance(health["calibrated"], bool)
+        assert health["activeClients"] == 0
+
+        # 2. WebSocket telemetry stream + schema validation + latency check
+        latencies: list[float] = []
+        with client.websocket_connect("/ws/ping") as ws:
+            for _ in range(16):
+                raw = ws.receive_text()
+                data = json.loads(raw)
+                parsed = PingTelemetry.model_validate(data)
+                assert len(parsed.sonarRow) == 64
+                assert all(0.0 <= v <= 1.0 for v in parsed.sonarRow)
+                prob_sum = sum(parsed.classProbabilities[g] for g in PING_GESTURES)
+                assert abs(prob_sum - 1.0) < 1e-2
+                latencies.append(parsed.latencyMs)
+
+            p95 = float(np.percentile(latencies, 95))
+            assert p95 < 25.0, f"expected p95 latency < 25 ms, got {p95:.2f} ms"
+
+            # 3. Trigger live 1.0s room calibration over WebSocket
+            ws.send_text(json.dumps({"type": "calibrate_room", "durationSec": 1.0}))
+            saw_calibrating = False
+            saw_complete = False
+            for _ in range(55):
+                parsed = PingTelemetry.model_validate(json.loads(ws.receive_text()))
+                if parsed.calibrating:
+                    saw_calibrating = True
+                elif saw_calibrating and parsed.calibrationProgress == 1.0:
+                    saw_complete = True
+                    break
+
+            assert saw_calibrating, "never observed calibrating=True"
+            assert saw_complete, "never observed calibrating=False with calibrationProgress=1.0"

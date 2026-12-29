@@ -1,0 +1,226 @@
+"""Contactless breathing estimator powered by NeuroKit2 (`rsp_clean/peaks/rate/phase/quality`)."""
+
+from __future__ import annotations
+
+import math
+import warnings
+from collections import deque
+from dataclasses import dataclass
+
+import neurokit2 as nk
+import numpy as np
+from scipy.signal import detrend, find_peaks
+
+from .config import SonarConfig
+
+TWO_PI = 2.0 * math.pi
+
+
+@dataclass(slots=True)
+class RespirationEstimate:
+    bpm: float
+    phase: float  # Continuous 0..2*PI
+    valid: bool
+    selected_bin: int
+
+
+class RespirationEstimator:
+    """Extracts contactless breathing BPM and continuous phase from slow-MTI chest echoes."""
+
+    def __init__(self, cfg: SonarConfig) -> None:
+        self.cfg = cfg
+        self._fs = cfg.fps
+        self._max_frames = int(round(cfg.breath_window_sec * self._fs))
+        self._n_bins = max(1, cfg.chest_max_bin - cfg.chest_min_bin)
+        self._buffer: deque[np.ndarray] = deque(maxlen=self._max_frames)
+        self._frame_count = 0
+
+        self._selected_bin = self._n_bins // 2
+        self._bpm = 14.5
+        self._target_bpm = 14.5
+        self._phase = 0.0
+        self._valid = False
+
+    def reset(self) -> None:
+        self._buffer.clear()
+        self._frame_count = 0
+        self._valid = False
+
+    def _select_chest_bin(self, matrix: np.ndarray) -> int:
+        """Selects the chest-zone bin with highest 0.1–0.5 Hz / out-of-band energy ratio."""
+        n_frames, n_bins = matrix.shape
+        if n_frames < 50:
+            return self._selected_bin
+
+        freqs = np.fft.rfftfreq(n_frames, d=1.0 / self._fs)
+        in_band = (freqs >= 0.10) & (freqs <= 0.50)
+        out_band = (freqs > 0.55) & (freqs <= 3.0)
+        if not np.any(in_band) or not np.any(out_band):
+            return self._selected_bin
+
+        best_idx = self._selected_bin
+        best_score = -1.0
+
+        # Evaluate raw-complex magnitude/phase power in respiratory band
+        for b in range(n_bins):
+            col = matrix[:, b]
+            amp_rms = float(np.sqrt(np.mean(np.abs(col) ** 2)))
+            if amp_rms < 1e-5:
+                continue
+            unwrapped = detrend(np.unwrap(np.angle(col)))
+            if float(np.std(unwrapped)) < 1e-3:
+                continue
+            spec = np.abs(np.fft.rfft(unwrapped)) ** 2
+            e_in = float(np.sum(spec[in_band]))
+            e_out = float(np.sum(spec[out_band])) + 1e-9
+            # Prefer strong respiratory SNR weighted lightly by raw echo strength
+            ratio = (e_in / e_out) * math.sqrt(min(amp_rms * 20.0, 2.0))
+            if ratio > best_score:
+                best_score = ratio
+                best_idx = b
+
+        return best_idx
+
+    def _run_neurokit(self, sig: np.ndarray) -> tuple[float | None, float | None, bool]:
+        if sig.size < int(self._fs * 5):
+            return None, None, False
+        if not np.all(np.isfinite(sig)) or float(np.std(sig)) < 1e-3:
+            return None, None, False
+
+        sr = int(round(self._fs))
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                cleaned = nk.rsp_clean(sig, sampling_rate=sr, method="khodadad2018")
+                cleaned = np.asarray(cleaned, dtype=np.float64)
+                if not np.all(np.isfinite(cleaned)) or float(np.std(cleaned)) < 1e-4:
+                    return None, None, False
+
+                # NeuroKit2 peak/trough detection (with scipy prominence fallback for short 12s windows
+                # where khodadad2018 drops boundary cycles)
+                _, peaks_info = nk.rsp_peaks(cleaned, sampling_rate=sr)
+                peak_idx = np.asarray(peaks_info.get("RSP_Peaks", []), dtype=int)
+                trough_idx = np.asarray(peaks_info.get("RSP_Troughs", []), dtype=int)
+
+                if peak_idx.size < 2 or trough_idx.size < 2:
+                    min_dist = int(sr * 1.6)  # <= 37.5 BPM
+                    prom = float(np.std(cleaned)) * 0.3
+                    peak_idx, _ = find_peaks(cleaned, distance=min_dist, prominence=prom)
+                    trough_idx, _ = find_peaks(-cleaned, distance=min_dist, prominence=prom)
+                    peaks_info = {
+                        "RSP_Peaks": peak_idx,
+                        "RSP_Troughs": trough_idx,
+                        "sampling_rate": sr,
+                    }
+
+                if peak_idx.size < 2 and trough_idx.size < 2:
+                    return None, None, False
+
+                # neurokit2 0.3.x `rsp_rate` accepts `troughs=` (dict with RSP_Troughs/RSP_Peaks)
+                rate = nk.rsp_rate(cleaned, troughs=peaks_info, sampling_rate=sr)
+                rate_arr = np.asarray(rate, dtype=np.float64)
+                tail = rate_arr[-min(rate_arr.size, sr * 10) :]
+                finite_rates = tail[np.isfinite(tail)]
+                if finite_rates.size == 0 and peak_idx.size >= 2:
+                    # Fallback if troughs had only 1 cycle while peaks had >= 2
+                    intervals = np.diff(peak_idx) / float(sr)
+                    finite_rates = 60.0 / intervals[intervals > 0]
+                if finite_rates.size == 0:
+                    return None, None, False
+                bpm = float(np.median(finite_rates))
+                if not (6.0 <= bpm <= 30.0):
+                    return None, None, False
+
+                # neurokit2 0.3.x `rsp_phase(peaks, troughs=None, desired_length=...)`
+                phase_val: float | None = None
+                try:
+                    phase_df = nk.rsp_phase(peaks=peaks_info, desired_length=cleaned.size)
+                    p_last = float(phase_df["RSP_Phase"].iloc[-1])
+                    c_last = float(phase_df["RSP_Phase_Completion"].iloc[-1])
+                    if math.isfinite(p_last) and math.isfinite(c_last):
+                        c_clamped = max(0.0, min(1.0, c_last))
+                        phase_val = (
+                            c_clamped * math.pi if p_last >= 0.5 else math.pi + c_clamped * math.pi
+                        ) % TWO_PI
+                except Exception:
+                    phase_val = None
+
+                # Signal quality gate via NeuroKit2 template matching (needs >= 3 peaks)
+                q_ok = True
+                if peak_idx.size >= 3:
+                    try:
+                        qual = nk.rsp_quality(
+                            cleaned,
+                            peaks=peak_idx,
+                            sampling_rate=sr,
+                            method="templatematch",
+                        )
+                        qual_arr = np.asarray(qual, dtype=np.float64)
+                        finite_q = qual_arr[np.isfinite(qual_arr)]
+                        if finite_q.size > 0 and float(np.mean(finite_q)) < 0.25:
+                            q_ok = False
+                    except Exception:
+                        q_ok = True
+
+                return bpm, phase_val, q_ok
+        except Exception:
+            return None, None, False
+
+    def update(
+        self,
+        z_slow: np.ndarray,
+        dt: float,
+        present: bool,
+        gross_motion_z: float,
+        calibrating: bool = False,
+    ) -> RespirationEstimate:
+        """Updates respiration estimate with one complex slow-MTI chest slice."""
+        safe_dt = max(0.0, min(0.1, float(dt) if math.isfinite(dt) else self.cfg.chirp_dur))
+        self._frame_count += 1
+
+        # Smoothly integrate continuous phase at 25 Hz regardless of update cadence
+        self._bpm += (self._target_bpm - self._bpm) * min(1.0, safe_dt * 1.5)
+        self._bpm = max(6.0, min(30.0, self._bpm if math.isfinite(self._bpm) else 14.5))
+        self._phase = (self._phase + TWO_PI * (self._bpm / 60.0) * safe_dt) % TWO_PI
+
+        # Gate corruption during absence, calibration, or strong gross hand motion
+        corrupted = (not present) or calibrating or gross_motion_z > 6.5
+        if z_slow.size == self._n_bins and np.all(np.isfinite(z_slow)):
+            if not corrupted:
+                self._buffer.append(z_slow.copy())
+
+        if corrupted:
+            self._valid = False
+            return RespirationEstimate(
+                bpm=round(self._bpm, 2),
+                phase=self._phase,
+                valid=False,
+                selected_bin=self._selected_bin,
+            )
+
+        # Throttled ~2 Hz NeuroKit2 extraction to keep per-frame latency < 15 ms
+        if (
+            self._frame_count % max(1, self.cfg.breath_update_every_n) == 0
+            and len(self._buffer) >= int(self._fs * 5)
+        ):
+            matrix = np.vstack(self._buffer)
+            self._selected_bin = self._select_chest_bin(matrix)
+            col = matrix[:, self._selected_bin]
+            unwrapped = detrend(np.unwrap(np.angle(col)))
+            bpm_est, phase_est, q_ok = self._run_neurokit(unwrapped)
+            if bpm_est is not None:
+                self._target_bpm = max(6.0, min(30.0, bpm_est))
+                self._valid = q_ok
+                if phase_est is not None and q_ok:
+                    # Gentle circular nudge toward NeuroKit2 phase to avoid visual jumps
+                    diff = ((phase_est - self._phase + math.pi) % TWO_PI) - math.pi
+                    self._phase = (self._phase + diff * 0.18) % TWO_PI
+            else:
+                self._valid = False
+
+        return RespirationEstimate(
+            bpm=round(self._bpm, 2),
+            phase=self._phase,
+            valid=self._valid,
+            selected_bin=self._selected_bin,
+        )

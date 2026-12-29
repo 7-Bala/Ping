@@ -1,0 +1,270 @@
+"""FastAPI + WebSocket streaming server connecting Ping's sonar DSP to `web/`."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from contextlib import asynccontextmanager
+from typing import AsyncIterator
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+
+from .classifier import BaseGestureClassifier, DSPKinematicClassifier, KinematicSample
+from .config import SonarConfig
+from .respiration import RespirationEstimator
+from .schemas import PING_GESTURES, HealthResponse, PingTelemetry
+from .sonar_engine import SonarEngine
+from .tracker import HandAndPresenceTracker
+
+logger = logging.getLogger(__name__)
+
+
+class PingPipelineRuntime:
+    """Owns the single shared 25 Hz DSP loop and broadcasts telemetry to all WS clients."""
+
+    def __init__(
+        self,
+        cfg: SonarConfig | None = None,
+        classifier: BaseGestureClassifier | None = None,
+    ) -> None:
+        self.cfg = cfg or SonarConfig()
+        self.engine = SonarEngine(self.cfg)
+        self.respiration = RespirationEstimator(self.cfg)
+        self.tracker = HandAndPresenceTracker(self.cfg)
+        self.classifier: BaseGestureClassifier = classifier or DSPKinematicClassifier()
+
+        self._clients: set[WebSocket] = set()
+        self._task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
+        self._latest_json: str | None = None
+        self._last_frame_ts: float | None = None
+
+    @property
+    def active_clients(self) -> int:
+        return len(self._clients)
+
+    @property
+    def latest_json(self) -> str | None:
+        return self._latest_json
+
+    async def start(self) -> None:
+        self._stop_event.clear()
+        self.engine.start()
+        self._task = asyncio.create_task(self._run_loop(), name="ping-dsp-loop")
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+        self.engine.stop()
+
+    async def register_client(self, ws: WebSocket) -> None:
+        await ws.accept()
+        self._clients.add(ws)
+        if self._latest_json is not None:
+            try:
+                await ws.send_text(self._latest_json)
+            except Exception:
+                self._clients.discard(ws)
+
+    def unregister_client(self, ws: WebSocket) -> None:
+        self._clients.discard(ws)
+
+    def handle_command(self, raw_text: str) -> None:
+        try:
+            payload = json.loads(raw_text)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(payload, dict):
+            return
+        cmd_type = payload.get("type")
+        if cmd_type == "calibrate_room":
+            dur = payload.get("durationSec", self.cfg.default_calibration_sec)
+            try:
+                dur_f = float(dur)
+            except (TypeError, ValueError):
+                dur_f = self.cfg.default_calibration_sec
+            self.engine.start_calibration(dur_f)
+            self.classifier.reset()
+        elif cmd_type == "reset_background":
+            self.engine.reset_background()
+            self.respiration.reset()
+            self.tracker.reset()
+            self.classifier.reset()
+
+    def _step_once(self, rx: object) -> PingTelemetry:
+        t0 = time.perf_counter()
+        dt = self.cfg.chirp_dur if self._last_frame_ts is None else max(
+            0.005, min(0.15, t0 - self._last_frame_ts)
+        )
+        self._last_frame_ts = t0
+
+        frame = self.engine.process_frame(rx, timestamp=t0)  # type: ignore[arg-type]
+
+        if not frame.locked:
+            probs = {g: (1.0 if g == "idle" else 0.0) for g in PING_GESTURES}
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return PingTelemetry(
+                gesture="idle",
+                confidence=1.0,
+                classProbabilities=probs,
+                presenceState="seated",
+                handCm=None,
+                handVelCms=0.0,
+                breathingBpm=14.5,
+                breathingPhase=0.0,
+                breathingValid=False,
+                calibrating=frame.calibrating,
+                calibrationProgress=round(frame.calibration_progress, 4),
+                latencyMs=latency_ms,
+                sonarRow=frame.sonar_row,
+            )
+
+        slow_mag = abs(frame.z_slow)
+        track = self.tracker.update(frame.fast_energy_z, slow_mag, dt)
+        present = track.presence_state in ("approaching", "seated")
+
+        resp = self.respiration.update(
+            frame.z_slow,
+            dt=dt,
+            present=present,
+            gross_motion_z=frame.gross_motion_z,
+            calibrating=frame.calibrating,
+        )
+
+        cls = self.classifier.update(
+            KinematicSample(
+                timestamp=t0,
+                hand_cm=track.hand_cm,
+                hand_vel_cms=track.hand_vel_cms,
+                energy_z=track.peak_z,
+                spectral_spread=track.spectral_spread,
+                present=present,
+                calibrating=frame.calibrating,
+            )
+        )
+
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return PingTelemetry(
+            gesture=cls.gesture,
+            confidence=round(cls.confidence, 4),
+            classProbabilities={g: round(cls.class_probabilities[g], 5) for g in PING_GESTURES},
+            presenceState=track.presence_state,
+            handCm=track.hand_cm,
+            handVelCms=track.hand_vel_cms,
+            breathingBpm=max(6.0, min(30.0, resp.bpm)),
+            breathingPhase=resp.phase,
+            breathingValid=resp.valid,
+            calibrating=frame.calibrating,
+            calibrationProgress=round(frame.calibration_progress, 4),
+            latencyMs=latency_ms,
+            sonarRow=frame.sonar_row,
+        )
+
+    async def _broadcast(self, text: str) -> None:
+        if not self._clients:
+            return
+        dead: list[WebSocket] = []
+        for ws in list(self._clients):
+            try:
+                await ws.send_text(text)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self._clients.discard(ws)
+
+    async def _run_loop(self) -> None:
+        interval = self.cfg.chirp_dur
+        next_tick = time.perf_counter()
+        while not self._stop_event.is_set():
+            if self.cfg.mock_audio:
+                raw = self.engine.read_next_raw()
+            else:
+                raw = await asyncio.to_thread(self.engine.read_next_raw, 0.15)
+            if raw is None:
+                await asyncio.sleep(0.005)
+                continue
+
+            telemetry = self._step_once(raw)
+            encoded = telemetry.model_dump_json()
+            self._latest_json = encoded
+            await self._broadcast(encoded)
+
+            if self.cfg.mock_audio:
+                next_tick += interval
+                sleep_for = next_tick - time.perf_counter()
+                if sleep_for > 0:
+                    await asyncio.sleep(sleep_for)
+                else:
+                    next_tick = time.perf_counter()
+                    await asyncio.sleep(0)
+            else:
+                await asyncio.sleep(0)
+
+
+def create_app(
+    cfg: SonarConfig | None = None,
+    classifier: BaseGestureClassifier | None = None,
+) -> FastAPI:
+    """Creates a configured FastAPI app owning a single shared `PingPipelineRuntime`."""
+    config = cfg or SonarConfig()
+    runtime = PingPipelineRuntime(config, classifier=classifier)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        await runtime.start()
+        try:
+            yield
+        finally:
+            await runtime.stop()
+
+    app = FastAPI(title="Ping Ultrasonic Sonar Backend", version="0.2.0", lifespan=lifespan)
+    app.state.runtime = runtime
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+        ],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/health", response_model=HealthResponse)
+    async def health() -> HealthResponse:
+        return HealthResponse(
+            status="ok",
+            mode="mock" if config.mock_audio else "live",
+            sampleRate=config.fs,
+            fStart=config.f_start,
+            fEnd=config.f_end,
+            calibrated=runtime.engine.calibrated,
+            activeClients=runtime.active_clients,
+        )
+
+    @app.websocket("/ws/ping")
+    async def ws_ping(websocket: WebSocket) -> None:
+        await runtime.register_client(websocket)
+        try:
+            while True:
+                msg = await websocket.receive_text()
+                runtime.handle_command(msg)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            runtime.unregister_client(websocket)
+
+    return app
+
+
+app = create_app()

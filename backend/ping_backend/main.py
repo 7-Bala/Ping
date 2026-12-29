@@ -1,0 +1,51 @@
+"""CLI entry point for Ping's Phase 2 FastAPI ultrasonic sonar backend."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+
+import uvicorn
+
+from .config import SonarConfig
+from .server import create_app
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Run the Ping ultrasonic sonar WebSocket server")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
+    parser.add_argument(
+        "--mock",
+        action="store_true",
+        help="Use synthetic 48 kHz FMCW waveforms instead of live CoreAudio hardware",
+    )
+    parser.add_argument(
+        "--tx-gain",
+        type=float,
+        default=0.65,
+        help="Ultrasonic chirp transmit gain (0.0..1.0, default: 0.65)",
+    )
+    parser.add_argument("--log-level", default="info", help="Uvicorn log level")
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    logging.basicConfig(
+        level=getattr(logging, args.log_level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    if args.mock:
+        os.environ["PING_MOCK_AUDIO"] = "1"
+    cfg = SonarConfig(
+        tx_gain=max(0.05, min(0.95, args.tx_gain)),
+        mock_audio=bool(args.mock),
+    )
+    application = create_app(cfg)
+    uvicorn.run(application, host=args.host, port=args.port, log_level=args.log_level)
+
+
+if __name__ == "__main__":
+    main()
