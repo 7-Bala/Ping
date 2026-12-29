@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal
 
 SPEED_OF_SOUND_CM_S = 34300.0
 
 EnvironmentName = Literal["quiet", "balanced", "loud"]
 EnvironmentMode = Literal["auto", "quiet", "balanced", "loud"]
+ClassifierMode = Literal["onnx", "dsp"]
 
 ENV_NAMES: tuple[EnvironmentName, ...] = ("quiet", "balanced", "loud")
 ENV_MODES: tuple[EnvironmentMode, ...] = ("auto", "quiet", "balanced", "loud")
+CLASSIFIER_MODES: tuple[ClassifierMode, ...] = ("onnx", "dsp")
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_MODEL_PATH = str(_REPO_ROOT / "ml" / "artifacts" / "pingnet.onnx")
+DEFAULT_PROTO_PATH = str(_REPO_ROOT / "ml" / "artifacts" / "prototypes.npz")
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +157,11 @@ class SonarConfig:
     device_in: int | str | None = None
     device_out: int | str | None = None
 
+    # Phase 4 live ONNX Runtime PingNet classifier & Option B prototype bundle
+    classifier_mode: ClassifierMode | None = None
+    model_path: str = field(default_factory=lambda: DEFAULT_MODEL_PATH)
+    proto_path: str = field(default_factory=lambda: DEFAULT_PROTO_PATH)
+
     def __post_init__(self) -> None:
         self.tx_gain = max(0.05, min(0.85, float(self.tx_gain)))
         if self.mock_audio is False and os.environ.get("PING_MOCK_AUDIO", "").strip().lower() in {
@@ -158,6 +170,12 @@ class SonarConfig:
             "yes",
         }:
             self.mock_audio = True
+        if self.classifier_mode is None:
+            env_clf = os.environ.get("PING_CLASSIFIER", "").strip().lower()
+            if env_clf in ("onnx", "dsp"):
+                self.classifier_mode = env_clf  # type: ignore[assignment]
+            else:
+                self.classifier_mode = "onnx" if Path(self.model_path).is_file() else "dsp"
 
     @property
     def n_samples(self) -> int:

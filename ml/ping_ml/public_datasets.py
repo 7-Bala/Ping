@@ -53,33 +53,40 @@ class ISACGestureDataset(Dataset[tuple[np.ndarray, int]]):
         return cls(samples)
 
     @classmethod
-    def from_huggingface(
+    def from_github(
         cls,
-        repo_id: str = "ISAC-GROUP/ISAC-Gesture",
-        split: str = "train",
-        max_samples: int = 800,
+        repo_url: str = "https://github.com/ISAC-GROUP/ISAC-Gesture.git",
+        dest_dir: str | Path = "/tmp/ISAC-Gesture",
+        max_per_class: int | None = 120,
         target_t: int = WINDOW_FRAMES,
         target_f: int = FREQ_BINS,
     ) -> tuple[ISACGestureDataset, int]:
-        """Streams a bounded subset from Hugging Face (returns `(dataset, num_classes)`)."""
-        from datasets import load_dataset
+        """Shallow-clones `ISAC-GROUP/ISAC-Gesture` from GitHub and loads spectrogram images."""
+        import subprocess
 
-        ds = load_dataset(repo_id, split=split, streaming=True)
-        label_map: dict[str, int] = {}
-        samples: list[tuple[np.ndarray, int]] = []
-        for row in ds:
-            img = row.get("image") or row.get("spectrogram") or row.get("img")
-            if img is None:
+        dest = Path(dest_dir)
+        if not dest.is_dir():
+            subprocess.check_call(["git", "clone", "--depth", "1", repo_url, str(dest)])
+
+        # Walk folders containing spectrogram PNG/JPG files and infer class from parent directory
+        img_files = sorted(list(dest.rglob("*.png")) + list(dest.rglob("*.jpg")))
+        class_buckets: dict[str, list[Path]] = {}
+        for fp in img_files:
+            cls_name = fp.parent.name
+            if cls_name.startswith("."):
                 continue
-            raw_lbl = row.get("label", row.get("gesture", 0))
-            key = str(raw_lbl)
-            if key not in label_map:
-                label_map[key] = len(label_map)
-            tensor = load_doppler_png(img, target_t=target_t, target_f=target_f)
-            samples.append((tensor, label_map[key]))
-            if len(samples) >= max_samples:
-                break
-        return cls(samples), max(1, len(label_map))
+            bucket = class_buckets.setdefault(cls_name, [])
+            if max_per_class is None or len(bucket) < max_per_class:
+                bucket.append(fp)
+
+        samples: list[tuple[np.ndarray, int]] = []
+        for label_idx, cls_name in enumerate(sorted(class_buckets)):
+            for fp in class_buckets[cls_name]:
+                try:
+                    samples.append((load_doppler_png(fp, target_t, target_f), label_idx))
+                except Exception:
+                    continue
+        return cls(samples), max(1, len(class_buckets))
 
 
 class DemandNoisePool:

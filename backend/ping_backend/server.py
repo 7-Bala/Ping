@@ -13,7 +13,8 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from .classifier import BaseGestureClassifier, DSPKinematicClassifier, KinematicSample
-from .config import ENV_MODES, SonarConfig
+from .config import CLASSIFIER_MODES, ENV_MODES, ClassifierMode, SonarConfig
+from .onnx_classifier import PingNetONNXClassifier
 from .respiration import RespirationEstimator
 from .schemas import PING_GESTURES, HealthResponse, PingTelemetry
 from .sonar_engine import SonarEngine
@@ -34,13 +35,62 @@ class PingPipelineRuntime:
         self.engine = SonarEngine(self.cfg)
         self.respiration = RespirationEstimator(self.cfg)
         self.tracker = HandAndPresenceTracker(self.cfg)
-        self.classifier: BaseGestureClassifier = classifier or DSPKinematicClassifier()
+        self.dsp_classifier = DSPKinematicClassifier()
+        if classifier is not None:
+            self.onnx_classifier: PingNetONNXClassifier | None = (
+                classifier if isinstance(classifier, PingNetONNXClassifier) else None
+            )
+            self.classifier: BaseGestureClassifier = classifier
+            self._classifier_mode: ClassifierMode = (
+                "onnx" if isinstance(classifier, PingNetONNXClassifier) and classifier.available else "dsp"
+            )
+        else:
+            self.onnx_classifier = PingNetONNXClassifier(
+                model_path=self.cfg.model_path,
+                proto_path=self.cfg.proto_path,
+            )
+            want_onnx = (self.cfg.classifier_mode or "onnx") == "onnx"
+            if want_onnx and self.onnx_classifier.available:
+                self._classifier_mode = "onnx"
+                self.classifier = self.onnx_classifier
+            else:
+                self._classifier_mode = "dsp"
+                self.classifier = self.dsp_classifier
 
         self._clients: set[WebSocket] = set()
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._latest_json: str | None = None
         self._last_frame_ts: float | None = None
+
+    @property
+    def classifier_mode(self) -> ClassifierMode:
+        return self._classifier_mode
+
+    @property
+    def onnx_available(self) -> bool:
+        return bool(self.onnx_classifier is not None and self.onnx_classifier.available)
+
+    @property
+    def adapted_shot_count(self) -> int:
+        if self.onnx_classifier is None:
+            return 0
+        return self.onnx_classifier.adapted_shot_count
+
+    def set_classifier_mode(self, mode: ClassifierMode) -> bool:
+        if mode not in CLASSIFIER_MODES:
+            return False
+        if mode == "onnx":
+            if self.onnx_classifier is None or not self.onnx_classifier.available:
+                return False
+            self._classifier_mode = "onnx"
+            self.classifier = self.onnx_classifier
+            self.onnx_classifier.reset_pending_state()
+        else:
+            self._classifier_mode = "dsp"
+            self.classifier = self.dsp_classifier
+            self.dsp_classifier.reset()
+        return True
 
     @property
     def active_clients(self) -> int:
@@ -93,16 +143,31 @@ class PingPipelineRuntime:
             except (TypeError, ValueError):
                 dur_f = self.cfg.default_calibration_sec
             self.engine.start_calibration(dur_f)
-            self.classifier.reset()
+            self.dsp_classifier.reset()
+            if self.onnx_classifier is not None:
+                self.onnx_classifier.reset_pending_state()
         elif cmd_type == "reset_background":
             self.engine.reset_background()
             self.respiration.reset()
             self.tracker.reset()
-            self.classifier.reset()
+            self.dsp_classifier.reset()
+            if self.onnx_classifier is not None:
+                self.onnx_classifier.reset()
         elif cmd_type == "set_environment":
             mode = payload.get("mode")
             if isinstance(mode, str) and mode in ENV_MODES:
                 self.engine.set_environment_mode(mode)  # type: ignore[arg-type]
+        elif cmd_type == "set_classifier":
+            mode = payload.get("mode")
+            if isinstance(mode, str) and mode in CLASSIFIER_MODES:
+                self.set_classifier_mode(mode)  # type: ignore[arg-type]
+        elif cmd_type == "adapt_gesture_shot":
+            gesture = payload.get("gesture")
+            if isinstance(gesture, str) and gesture in PING_GESTURES and self.onnx_classifier is not None:
+                self.onnx_classifier.record_support_shot(gesture)
+        elif cmd_type == "reset_adaptation":
+            if self.onnx_classifier is not None:
+                self.onnx_classifier.reset_adaptation()
 
     def _step_once(self, rx: object, timestamp: float | None = None) -> PingTelemetry:
         t0 = time.perf_counter()
@@ -137,6 +202,19 @@ class PingPipelineRuntime:
                 peakProminence=0.0,
                 handLocked=False,
                 noiseGated=frame.noise_gated,
+                classifierMode=self._classifier_mode,
+                onnxAvailable=self.onnx_available,
+                adaptedShotCount=self.adapted_shot_count,
+            )
+
+        # Keep ONNX rolling 40-frame window warm in all modes for zero-downtime live switching
+        if self.onnx_classifier is not None and self.onnx_classifier.available:
+            self.onnx_classifier.push_frame(
+                frame=frame,
+                room_mu=self.engine.room_mu,
+                room_sigma=self.engine.room_sigma,
+                doppler_l_mu=self.engine.doppler_l_mu,
+                doppler_r_mu=self.engine.doppler_r_mu,
             )
 
         # Energy-weighted stereo signed Doppler velocity
@@ -195,13 +273,25 @@ class PingPipelineRuntime:
             profile=frame.profile,
         )
 
+        # Fuse ONNX auxiliary depth estimate when hand is locked and FMCW range peak is weak
+        hand_cm = track.hand_cm
+        if (
+            self._classifier_mode == "onnx"
+            and self.onnx_classifier is not None
+            and track.hand_locked
+            and not track.fmcw_locked
+            and self.onnx_classifier.last_depth_cm is not None
+        ):
+            onnx_cm = max(self.cfg.min_cm, min(self.cfg.max_cm, self.onnx_classifier.last_depth_cm))
+            hand_cm = round(onnx_cm if hand_cm is None else (0.55 * hand_cm + 0.45 * onnx_cm), 2)
+
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return PingTelemetry(
             gesture=cls.gesture,
             confidence=round(cls.confidence, 4),
             classProbabilities={g: round(cls.class_probabilities[g], 5) for g in PING_GESTURES},
             presenceState=track.presence_state,
-            handCm=track.hand_cm,
+            handCm=hand_cm,
             handVelCms=track.hand_vel_cms,
             breathingBpm=max(6.0, min(30.0, resp.bpm)),
             breathingPhase=resp.phase,
@@ -216,6 +306,9 @@ class PingPipelineRuntime:
             peakProminence=track.peak_prominence,
             handLocked=track.hand_locked,
             noiseGated=frame.noise_gated,
+            classifierMode=self._classifier_mode,
+            onnxAvailable=self.onnx_available,
+            adaptedShotCount=self.adapted_shot_count,
         )
 
     async def _broadcast(self, text: str) -> None:
@@ -276,7 +369,7 @@ def create_app(
 
     app = FastAPI(
         title="Ping Hybrid Stereo CW-Doppler + FMCW Backend",
-        version="0.2.6",
+        version="0.4.0",
         lifespan=lifespan,
     )
     app.state.runtime = runtime
@@ -307,6 +400,10 @@ def create_app(
             leftSnrDb=runtime.engine.left_snr_db,
             rightSnrDb=runtime.engine.right_snr_db,
             stereoMode=runtime.engine.stereo_mode,
+            classifierMode=runtime.classifier_mode,
+            onnxAvailable=runtime.onnx_available,
+            modelPath=config.model_path if runtime.onnx_available else None,
+            adaptedShotCount=runtime.adapted_shot_count,
         )
 
     @app.websocket("/ws/ping")

@@ -1,6 +1,7 @@
 import {
   PING_GESTURES,
   createUniformProbabilities,
+  type ClassifierMode,
   type EnvironmentMode,
   type EnvironmentName,
   type PingGesture,
@@ -48,9 +49,21 @@ export class PingSimulator {
   private autoHoldHand = false;
   private environmentMode: EnvironmentMode = 'auto';
   private activeEnvironment: EnvironmentName = 'balanced';
+  private classifierMode: ClassifierMode = 'dsp';
+  private adaptedShotCount = 0;
 
   getState(): PingTelemetry {
     return this.buildTelemetry();
+  }
+
+  setClassifierMode(mode: ClassifierMode): void {
+    if (mode === 'dsp') {
+      this.classifierMode = 'dsp';
+    }
+  }
+
+  resetAdaptation(): void {
+    this.adaptedShotCount = 0;
   }
 
   setEnvironmentMode(mode: EnvironmentMode): void {
@@ -363,6 +376,9 @@ export class PingSimulator {
           : 1.5 + Math.sin(this.simTime * 1.1) * 0.2,
       handLocked: this.gesture !== 'idle' && this.presenceState !== 'absent',
       noiseGated: false,
+      classifierMode: this.classifierMode,
+      onnxAvailable: false,
+      adaptedShotCount: this.adaptedShotCount,
     };
   }
 }

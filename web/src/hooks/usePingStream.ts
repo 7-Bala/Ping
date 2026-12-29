@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  CLASSIFIER_MODES,
   ENV_MODES,
   PING_GESTURES,
   createUniformProbabilities,
+  type ClassifierMode,
   type EnvironmentMode,
   type EnvironmentName,
   type PingCommand,
@@ -60,6 +62,10 @@ function isEnvironmentMode(value: unknown): value is EnvironmentMode {
 
 function isEnvironmentName(value: unknown): value is EnvironmentName {
   return value === 'quiet' || value === 'balanced' || value === 'loud';
+}
+
+function isClassifierMode(value: unknown): value is ClassifierMode {
+  return typeof value === 'string' && (CLASSIFIER_MODES as readonly string[]).includes(value);
 }
 
 function parseIncomingTelemetry(raw: string, fallback: PingTelemetry): PingTelemetry | null {
@@ -152,6 +158,15 @@ function parseIncomingTelemetry(raw: string, fallback: PingTelemetry): PingTelem
       typeof parsed.handLocked === 'boolean' ? parsed.handLocked : fallback.handLocked,
     noiseGated:
       typeof parsed.noiseGated === 'boolean' ? parsed.noiseGated : fallback.noiseGated,
+    classifierMode: isClassifierMode(parsed.classifierMode)
+      ? parsed.classifierMode
+      : fallback.classifierMode,
+    onnxAvailable:
+      typeof parsed.onnxAvailable === 'boolean' ? parsed.onnxAvailable : fallback.onnxAvailable,
+    adaptedShotCount:
+      typeof parsed.adaptedShotCount === 'number' && Number.isFinite(parsed.adaptedShotCount)
+        ? Math.max(0, Math.round(parsed.adaptedShotCount))
+        : fallback.adaptedShotCount,
   };
 }
 
@@ -174,6 +189,8 @@ export interface PingStreamController {
   setHandDepth: (cm: number | null) => void;
   setBreathingBpm: (bpm: number) => void;
   setEnvironmentMode: (mode: EnvironmentMode) => void;
+  setClassifierMode: (mode: ClassifierMode) => void;
+  resetAdaptation: () => void;
   startCalibration: () => void;
   reconnect: () => void;
 }
@@ -449,6 +466,32 @@ export function usePingStream(): PingStreamController {
     [publishNow, sendCommand],
   );
 
+  const setClassifierMode = useCallback(
+    (mode: ClassifierMode) => {
+      if (mode === 'onnx' && !telemetryRef.current.onnxAvailable) return;
+      simRef.current.setClassifierMode(mode);
+      const sent = sendCommand({ type: 'set_classifier', mode });
+      if (!sent) {
+        publishNow();
+      } else {
+        telemetryRef.current = { ...telemetryRef.current, classifierMode: mode };
+        setTelemetry(telemetryRef.current);
+      }
+    },
+    [publishNow, sendCommand],
+  );
+
+  const resetAdaptation = useCallback(() => {
+    simRef.current.resetAdaptation();
+    const sent = sendCommand({ type: 'reset_adaptation' });
+    if (!sent) {
+      publishNow();
+    } else {
+      telemetryRef.current = { ...telemetryRef.current, adaptedShotCount: 0 };
+      setTelemetry(telemetryRef.current);
+    }
+  }, [publishNow, sendCommand]);
+
   const reconnect = useCallback(() => {
     reconnectAttemptsRef.current = 0;
     if (reconnectTimerRef.current !== null) {
@@ -471,6 +514,8 @@ export function usePingStream(): PingStreamController {
     setHandDepth,
     setBreathingBpm,
     setEnvironmentMode,
+    setClassifierMode,
+    resetAdaptation,
     startCalibration,
     reconnect,
   };

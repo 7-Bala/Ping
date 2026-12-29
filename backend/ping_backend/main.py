@@ -1,4 +1,4 @@
-"""CLI entry point for Ping's Phase 2.5 FastAPI ultrasonic sonar backend."""
+"""CLI entry point for Ping's Phase 4 FastAPI ultrasonic sonar backend."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import os
 
 import uvicorn
 
-from .config import ENV_MODES, SonarConfig
+from .config import CLASSIFIER_MODES, DEFAULT_MODEL_PATH, DEFAULT_PROTO_PATH, ENV_MODES, SonarConfig
 from .server import create_app
 
 
@@ -19,13 +19,29 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--mock",
         action="store_true",
-        help="Use synthetic 48 kHz FMCW waveforms instead of live CoreAudio hardware",
+        help="Use synthetic 48 kHz stereo CW+FMCW waveforms instead of live CoreAudio hardware",
     )
     parser.add_argument(
         "--env",
         choices=ENV_MODES,
         default="auto",
         help="Acoustic environment mode (default: auto)",
+    )
+    parser.add_argument(
+        "--classifier",
+        choices=CLASSIFIER_MODES,
+        default=None,
+        help="Gesture classifier engine: onnx or dsp (default: onnx when model exists)",
+    )
+    parser.add_argument(
+        "--model-path",
+        default=DEFAULT_MODEL_PATH,
+        help="Path to PingNet ONNX model artifact",
+    )
+    parser.add_argument(
+        "--proto-path",
+        default=DEFAULT_PROTO_PATH,
+        help="Path to Option B prototypes.npz adaptation bundle",
     )
     parser.add_argument(
         "--tx-gain",
@@ -49,6 +65,9 @@ def main() -> None:
         tx_gain=max(0.05, min(0.85, args.tx_gain)),
         environment_mode=args.env,
         mock_audio=bool(args.mock),
+        classifier_mode=args.classifier,
+        model_path=args.model_path,
+        proto_path=args.proto_path,
     )
     application = create_app(cfg)
     uvicorn.run(application, host=args.host, port=args.port, log_level=args.log_level)

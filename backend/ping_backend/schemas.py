@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .config import EnvironmentMode, EnvironmentName
+from .config import ClassifierMode, EnvironmentMode, EnvironmentName
 
 PingGesture = Literal[
     "idle",
@@ -60,6 +60,11 @@ class PingTelemetry(BaseModel):
     handLocked: bool = False
     noiseGated: bool = False
 
+    # Phase 4 live ONNX Runtime classifier & Option B adaptation diagnostics
+    classifierMode: ClassifierMode = "dsp"
+    onnxAvailable: bool = False
+    adaptedShotCount: int = 0
+
     @model_validator(mode="after")
     def _validate_probabilities(self) -> PingTelemetry:
         for g in PING_GESTURES:
@@ -85,3 +90,7 @@ class HealthResponse(BaseModel):
     leftSnrDb: float = 0.0
     rightSnrDb: float = 0.0
     stereoMode: bool = False
+    classifierMode: ClassifierMode = "dsp"
+    onnxAvailable: bool = False
+    modelPath: str | None = None
+    adaptedShotCount: int = 0

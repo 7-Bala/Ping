@@ -506,6 +506,14 @@ class SonarEngine:
         return self._room_sigma.copy()
 
     @property
+    def doppler_l_mu(self) -> float:
+        return float(self._doppler_l_mu)
+
+    @property
+    def doppler_r_mu(self) -> float:
+        return float(self._doppler_r_mu)
+
+    @property
     def mock_source(self) -> MockSonarSource | None:
         return self._mock_source
 

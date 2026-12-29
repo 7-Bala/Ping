@@ -2,10 +2,12 @@ import { useEffect, useRef } from 'react';
 import type { ProofBuffers } from '../hooks/usePingStream';
 import type { ThemeTokens } from '../theme/palettes';
 import {
+  CLASSIFIER_MODES,
   ENV_MODES,
   GESTURE_LABELS,
   PING_GESTURES,
   PROMINENCE_THRESHOLDS,
+  type ClassifierMode,
   type EnvironmentMode,
   type PingTelemetry,
 } from '../types/telemetry';
@@ -20,6 +22,8 @@ interface SonarProofDrawerProps {
   wsUrl: string | null;
   onReconnect: () => void;
   onSetEnvironmentMode: (mode: EnvironmentMode) => void;
+  onSetClassifierMode: (mode: ClassifierMode) => void;
+  onResetAdaptation: () => void;
 }
 
 const ENV_LABELS: Record<EnvironmentMode, string> = {
@@ -27,6 +31,11 @@ const ENV_LABELS: Record<EnvironmentMode, string> = {
   quiet: 'Quiet',
   balanced: 'Balanced',
   loud: 'Loud',
+};
+
+const CLASSIFIER_LABELS: Record<ClassifierMode, string> = {
+  onnx: 'PingNet ONNX',
+  dsp: 'DSP Rules',
 };
 
 /**
@@ -43,6 +52,8 @@ export function SonarProofDrawer({
   wsUrl,
   onReconnect,
   onSetEnvironmentMode,
+  onSetClassifierMode,
+  onResetAdaptation,
 }: SonarProofDrawerProps) {
   const heatmapRef = useRef<HTMLCanvasElement>(null);
   const breathCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -225,6 +236,51 @@ export function SonarProofDrawer({
               </button>
             );
           })}
+        </div>
+      </section>
+
+      {/* Phase 4 Live Classifier Engine Switcher & Option B Adaptation Status */}
+      <section className="drawer-section">
+        <div className="section-label-row">
+          <span>Classifier</span>
+          <span className="tabular-nums">
+            {telemetry.classifierMode === 'onnx' ? 'ONNX Runtime' : 'Kinematic'}
+          </span>
+        </div>
+        <div className="clf-segmented" role="radiogroup" aria-label="Classifier engine">
+          {CLASSIFIER_MODES.map((mode) => {
+            const active = telemetry.classifierMode === mode;
+            const disabled = mode === 'onnx' && !telemetry.onnxAvailable;
+            return (
+              <button
+                key={mode}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                disabled={disabled}
+                title={
+                  disabled
+                    ? 'PingNet ONNX artifact unavailable (connect live backend)'
+                    : `Switch classifier to ${CLASSIFIER_LABELS[mode]}`
+                }
+                className={`env-seg-btn ${active ? 'is-active' : ''}`}
+                onClick={() => onSetClassifierMode(mode)}
+              >
+                {CLASSIFIER_LABELS[mode]}
+              </button>
+            );
+          })}
+        </div>
+        <div className="adapt-status-row tabular-nums">
+          <span>
+            Room Norm + Prototypes
+            {telemetry.adaptedShotCount > 0 ? ` · ${telemetry.adaptedShotCount} live shots` : ''}
+          </span>
+          {telemetry.adaptedShotCount > 0 && (
+            <button type="button" className="adapt-reset-link" onClick={onResetAdaptation}>
+              Reset
+            </button>
+          )}
         </div>
       </section>
 

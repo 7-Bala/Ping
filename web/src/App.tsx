@@ -350,6 +350,8 @@ export function App() {
         wsUrl={ping.wsUrl}
         onReconnect={ping.reconnect}
         onSetEnvironmentMode={ping.setEnvironmentMode}
+        onSetClassifierMode={ping.setClassifierMode}
+        onResetAdaptation={ping.resetAdaptation}
       />
 
       {/* Hidden Dev Simulator Bar (H) */}

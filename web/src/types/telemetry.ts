@@ -12,6 +12,9 @@ export type PresenceState = 'absent' | 'approaching' | 'seated' | 'leaving';
 
 export type EnvironmentName = 'quiet' | 'balanced' | 'loud';
 export type EnvironmentMode = 'auto' | EnvironmentName;
+export type ClassifierMode = 'onnx' | 'dsp';
+
+export const CLASSIFIER_MODES: readonly ClassifierMode[] = ['onnx', 'dsp'] as const;
 
 export const ENV_MODES: readonly EnvironmentMode[] = [
   'auto',
@@ -78,11 +81,19 @@ export interface PingTelemetry {
   peakProminence: number;
   handLocked: boolean;
   noiseGated: boolean;
+
+  // Phase 4 live ONNX Runtime classifier & Option B adaptation diagnostics
+  classifierMode: ClassifierMode;
+  onnxAvailable: boolean;
+  adaptedShotCount: number;
 }
 
 export type PingCommand =
   | { type: 'calibrate_room'; durationSec: number }
   | { type: 'set_environment'; mode: EnvironmentMode }
+  | { type: 'set_classifier'; mode: ClassifierMode }
+  | { type: 'adapt_gesture_shot'; gesture: PingGesture }
+  | { type: 'reset_adaptation' }
   | { type: 'reset_background' }
   | { type: 'ping' };
 

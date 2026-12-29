@@ -91,6 +91,7 @@ def test_stereo_lateral_swipe_triggers_swipe_via_lr_balance_shift() -> None:
         startup_calibration_sec=1.2,
         environment_mode="quiet",
         mock_audio=True,
+        classifier_mode="dsp",
     )
     rt = PingPipelineRuntime(cfg)
     src = rt.engine.mock_source
