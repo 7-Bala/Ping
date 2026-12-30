@@ -329,8 +329,12 @@ export default function TrainingStudio() {
 
   useEffect(() => {
     mountedRef.current = true;
+    document.documentElement.classList.add('studio-mode');
+    document.body.classList.add('studio-mode');
     return () => {
       mountedRef.current = false;
+      document.documentElement.classList.remove('studio-mode');
+      document.body.classList.remove('studio-mode');
       if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
       if (rowFlashTimerRef.current !== null) window.clearTimeout(rowFlashTimerRef.current);
     };
