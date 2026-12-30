@@ -17,10 +17,17 @@ from .classifier import BaseGestureClassifier, DSPKinematicClassifier, Kinematic
 from .config import CLASSIFIER_MODES, ENV_MODES, ClassifierMode, SonarConfig
 from .onnx_classifier import PingNetONNXClassifier
 from .respiration import RespirationEstimator
-from .schemas import PING_GESTURES, HealthResponse, PingTelemetry
+from .schemas import PING_GESTURES, HealthResponse, PingTelemetry, TxHealth
 from .sonar_engine import SonarEngine
 from .spu_sensors import SPUSensorFusion
-from .studio import ENGINE_VERSION, RetrainRequest, SaveClipRequest, StudioManager
+from .studio import (
+    ENGINE_VERSION,
+    ClutterCaptureRequest,
+    LiveFeedbackRequest,
+    RetrainRequest,
+    SaveClipRequest,
+    StudioManager,
+)
 from .tracker import HandAndPresenceTracker
 
 logger = logging.getLogger(__name__)
@@ -296,6 +303,7 @@ class PingPipelineRuntime:
         )
         present = track.presence_state in ("approaching", "seated")
 
+        resp_t0 = time.perf_counter()
         resp = self.respiration.update(
             frame.z_slow,
             dt=dt,
@@ -304,6 +312,8 @@ class PingPipelineRuntime:
             calibrating=frame.calibrating,
             cw_slow=frame.cw_r_slow,
         )
+        # Stagger idle ONNX heartbeat away from NeuroKit2 refreshes so p95 stays < 10 ms
+        resp_heavy = (time.perf_counter() - resp_t0) > 0.0015
 
         spu_snap = self.spu.snapshot(calibrating=frame.calibrating)
         sample = KinematicSample(
@@ -327,6 +337,8 @@ class PingPipelineRuntime:
             doppler_ratio_r=frame.doppler_ratio_r,
             doppler_ratio=frame.doppler_ratio,
             fmcw_locked=track.fmcw_locked,
+            near_field_ratio=frame.near_field_ratio,
+            far_field_clutter_db=frame.far_field_clutter_db,
         )
         if isinstance(self.classifier, PingNetONNXClassifier):
             cls = self.classifier.update(
@@ -334,6 +346,7 @@ class PingPipelineRuntime:
                 profile=frame.profile,
                 chassis_veto=spu_snap.chassis_veto,
                 als_hold_assist=spu_snap.als_hold_assist,
+                allow_idle_infer=not resp_heavy,
             )
         else:
             cls = self.classifier.update(sample, profile=frame.profile)
@@ -388,6 +401,21 @@ class PingPipelineRuntime:
             ),
             calibratedEnvTier=self.studio.calibrated_env_tier,
             calibratedNoiseDb=self.studio.calibrated_noise_db,
+            nearFieldRatio=frame.near_field_ratio,
+            farFieldClutterDb=frame.far_field_clutter_db,
+            fanDetectedHz=frame.fan_detected_hz,
+            clutterSuppressionDb=frame.clutter_suppression_db,
+            txHealth=TxHealth(**frame.tx_health),  # type: ignore[arg-type]
+            lastBurstId=(
+                self.onnx_classifier.last_burst_id
+                if self.onnx_classifier is not None
+                else None
+            ),
+            lastBurstConfidence=(
+                self.onnx_classifier.last_burst_confidence
+                if self.onnx_classifier is not None
+                else 0.0
+            ),
         )
 
     async def _broadcast(self, text: str) -> None:
@@ -496,11 +524,51 @@ def create_app(
             rightFreqs=list(config.f_right_tones),
             calibratedEnvTier=runtime.studio.calibrated_env_tier,
             calibratedNoiseDb=runtime.studio.calibrated_noise_db,
+            fanDetectedHz=runtime.engine.fan_detected_hz,
+            clutterSuppressionDb=runtime.engine.clutter_suppression_db,
+            txHealth=TxHealth(**runtime.engine.tx_health),  # type: ignore[arg-type]
         )
 
     @app.get("/api/studio/room-noise-status")
     async def studio_room_noise_status() -> dict[str, object]:
-        return runtime.studio.get_room_noise_status()
+        payload = runtime.studio.get_room_noise_status()
+        payload["fanDetectedHz"] = runtime.engine.fan_detected_hz
+        payload["clutterSuppressionDb"] = runtime.engine.clutter_suppression_db
+        payload["nearFieldRatio"] = runtime.engine.near_field_ratio
+        payload["farFieldClutterDb"] = runtime.engine.far_field_clutter_db
+        payload["txHealth"] = runtime.engine.tx_health
+        return payload
+
+    @app.post("/api/studio/volume-check")
+    async def studio_volume_check() -> dict[str, object]:
+        return {
+            "ok": True,
+            "txHealth": runtime.engine.tx_health,
+            "fanDetectedHz": runtime.engine.fan_detected_hz,
+            "clutterSuppressionDb": runtime.engine.clutter_suppression_db,
+        }
+
+    @app.post("/api/feedback/save-live-burst")
+    async def feedback_save_live_burst(req: LiveFeedbackRequest) -> JSONResponse:
+        burst = None
+        if runtime.onnx_classifier is not None:
+            if req.missed:
+                burst = runtime.onnx_classifier.snapshot_latest_window(
+                    env_tier=runtime.studio.calibrated_env_tier
+                )
+            else:
+                burst = runtime.onnx_classifier.get_burst(req.burstId)
+                if burst is None:
+                    burst = runtime.onnx_classifier.snapshot_latest_window(
+                        env_tier=runtime.studio.calibrated_env_tier
+                    )
+        code, payload = runtime.studio.save_live_burst(req, burst)
+        return JSONResponse(status_code=code, content=payload)
+
+    @app.post("/api/studio/capture-clutter")
+    async def studio_capture_clutter(req: ClutterCaptureRequest) -> JSONResponse:
+        code, payload = runtime.studio.capture_clutter(req)
+        return JSONResponse(status_code=code, content=payload)
 
     @app.post("/api/studio/simulate-disturbance")
     async def studio_simulate_disturbance() -> JSONResponse:

@@ -27,6 +27,8 @@ interface SonarProofDrawerProps {
   onSetClassifierMode: (mode: ClassifierMode) => void;
   onAdaptGestureShot: (gesture: PingGesture) => void;
   onResetAdaptation: () => void;
+  feedbackOpen?: boolean;
+  onToggleFeedback?: () => void;
 }
 
 const ENV_LABELS: Record<EnvironmentMode, string> = {
@@ -60,6 +62,8 @@ export function SonarProofDrawer({
   onSetClassifierMode,
   onAdaptGestureShot,
   onResetAdaptation,
+  feedbackOpen = false,
+  onToggleFeedback,
 }: SonarProofDrawerProps) {
   const [adaptGesture, setAdaptGesture] = useState<PingGesture>('wave');
   const [vivaStep, setVivaStep] = useState<number | null>(null);
@@ -518,6 +522,53 @@ export function SonarProofDrawer({
           IMU Veto: {telemetry.chassisVeto ? 'Hold' : telemetry.imuActive ? 'On' : 'Off'}
         </span>
       </div>
+
+      {/* Phase 9 Fan/Clutter DSP Shield & Volume/Clipping Health */}
+      <section className="drawer-section" aria-label="Fan shield and speaker health">
+        <div className="section-label-row">
+          <span>Fan Shield &amp; TX Health</span>
+          <span
+            className={`tabular-nums ${
+              telemetry.txHealth?.status === 'clipping_or_limiter'
+                ? 'sensor-veto'
+                : telemetry.txHealth?.status === 'too_quiet'
+                  ? 'sensor-veto'
+                  : 'sensor-on'
+            }`}
+          >
+            {telemetry.txHealth?.status === 'clipping_or_limiter'
+              ? 'Clipping'
+              : telemetry.txHealth?.status === 'too_quiet'
+                ? 'Too Quiet'
+                : 'Optimal'}
+          </span>
+        </div>
+        <div className="sensor-status-line tabular-nums" style={{ borderTop: 'none', paddingTop: 0 }}>
+          <span>
+            Fan: {telemetry.fanDetectedHz ? `${telemetry.fanDetectedHz.toFixed(1)} Hz` : 'None'}
+          </span>
+          <span className="sep">·</span>
+          <span>SVD: {(telemetry.clutterSuppressionDb ?? 0).toFixed(1)} dB</span>
+          <span className="sep">·</span>
+          <span>NF: {(telemetry.nearFieldRatio ?? 1).toFixed(1)}×</span>
+        </div>
+        {telemetry.txHealth && (
+          <div className="adapt-status-row tabular-nums">
+            <span>
+              Peak {telemetry.txHealth.peakAbs.toFixed(2)} · IMD {telemetry.txHealth.imdDb.toFixed(0)} dB
+            </span>
+          </div>
+        )}
+        {onToggleFeedback && (
+          <button
+            type="button"
+            className={`viva-lock-btn ${feedbackOpen ? 'is-active' : ''}`}
+            onClick={onToggleFeedback}
+          >
+            {feedbackOpen ? 'Hide Live Feedback Mode (F)' : 'Live Feedback Mode (F)'}
+          </button>
+        )}
+      </section>
 
       {wsUrl && !telemetry.connected && (
         <div className="drawer-footer">

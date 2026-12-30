@@ -42,12 +42,75 @@ def _shift_time_edge(arr: np.ndarray, shift: int) -> np.ndarray:
     return out
 
 
+def load_clutter_bank(
+    data_dir: str | object,
+    rooms: list[str] | set[str] | None = None,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Loads pure background fan/hostel clutter snippets (`clutter_bank/clutter_*.npz`).
+
+    Returns `(clutter_x, clutter_t)` as `(M, 5, 40, 32)` and `(M, 12, 40)` arrays sliced
+    into non-overlapping 40-frame windows, or `(None, None)` when no clutter bank exists.
+    """
+    from pathlib import Path
+    from ping_backend.features import WINDOW_FRAMES, build_5ch_tensor
+    from ping_backend.rocket_dtw import extract_12ch_trajectory
+
+    root = Path(str(data_dir))
+    if not root.is_dir():
+        return None, None
+    paths: list[Path] = []
+    if rooms:
+        for rm in rooms:
+            cdir = root / str(rm) / "clutter_bank"
+            if cdir.is_dir():
+                paths.extend(sorted(cdir.glob("clutter_*.npz")))
+    else:
+        paths = sorted(root.glob("*/clutter_bank/clutter_*.npz"))
+    if not paths:
+        return None, None
+
+    xs: list[np.ndarray] = []
+    ts: list[np.ndarray] = []
+    for p in paths:
+        try:
+            d = np.load(p, allow_pickle=False)
+            dl = np.asarray(d["doppler_l"], dtype=np.float32)
+            dr = np.asarray(d["doppler_r"], dtype=np.float32)
+            zf = np.asarray(d["complex_fast"], dtype=np.complex64)
+            rmu = np.asarray(d["room_mu"], dtype=np.float32)
+            rsig = np.asarray(d["room_sigma"], dtype=np.float32)
+            dl_mu = float(d["doppler_l_mu"])
+            dr_mu = float(d["doppler_r_mu"])
+        except Exception:
+            continue
+        n_f = dl.shape[0]
+        if n_f < WINDOW_FRAMES:
+            continue
+        stride = max(WINDOW_FRAMES // 2, 10)
+        for s0 in range(0, n_f - WINDOW_FRAMES + 1, stride):
+            s1 = s0 + WINDOW_FRAMES
+            xs.append(build_5ch_tensor(dl[s0:s1], dr[s0:s1], zf[s0:s1], rmu, rsig, dl_mu, dr_mu, align_motion=False))
+            ts.append(extract_12ch_trajectory(dl[s0:s1], dr[s0:s1], zf[s0:s1], rmu, rsig, dl_mu, dr_mu, align_motion=False))
+    if not xs:
+        return None, None
+    return np.stack(xs, axis=0).astype(np.float32), np.stack(ts, axis=0).astype(np.float32)
+
+
+def _mix_clutter_scale(sig: np.ndarray, bg: np.ndarray, snr_db: float) -> float:
+    p_sig = float(np.mean(sig * sig)) + 1e-8
+    p_bg = float(np.mean(bg * bg)) + 1e-8
+    target_p_bg = p_sig / float(10.0 ** (snr_db / 10.0))
+    return float(np.sqrt(max(0.0, target_p_bg / p_bg)))
+
+
 def augment_robucir_tensor(
     tensor: np.ndarray,
     rng: np.random.Generator,
     hn_bg_pool: np.ndarray | None = None,
     max_time_shift: int = 5,
     label_name: str | None = None,
+    clutter_pool: np.ndarray | None = None,
+    snr_db_range: tuple[float, float] = (6.0, 18.0),
 ) -> np.ndarray:
     """Applies class-aware physics-preserving RobuCIR augmentation to `(5, 40, 32)`."""
     x = np.asarray(tensor, dtype=np.float32).copy()
@@ -95,6 +158,14 @@ def augment_robucir_tensor(
         x[:2] += mix_g * bg[:2]
         x[2] = x[1] - x[0]
 
+    # 5b. Real fan/hostel clutter-bank domain randomization (SNR 6–18 dB, active classes only!)
+    if (not is_idle) and (not is_hold) and clutter_pool is not None and clutter_pool.shape[0] > 0 and rng.random() < 0.65:
+        cl = clutter_pool[int(rng.integers(0, clutter_pool.shape[0]))]
+        snr_db = float(rng.uniform(snr_db_range[0], snr_db_range[1]))
+        scale = min(1.5, _mix_clutter_scale(x[:2], cl[:2], snr_db))
+        x[:2] += scale * cl[:2]
+        x[2] = x[1] - x[0]
+
     # 6. Mild calibrated additive Gaussian noise (keep FMCW clean on hold/idle)
     noise = rng.normal(0.0, 0.012, size=x.shape).astype(np.float32)
     if is_hold or is_idle:
@@ -126,6 +197,8 @@ def augment_robucir_trajectory(
     hn_traj_pool: np.ndarray | None = None,
     max_time_shift: int = 4,
     label_name: str | None = None,
+    clutter_pool: np.ndarray | None = None,
+    snr_db_range: tuple[float, float] = (6.0, 18.0),
 ) -> np.ndarray:
     """Applies class-aware physics-preserving augmentation to `(12, 40)` trajectories."""
     x = np.asarray(traj_12, dtype=np.float32).copy()
@@ -174,6 +247,12 @@ def augment_robucir_trajectory(
         mix_g = float(10.0 ** (float(rng.uniform(-22.0, -15.0)) / 20.0))
         x[:9] += mix_g * bg[:9]
 
+    if (not is_idle) and (not is_hold) and clutter_pool is not None and clutter_pool.shape[0] > 0 and rng.random() < 0.65:
+        cl = clutter_pool[int(rng.integers(0, clutter_pool.shape[0]))]
+        snr_db = float(rng.uniform(snr_db_range[0], snr_db_range[1]))
+        scale = min(1.5, _mix_clutter_scale(x[:4], cl[:4], snr_db))
+        x[:9] += scale * cl[:9]
+
     noise = rng.normal(0.0, 0.02, size=x.shape).astype(np.float32)
     if is_hold or is_idle:
         noise[9] *= 0.20
@@ -189,8 +268,12 @@ def expand_robucir_dataset(
     hn_mask: np.ndarray | None = None,
     seed: int = 42,
     class_names: tuple[str, ...] | list[str] | None = None,
+    clutter_x: np.ndarray | None = None,
+    clutter_t: np.ndarray | None = None,
+    include_clutter_as_hn: bool = False,
+    idle_idx: int = 0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Expands `(X, T, y)` by `factor`, filtering out high-energy outlier clips from `hn_bg_pool`."""
+    """Expands `(X, T, y)` by `factor`, filtering outliers and optionally mixing real clutter bank."""
     rng = np.random.default_rng(seed)
     n = x_tensors.shape[0]
     reps = max(1, int(factor))
@@ -218,6 +301,7 @@ def expand_robucir_dataset(
                     rng,
                     hn_bg_pool=hn_x,
                     label_name=class_names[int(y[i])] if class_names is not None else None,
+                    clutter_pool=clutter_x,
                 )
                 for i in range(n)
             ],
@@ -230,6 +314,7 @@ def expand_robucir_dataset(
                     rng,
                     hn_traj_pool=hn_t,
                     label_name=class_names[int(y[i])] if class_names is not None else None,
+                    clutter_pool=clutter_t,
                 )
                 for i in range(n)
             ],
@@ -238,6 +323,14 @@ def expand_robucir_dataset(
         out_x.append(ax)
         out_t.append(at)
         out_y.append(y.copy())
+
+    if include_clutter_as_hn and clutter_x is not None and clutter_t is not None and clutter_x.shape[0] > 0:
+        cap = min(int(clutter_x.shape[0]), max(4, n // 4))
+        sel = rng.choice(clutter_x.shape[0], size=cap, replace=False)
+        out_x.append(clutter_x[sel].astype(np.float32))
+        out_t.append(clutter_t[sel].astype(np.float32))
+        out_y.append(np.full(cap, int(idle_idx), dtype=np.int64))
+
     return (
         np.concatenate(out_x, axis=0).astype(np.float32),
         np.concatenate(out_t, axis=0).astype(np.float32),

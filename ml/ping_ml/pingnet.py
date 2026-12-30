@@ -173,8 +173,14 @@ class PingNet(nn.Module):
         )
         self.cls_head = nn.Linear(embed_dim, num_classes)
         self.depth_head = nn.Linear(embed_dim, 1)
+        # Phase 9 auxiliary multi-task 3D kinematic distillation head (training-only, omitted in ONNX export)
+        self.kinematics_head = nn.Sequential(
+            nn.Conv1d(96, 32, kernel_size=1),
+            nn.SiLU(),
+            nn.Conv1d(32, 4, kernel_size=1),
+        )
 
-    def encode_features(self, x: torch.Tensor) -> torch.Tensor:
+    def _encode_temporal(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         dop_l = self.doppler_encoder(x[:, 0:1])
         dop_r = self.doppler_encoder(x[:, 1:2])
         fmcw = self.fmcw_encoder(x[:, 2:5])
@@ -183,8 +189,21 @@ class PingNet(nn.Module):
         h = self.tcn2(self.tcn1(h))  # (B, 96, T)
         w = torch.softmax(self.attn(h.transpose(1, 2)), dim=1)  # (B, T, 1)
         pooled = (h.transpose(1, 2) * w).sum(dim=1)  # (B, 96)
-        emb = self.embed_proj(pooled)
-        return F.normalize(emb, p=2, dim=1)
+        emb = F.normalize(self.embed_proj(pooled), p=2, dim=1)
+        return emb, h
+
+    def encode_features(self, x: torch.Tensor) -> torch.Tensor:
+        emb, _ = self._encode_temporal(x)
+        return emb
+
+    def forward_with_kinematics(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        emb, h = self._encode_temporal(x)
+        logits = self.cls_head(emb)
+        depth_cm = 10.0 + 80.0 * torch.sigmoid(self.depth_head(emb).squeeze(-1))
+        pred_kin = self.kinematics_head(h).transpose(1, 2)  # (B, T, 4)
+        return logits, emb, depth_cm, pred_kin
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         emb = self.encode_features(x)
@@ -211,8 +230,45 @@ def count_parameters(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters())
 
 
+class PingNetEnsemble(nn.Module):
+    """Classification-only fused wrapper averaging K PingNet seeds inside a single ONNX graph."""
+
+    def __init__(self, models: list[PingNet]) -> None:
+        super().__init__()
+        if not models:
+            raise ValueError("PingNetEnsemble requires at least one model")
+        self.models = nn.ModuleList(models)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        logits_acc = 0.0
+        emb_acc = 0.0
+        depth_acc = 0.0
+        for m in self.models:
+            lo, em, dp = m(x)
+            logits_acc = logits_acc + lo
+            emb_acc = emb_acc + em
+            depth_acc = depth_acc + dp
+        inv = 1.0 / float(len(self.models))
+        logits = logits_acc * inv  # type: ignore[operator]
+        emb = F.normalize(emb_acc * inv, p=2, dim=1)  # type: ignore[operator]
+        depth_cm = depth_acc * inv  # type: ignore[operator]
+        return logits, emb, depth_cm
+
+
+def export_ensemble_onnx(
+    models: list[PingNet],
+    out_path: str | Path,
+    sample_shape: tuple[int, int, int, int] = (1, NUM_CHANNELS, WINDOW_FRAMES, FREQ_BINS),
+    verify_parity: bool = True,
+    atol: float = 1e-4,
+) -> float:
+    """Exports a K-seed classification-only PingNet ensemble to a single ONNX graph."""
+    wrapper = PingNetEnsemble([m.eval().cpu() for m in models]).eval()
+    return export_onnx(wrapper, out_path, sample_shape=sample_shape, verify_parity=verify_parity, atol=atol)  # type: ignore[arg-type]
+
+
 def export_onnx(
-    model: PingNet,
+    model: nn.Module,
     out_path: str | Path,
     sample_shape: tuple[int, int, int, int] = (1, NUM_CHANNELS, WINDOW_FRAMES, FREQ_BINS),
     verify_parity: bool = True,

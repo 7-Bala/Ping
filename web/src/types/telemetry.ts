@@ -13,6 +13,16 @@ export type PresenceState = 'absent' | 'approaching' | 'seated' | 'leaving';
 export type EnvironmentName = 'quiet' | 'balanced' | 'loud';
 export type EnvironmentMode = 'auto' | EnvironmentName;
 export type ClassifierMode = 'onnx' | 'dsp';
+export type TxHealthStatus = 'optimal' | 'too_quiet' | 'clipping_or_limiter';
+
+export interface TxHealth {
+  status: TxHealthStatus;
+  peakAbs: number;
+  imdDb: number;
+  lSnrDb: number;
+  rSnrDb: number;
+  recommendation: string;
+}
 
 export const CLASSIFIER_MODES: readonly ClassifierMode[] = ['onnx', 'dsp'] as const;
 
@@ -110,6 +120,15 @@ export interface PingTelemetry {
   // Phase 7.5 calibrated room acoustic tier & noise baseline
   calibratedEnvTier?: EnvironmentName;
   calibratedNoiseDb?: number;
+
+  // Phase 9 Fan/Clutter DSP Shield, txHealth & Live Feedback burst pointer
+  nearFieldRatio?: number;
+  farFieldClutterDb?: number;
+  fanDetectedHz?: number | null;
+  clutterSuppressionDb?: number;
+  txHealth?: TxHealth;
+  lastBurstId?: string | null;
+  lastBurstConfidence?: number;
 }
 
 export type PingCommand =

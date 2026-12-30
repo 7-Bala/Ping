@@ -230,6 +230,7 @@ interface ExtractedKinematics {
   peakOffsetMs: number;
   deltaX: number;
   spanX: number;
+  spanY: number;
   deltaScale: number;
   drift: number;
   holdSec: number;
@@ -262,6 +263,7 @@ function extractKinematics(frames: LandmarkFrame[]): ExtractedKinematics {
       peakOffsetMs: 0,
       deltaX: 0,
       spanX: 0,
+      spanY: 0,
       deltaScale: 0,
       drift: 0,
       holdSec: 0,
@@ -303,6 +305,7 @@ function extractKinematics(frames: LandmarkFrame[]): ExtractedKinematics {
 
   const deltaX = last.palmX - first.palmX;
   const spanX = Math.max(...xs) - Math.min(...xs);
+  const spanY = Math.max(...ys) - Math.min(...ys);
   const deltaScale = last.handScale - first.handScale;
   const cx = mean(xs);
   const cy = mean(ys);
@@ -362,6 +365,7 @@ function extractKinematics(frames: LandmarkFrame[]): ExtractedKinematics {
     peakOffsetMs,
     deltaX,
     spanX,
+    spanY,
     deltaScale,
     drift,
     holdSec,
@@ -806,4 +810,111 @@ export function evaluateRep(target: StudioTargetKey, frames: LandmarkFrame[]): R
   }
 
   return { valid, score, peakOffsetMs: k.peakOffsetMs, cue, failCode, metrics };
+}
+
+/**
+ * Resamples MediaPipe's observed 21-landmark palm trajectory over a 1.6 s window
+ * centered/aligned to `peakOffsetMs` into a clean finite `(40, 4)` float32 array:
+ * `[vx, vy, vz_scale_vel, hand_scale]` for Phase 9 multi-task kinematic distillation.
+ */
+export function extractVisionKinematics(
+  frames: LandmarkFrame[],
+  peakOffsetMs = 0,
+  targetFrames = 40,
+): number[][] {
+  const out: number[][] = Array.from({ length: targetFrames }, () => [0, 0, 0, 0]);
+  const present = frames
+    .map((f) => ({ tsMs: f.tsMs, m: computeFrameMetrics(f.landmarks) }))
+    .filter((p) => p.m.handPresent);
+  if (present.length < 2) {
+    return out;
+  }
+
+  const endTs = frames[frames.length - 1]!.tsMs;
+  const peakTs = endTs - Math.max(0, peakOffsetMs);
+  const windowMs = 1600;
+  const tStart = peakTs - windowMs * 0.5;
+  const srcTs = present.map((p) => p.tsMs);
+  const srcX = present.map((p) => p.m.palmX);
+  const srcY = present.map((p) => p.m.palmY);
+  const srcS = present.map((p) => p.m.handScale);
+
+  const interp = (vals: number[], t: number): number => {
+    if (t <= srcTs[0]!) return vals[0]!;
+    if (t >= srcTs[srcTs.length - 1]!) return vals[vals.length - 1]!;
+    let hi = 1;
+    while (hi < srcTs.length - 1 && srcTs[hi]! < t) hi += 1;
+    const lo = hi - 1;
+    const span = Math.max(1e-3, srcTs[hi]! - srcTs[lo]!);
+    const alpha = (t - srcTs[lo]!) / span;
+    return vals[lo]! + alpha * (vals[hi]! - vals[lo]!);
+  };
+
+  const dtSec = windowMs / Math.max(1, targetFrames - 1) / 1000;
+  const xs: number[] = [];
+  const ys: number[] = [];
+  const ss: number[] = [];
+  for (let i = 0; i < targetFrames; i++) {
+    const t = tStart + (i / Math.max(1, targetFrames - 1)) * windowMs;
+    xs.push(interp(srcX, t));
+    ys.push(interp(srcY, t));
+    ss.push(interp(srcS, t));
+  }
+
+  for (let i = 0; i < targetFrames; i++) {
+    const prev = Math.max(0, i - 1);
+    const vx = Math.max(-5, Math.min(5, (xs[i]! - xs[prev]!) / dtSec));
+    const vy = Math.max(-5, Math.min(5, (ys[i]! - ys[prev]!) / dtSec));
+    const vz = Math.max(-5, Math.min(5, (ss[i]! - ss[prev]!) / dtSec));
+    const sc = Math.max(0, Math.min(2, ss[i]!));
+    out[i] = [
+      Number.isFinite(vx) ? Number(vx.toFixed(5)) : 0,
+      Number.isFinite(vy) ? Number(vy.toFixed(5)) : 0,
+      Number.isFinite(vz) ? Number(vz.toFixed(5)) : 0,
+      Number.isFinite(sc) ? Number(sc.toFixed(5)) : 0,
+    ];
+  }
+  return out;
+}
+
+/**
+ * Pure TS 3D-landmark gesture auto-detector for **Shadow Live Practice** inside `/?studio=1`.
+ * Evaluates a completed hand-motion window and returns the best-matching gesture + confidence,
+ * or `null` when motion is ambiguous / absent.
+ */
+export function classifyVisionGesture(
+  frames: LandmarkFrame[],
+): { gesture: StudioTargetKey; confidence: number } | null {
+  if (frames.length < 6) return null;
+  const k = extractKinematics(frames);
+  if (k.presentCount < 6 || k.activeHandRatio < 0.25) return null;
+
+  // Priority ordered by geometric specificity (prevents orbit/double_tap/wave overlap)
+  if (k.pulseCount >= 2 && k.scaleSpan >= 0.035 && k.revsX <= 1 && Math.abs(k.deltaX) < 0.26) {
+    return { gesture: 'double_tap', confidence: clamp01(0.68 + k.scaleSpan * 2.2) };
+  }
+  if (k.angularSweepDeg >= 220 && k.drift >= 0.055 && k.spanX >= 0.08 && k.spanY >= 0.08) {
+    return { gesture: 'orbit', confidence: clamp01(0.62 + (k.angularSweepDeg / 540) * 0.35) };
+  }
+  if (k.revsX >= 2 && k.spanX >= 0.16) {
+    return { gesture: 'wave', confidence: clamp01(0.64 + 0.09 * k.revsX + 0.5 * k.spanX) };
+  }
+  if (Math.abs(k.deltaX) >= 0.30 && k.revsX <= 1) {
+    return { gesture: 'swipe', confidence: clamp01(0.62 + Math.abs(k.deltaX) * 0.55) };
+  }
+  if (k.deltaScale >= 0.055 && k.revsScale <= 1) {
+    return { gesture: 'push', confidence: clamp01(0.64 + k.deltaScale * 2.2) };
+  }
+  if (k.deltaScale <= -0.055 && k.revsScale <= 1) {
+    return { gesture: 'pull', confidence: clamp01(0.64 + Math.abs(k.deltaScale) * 2.2) };
+  }
+  if (
+    k.holdSec >= 0.85 &&
+    k.drift <= 0.055 &&
+    k.maxHandScale >= SWEET_SPOT_MIN_SCALE &&
+    k.maxHandScale <= SWEET_SPOT_MAX_SCALE + 0.04
+  ) {
+    return { gesture: 'hold', confidence: clamp01(0.92 - k.drift * 5.0) };
+  }
+  return null;
 }

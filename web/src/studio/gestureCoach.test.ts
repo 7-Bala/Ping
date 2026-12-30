@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  classifyVisionGesture,
   computeFrameMetrics,
   evaluateLiveProgress,
   evaluateRep,
+  extractVisionKinematics,
   getGestureGuideSpec,
   type StudioTargetKey,
 } from './gestureCoach';
@@ -110,5 +112,34 @@ describe('gestureCoach (Phase 7 / 7.6 Teacher-Student verifier & live coach)', (
     expect(handInIdle.flagSeverity).toBe('fail');
     expect(handInIdle.checklist[0]?.state).toBe('fail');
     expect(handInIdle.liveCue.toLowerCase()).toContain('clear');
+  });
+
+  it('extracts finite (40, 4) vision kinematics aligned to peakOffsetMs', () => {
+    const waveFrames = generateSyntheticRep('wave', 1500, 32, false);
+    const kin = extractVisionKinematics(waveFrames, 200, 40);
+    expect(kin).toHaveLength(40);
+    for (const row of kin) {
+      expect(row).toHaveLength(4);
+      for (const v of row) {
+        expect(Number.isFinite(v)).toBe(true);
+      }
+    }
+    const maxVx = Math.max(...kin.map((r) => Math.abs(r[0]!)));
+    expect(maxVx).toBeGreaterThan(0.2);
+
+    const emptyKin = extractVisionKinematics([], 0, 40);
+    expect(emptyKin).toHaveLength(40);
+    expect(emptyKin[0]).toEqual([0, 0, 0, 0]);
+  });
+
+  it('distinguishes all 7 active gestures cleanly via classifyVisionGesture', () => {
+    for (const g of ACTIVE) {
+      const frames = generateSyntheticRep(g, 1500, 32, false);
+      const pred = classifyVisionGesture(frames);
+      expect(pred, `${g} should be detected`).not.toBeNull();
+      expect(pred?.gesture, `${g} misclassified as ${pred?.gesture}`).toBe(g);
+      expect(pred?.confidence).toBeGreaterThanOrEqual(0.6);
+    }
+    expect(classifyVisionGesture(generateSyntheticRep('idle', 1500, 32, false))).toBeNull();
   });
 });

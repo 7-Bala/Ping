@@ -41,6 +41,9 @@ class KinematicSample:
     doppler_ratio_r: float = 0.0
     doppler_ratio: float = 0.0
     fmcw_locked: bool = False
+    # Phase 9 spatial near-field vs far-field clutter cues
+    near_field_ratio: float = 1.0
+    far_field_clutter_db: float = -60.0
 
 
 @dataclass(slots=True)

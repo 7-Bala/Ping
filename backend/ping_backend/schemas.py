@@ -20,6 +20,18 @@ PingGesture = Literal[
 ]
 
 PresenceState = Literal["absent", "approaching", "seated", "leaving"]
+TxHealthStatus = Literal["optimal", "too_quiet", "clipping_or_limiter"]
+
+
+class TxHealth(BaseModel):
+    """Live speaker volume, clipping, and nonlinear IMD/DRC diagnostic."""
+
+    status: TxHealthStatus = "optimal"
+    peakAbs: float = 0.0
+    imdDb: float = -45.0
+    lSnrDb: float = 0.0
+    rSnrDb: float = 0.0
+    recommendation: str = "Signal clean — keep speaker volume near 70–80%."
 
 PING_GESTURES: tuple[PingGesture, ...] = (
     "idle",
@@ -79,6 +91,15 @@ class PingTelemetry(BaseModel):
     calibratedEnvTier: EnvironmentName = "balanced"
     calibratedNoiseDb: float = -60.0
 
+    # Phase 9 Fan/Clutter DSP Shield, txHealth & Live Feedback burst pointer
+    nearFieldRatio: float = 1.0
+    farFieldClutterDb: float = -60.0
+    fanDetectedHz: float | None = None
+    clutterSuppressionDb: float = 0.0
+    txHealth: TxHealth = Field(default_factory=TxHealth)
+    lastBurstId: str | None = None
+    lastBurstConfidence: float = 0.0
+
     @model_validator(mode="after")
     def _validate_probabilities(self) -> PingTelemetry:
         for g in PING_GESTURES:
@@ -118,3 +139,6 @@ class HealthResponse(BaseModel):
     rightFreqs: list[float] = Field(default_factory=list)
     calibratedEnvTier: EnvironmentName = "balanced"
     calibratedNoiseDb: float = -60.0
+    fanDetectedHz: float | None = None
+    clutterSuppressionDb: float = 0.0
+    txHealth: TxHealth = Field(default_factory=TxHealth)

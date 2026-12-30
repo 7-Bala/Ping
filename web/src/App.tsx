@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ColourPickerPopover } from './components/ColourPickerPopover';
 import { DevSimulatorBar } from './components/DevSimulatorBar';
 import { EmojiStage } from './components/EmojiStage';
+import { LiveFeedbackBar } from './components/LiveFeedbackBar';
 import { SonarProofDrawer } from './components/SonarProofDrawer';
 import { usePingStream } from './hooks/usePingStream';
 import {
@@ -79,6 +80,7 @@ export function App() {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [sonarOpen, setSonarOpen] = useState(false);
   const [devOpen, setDevOpen] = useState(false);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [chromeIdleHidden, setChromeIdleHidden] = useState(false);
   const idleTimerRef = useRef<number | null>(null);
@@ -212,6 +214,8 @@ export function App() {
           setPickerOpen(false);
         } else if (sonarOpen) {
           setSonarOpen(false);
+        } else if (feedbackOpen) {
+          setFeedbackOpen(false);
         } else if (devOpen) {
           setDevOpen(false);
         }
@@ -239,7 +243,11 @@ export function App() {
         cycleTheme();
       } else if (lower === 'f' || code === 'KeyF') {
         e.preventDefault();
-        toggleFullscreen();
+        if (e.shiftKey) {
+          toggleFullscreen();
+        } else {
+          setFeedbackOpen((prev) => !prev);
+        }
       } else if (lower === 'h' || code === 'KeyH') {
         e.preventDefault();
         setDevOpen((prev) => !prev);
@@ -248,7 +256,7 @@ export function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [cycleTheme, devOpen, pickerOpen, ping, sonarOpen, toggleFullscreen]);
+  }, [cycleTheme, devOpen, feedbackOpen, pickerOpen, ping, sonarOpen, toggleFullscreen]);
 
   const statusColor = telemetry.calibrating
     ? tokens.statusCalibrating
@@ -373,7 +381,7 @@ export function App() {
           type="button"
           className="flat-icon-btn"
           onClick={toggleFullscreen}
-          title={isFullscreen ? 'Exit Fullscreen (F / Esc)' : 'Fullscreen (F)'}
+          title={isFullscreen ? 'Exit Fullscreen (Shift+F / Esc)' : 'Fullscreen (Shift+F)'}
           aria-label={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
         >
           {isFullscreen ? (
@@ -427,6 +435,16 @@ export function App() {
         onSetClassifierMode={ping.setClassifierMode}
         onAdaptGestureShot={ping.adaptGestureShot}
         onResetAdaptation={ping.resetAdaptation}
+        feedbackOpen={feedbackOpen}
+        onToggleFeedback={() => setFeedbackOpen((prev) => !prev)}
+      />
+
+      {/* Minimal Toggleable Live Acoustic Feedback Bar (F, hidden by default, 100% camera-free) */}
+      <LiveFeedbackBar
+        open={feedbackOpen && !hudHidden}
+        telemetry={telemetry}
+        wsUrl={ping.wsUrl}
+        onClose={() => setFeedbackOpen(false)}
       />
 
       {/* Hidden Dev Simulator Bar (H) */}

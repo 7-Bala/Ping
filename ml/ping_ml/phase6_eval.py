@@ -51,10 +51,10 @@ from ping_backend.rocket_dtw import (
 from ping_backend.schemas import PING_GESTURES
 
 from .adapt import PrototypeHeadAdapter, TemperatureScaler, save_adaptation_bundle
-from .augment_robucir import expand_robucir_dataset
+from .augment_robucir import expand_robucir_dataset, load_clutter_bank
 from .baselines import DSPBaselineEvaluator
 from .features import GESTURE_TO_IDX
-from .pingnet import PingNet, count_parameters, export_onnx, select_device
+from .pingnet import PingNet, count_parameters, export_ensemble_onnx, export_onnx, select_device
 from .splits import _stratified_split, stratified_kfold_splits
 from .train import infer_outputs
 
@@ -287,6 +287,126 @@ def pretrain_pingnet_synthetic(
     return {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
 
+def load_real_phase6_with_kinematics(
+    data_dir: str | Path,
+    engine_version: str | None = None,
+    room_filter: str | None = None,
+    env_tier_filter: str | None = None,
+) -> tuple[pd.DataFrame, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Loads real `.npz` clips plus optional `(40, 4)` MediaPipe `vision_kinematics` + mask."""
+    manifest, x_arr, tr12_arr, tr6_arr, y_arr, abs_paths = load_real_phase6_arrays(
+        data_dir,
+        engine_version=engine_version,
+        room_filter=room_filter,
+        env_tier_filter=env_tier_filter,
+    )
+    vks: list[np.ndarray] = []
+    masks: list[bool] = []
+    for fp_s in abs_paths:
+        clip = np.load(fp_s, allow_pickle=False)
+        has_vk = False
+        vk = np.zeros((WINDOW_FRAMES, 4), dtype=np.float32)
+        if "vision_kinematics" in clip.files:
+            raw_vk = np.asarray(clip["vision_kinematics"], dtype=np.float32)
+            flag_ok = (
+                bool(np.asarray(clip["has_vision_kinematics"]).reshape(-1)[0])
+                if "has_vision_kinematics" in clip.files
+                else True
+            )
+            if flag_ok and raw_vk.shape == (WINDOW_FRAMES, 4) and np.all(np.isfinite(raw_vk)):
+                vk = raw_vk
+                has_vk = True
+        vks.append(vk)
+        masks.append(has_vk)
+    return (
+        manifest,
+        x_arr,
+        tr12_arr,
+        tr6_arr,
+        y_arr,
+        abs_paths,
+        np.stack(vks, axis=0).astype(np.float32),
+        np.asarray(masks, dtype=bool),
+    )
+
+
+def calibrate_conformal_thresholds(
+    probs: np.ndarray,
+    y_true: np.ndarray,
+    hn_mask: np.ndarray | None = None,
+    alpha: float = 0.06,
+    target_fpr: float = 0.08,
+) -> tuple[np.ndarray, float]:
+    """Calibrates per-class abstention probability thresholds targeting `Idle+HN FPR <= target_fpr`.
+
+    Uses a blend of conformal nonconformity quantiles over true active examples and the empirical
+    false-positive tail on `idle` (prioritizing `hn_mask` when present) so uncertain bursts
+    abstain cleanly to `idle` rather than emitting wrong active gestures.
+    """
+    n_cls = len(PING_GESTURES)
+    thresholds = np.zeros(n_cls, dtype=np.float32)
+    idle_rows = y_true == IDLE_IDX
+    if hn_mask is not None and np.any(idle_rows & hn_mask):
+        neg_rows = idle_rows
+    else:
+        neg_rows = idle_rows
+
+    preds = np.argmax(probs, axis=1)
+    for c in range(1, n_cls):
+        # Conformal quantile on true class c probabilities
+        pos_mask = y_true == c
+        q_pos = 0.42
+        if np.any(pos_mask):
+            p_pos = probs[pos_mask, c]
+            n_p = int(p_pos.size)
+            # Finite-sample conformal level ceil((n+1)*alpha)/n on lower tail
+            q_level = float(np.clip(np.ceil((n_p + 1) * alpha) / float(n_p), 0.0, 0.50))
+            q_pos = float(np.quantile(p_pos, q_level))
+
+        # Tightest idle/hard-neg cutoff on class c where false fires into c stay <= per-class budget
+        q_neg = 0.40
+        fp_scores = probs[neg_rows & (preds == c), c]
+        if fp_scores.size > 0:
+            per_cls_budget = max(0.01, target_fpr / float(n_cls - 1))
+            neg_all = probs[neg_rows, c]
+            q_neg = float(np.quantile(neg_all, max(0.5, 1.0 - per_cls_budget)))
+        thresholds[c] = float(np.clip(max(0.38, min(0.88, max(q_neg, 0.85 * q_pos))), 0.35, 0.88))
+
+    # Coordinate nudge ONLY on classes actually causing false positives on idle/hard-neg
+    # (capped at 0.78 so low-support active classes like `orbit` are never starved!)
+    if np.any(neg_rows):
+        best_th = np.clip(thresholds, 0.0, 0.78).astype(np.float32)
+        best_th[IDLE_IDX] = 0.0
+        best_fpr = _idle_fpr(y_true, apply_conformal_abstention(probs, best_th))
+        for _ in range(18):
+            if best_fpr <= target_fpr * 100.0:
+                break
+            cur_pred = apply_conformal_abstention(probs, best_th)
+            fp_mask = neg_rows & (cur_pred != IDLE_IDX)
+            if not np.any(fp_mask):
+                break
+            fp_classes, fp_counts = np.unique(cur_pred[fp_mask], return_counts=True)
+            worst_c = int(fp_classes[int(np.argmax(fp_counts))])
+            if best_th[worst_c] >= 0.78:
+                break
+            best_th[worst_c] = float(min(0.78, best_th[worst_c] + 0.03))
+            best_fpr = _idle_fpr(y_true, apply_conformal_abstention(probs, best_th))
+        return best_th.astype(np.float32), round(best_fpr, 2)
+    thresholds = np.clip(thresholds, 0.0, 0.78).astype(np.float32)
+    thresholds[IDLE_IDX] = 0.0
+    return thresholds, 0.0
+
+
+def apply_conformal_abstention(probs: np.ndarray, thresholds: np.ndarray) -> np.ndarray:
+    """Applies per-class abstention thresholds; uncertain active predictions revert to `idle`."""
+    preds = np.argmax(probs, axis=1).astype(np.int64)
+    max_p = probs[np.arange(probs.shape[0]), preds]
+    cut = thresholds[preds]
+    abstain = (preds != IDLE_IDX) & (max_p < cut)
+    preds[abstain] = IDLE_IDX
+    return preds
+
+
 def finetune_pingnet_robucir(
     pretrained_state: dict[str, torch.Tensor],
     x_train_aug: np.ndarray,
@@ -298,6 +418,10 @@ def finetune_pingnet_robucir(
     batch_size: int = 64,
     seed: int = 42,
     freeze_early: bool = True,
+    kin_train_aug: np.ndarray | None = None,
+    kin_mask_aug: np.ndarray | None = None,
+    distill_weight: float = 0.35,
+    use_ema: bool = False,
 ) -> tuple[PingNet, TemperatureScaler]:
     torch.manual_seed(seed)
     model = PingNet().to(device)
@@ -308,14 +432,30 @@ def finetune_pingnet_robucir(
             if name.startswith("doppler_encoder.stem") or name.startswith("fmcw_encoder.stem"):
                 p.requires_grad_(False)
 
-    # Preserve the 2x idle prior (quiet + hard negatives) so the reject boundary stays tight.
-    ds = TensorDataset(torch.from_numpy(x_train_aug), torch.from_numpy(y_train_aug))
+    has_kin = (
+        kin_train_aug is not None
+        and kin_mask_aug is not None
+        and kin_train_aug.shape[0] == x_train_aug.shape[0]
+        and bool(np.any(kin_mask_aug))
+    )
+    if has_kin:
+        ds = TensorDataset(
+            torch.from_numpy(x_train_aug),
+            torch.from_numpy(y_train_aug),
+            torch.from_numpy(kin_train_aug.astype(np.float32)),  # type: ignore[union-attr]
+            torch.from_numpy(kin_mask_aug.astype(np.float32)),  # type: ignore[union-attr]
+        )
+    else:
+        ds = TensorDataset(torch.from_numpy(x_train_aug), torch.from_numpy(y_train_aug))
     loader = DataLoader(ds, batch_size=batch_size, shuffle=True)
 
     params = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=1.2e-3, weight_decay=3.5e-2)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=1e-4)
 
+    ema_state: dict[str, torch.Tensor] | None = (
+        {k: v.detach().clone() for k, v in model.state_dict().items()} if use_ema else None
+    )
     best_loss = float("inf")
     best_state = copy.deepcopy(model.state_dict())
 
@@ -328,21 +468,44 @@ def finetune_pingnet_robucir(
             sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs - ep + 1), eta_min=5e-5)
 
         model.train()
-        for xb, yb in loader:
-            xb, yb = xb.to(device), yb.to(device)
+        for batch in loader:
+            if has_kin:
+                xb, yb, kb, mb = (t.to(device) for t in batch)
+            else:
+                xb, yb = batch[0].to(device), batch[1].to(device)
+                kb = mb = None
             opt.zero_grad(set_to_none=True)
-            lo, _, _ = model(xb)
-            loss = F.cross_entropy(lo, yb, label_smoothing=0.05)
+            if has_kin and kb is not None and mb is not None:
+                lo, _, _, pred_kin = model.forward_with_kinematics(xb)
+                loss_cls = F.cross_entropy(lo, yb, label_smoothing=0.05)
+                denom = torch.clamp(mb.sum(), min=1.0)
+                per_sample = F.smooth_l1_loss(pred_kin, kb, reduction="none").mean(dim=(1, 2))
+                loss_kin = (per_sample * mb).sum() / denom
+                loss = loss_cls + distill_weight * loss_kin
+            else:
+                lo, _, _ = model(xb)
+                loss = F.cross_entropy(lo, yb, label_smoothing=0.05)
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             opt.step()
+            if ema_state is not None:
+                with torch.no_grad():
+                    for k, v in model.state_dict().items():
+                        if v.is_floating_point():
+                            ema_state[k].mul_(0.985).add_(v.detach(), alpha=0.015)
+                        else:
+                            ema_state[k].copy_(v.detach())
         sched.step()
 
-        v_lo, _, _ = infer_outputs(model, x_val, device)
+        eval_target = model
+        if ema_state is not None:
+            eval_target = PingNet().to(device)
+            eval_target.load_state_dict(ema_state, strict=True)
+        v_lo, _, _ = infer_outputs(eval_target, x_val, device)
         v_loss = float(F.cross_entropy(torch.from_numpy(v_lo), torch.from_numpy(y_val)).item())
         if v_loss < best_loss - 1e-4:
             best_loss = v_loss
-            best_state = copy.deepcopy(model.state_dict())
+            best_state = copy.deepcopy(eval_target.state_dict())
 
     model.load_state_dict(best_state)
     model.eval()
@@ -353,17 +516,31 @@ def finetune_pingnet_robucir(
 
 
 def _fit_rocket_linear(
-    feats_tr: np.ndarray, y_tr: np.ndarray
+    feats_tr: np.ndarray,
+    y_tr: np.ndarray,
+    alpha: float = 300.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     mean = feats_tr.mean(axis=0).astype(np.float32)
     std = np.maximum(feats_tr.std(axis=0), 1e-4).astype(np.float32)
     xn = (feats_tr - mean) / std
-    # Strong L2 shrinkage preserves the 2x idle prior (quiet + hard neg) on 576-d features
-    clf = RidgeClassifier(alpha=300.0, class_weight=None)
+    clf = RidgeClassifier(alpha=float(alpha), class_weight=None)
     clf.fit(xn, y_tr)
     coef = np.asarray(clf.coef_, dtype=np.float32)
     intercept = np.asarray(clf.intercept_, dtype=np.float32).reshape(-1)
     return mean, std, coef, intercept
+
+
+def _tune_rocket_alpha(feats_tr: np.ndarray, y_tr: np.ndarray, feats_val: np.ndarray, y_val: np.ndarray) -> float:
+    best_a = 300.0
+    best_f1 = -1.0
+    for a in (100.0, 250.0, 450.0, 800.0):
+        m, s, c, b = _fit_rocket_linear(feats_tr, y_tr, alpha=a)
+        pred = np.argmax(_score_rocket_linear(feats_val, m, s, c, b), axis=1)
+        f1 = float(f1_score(y_val, pred, average="macro", zero_division=0))
+        if f1 > best_f1 + 1e-4:
+            best_f1 = f1
+            best_a = a
+    return best_a
 
 
 def _score_rocket_linear(
@@ -378,16 +555,31 @@ def _score_rocket_linear(
 
 
 def _fit_physics_head(
-    feats_tr: np.ndarray, y_tr: np.ndarray
+    feats_tr: np.ndarray,
+    y_tr: np.ndarray,
+    c_val: float = 0.45,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     mean = feats_tr.mean(axis=0).astype(np.float32)
     std = np.maximum(feats_tr.std(axis=0), 1e-4).astype(np.float32)
     xn = (feats_tr - mean) / std
-    clf = LogisticRegression(C=0.45, max_iter=1500)
+    clf = LogisticRegression(C=float(c_val), max_iter=1500)
     clf.fit(xn, y_tr)
     coef = np.asarray(clf.coef_, dtype=np.float32)
     intercept = np.asarray(clf.intercept_, dtype=np.float32).reshape(-1)
     return mean, std, coef, intercept
+
+
+def _tune_physics_c(feats_tr: np.ndarray, y_tr: np.ndarray, feats_val: np.ndarray, y_val: np.ndarray) -> float:
+    best_c = 0.45
+    best_f1 = -1.0
+    for c_val in (0.15, 0.35, 0.65, 1.2):
+        m, s, c, b = _fit_physics_head(feats_tr, y_tr, c_val=c_val)
+        pred = np.argmax(_score_physics_head(feats_val, m, s, c, b), axis=1)
+        f1 = float(f1_score(y_val, pred, average="macro", zero_division=0))
+        if f1 > best_f1 + 1e-4:
+            best_f1 = f1
+            best_c = c_val
+    return best_c
 
 
 def _score_physics_head(
@@ -507,15 +699,16 @@ def _render_phase6_charts(
         "Physics v2\n(66-d)",
         "MiniROCKET\n+ Ridge",
         "PingNet\n(Pre+RobuCIR)",
-        "PingNet\nHybrid (Ph8)",
+        "PingNet\nHybrid (Ph9)",
+        "Hybrid +\nConformal",
     ][: len(results)]
     f1_vals = [r["cv_macro_f1"] * 100.0 for r in results]
     hn_vals = [r["hard_neg_fpr_pct"] for r in results]
 
-    fig, ax = plt.subplots(figsize=(9.8, 4.7), dpi=220)
+    fig, ax = plt.subplots(figsize=(10.8, 4.7), dpi=220)
     x = np.arange(len(results))
     w = 0.36
-    colors = ["#9CA3AF", "#6B7280", "#059669", "#3B82F6", "#6366F1", "#1D4ED8"][: len(results)]
+    colors = ["#9CA3AF", "#6B7280", "#059669", "#3B82F6", "#6366F1", "#1D4ED8", "#0F766E"][: len(results)]
     b1 = ax.bar(x - w / 2, f1_vals, width=w, color=colors, label="5-Fold CV Macro-F1 (%)")
     b2 = ax.bar(x + w / 2, hn_vals, width=w, color="#DC2626", alpha=0.82, label="Hard-Neg Idle FPR (%) [lower is better]")
     for bar in b1:
@@ -530,8 +723,8 @@ def _render_phase6_charts(
     ax.set_ylim(0, 114)
     ax.set_ylabel("Percentage (%)", fontsize=9.5)
     ax.set_title(
-        f"Ping Phase 8 — Real MacBook Air 5-Fold Stratified CV ({n_clips} clips, {room_name}, Carrier-Suppressed)",
-        fontsize=10.6,
+        f"Ping Phase 9 — Real MacBook Air 5-Fold Stratified CV ({n_clips} clips, {room_name}, Carrier-Suppressed + Conformal)",
+        fontsize=10.3,
         fontweight="semibold",
         pad=12,
     )
@@ -600,6 +793,9 @@ def write_studio_readiness(
     env_tier_counts: dict[str, int] | None = None,
     user_counts: dict[str, int] | None = None,
     per_tier_idle_fpr: dict[str, float] | None = None,
+    conformal_thresholds: list[float] | None = None,
+    conformal_idle_fpr: float | None = None,
+    deep_optimized: bool = False,
 ) -> dict[str, Any]:
     """Exports `studio_readiness.json` consumed by the Phase 7 / 7.5 Training Studio scorecard."""
     overall_f1 = float(f1_score(y_true, y_pred, average="macro", zero_division=0))
@@ -636,6 +832,9 @@ def write_studio_readiness(
         "envTierCounts": dict(env_tier_counts) if env_tier_counts is not None else {},
         "userCounts": dict(user_counts) if user_counts is not None else {},
         "perTierIdleFpr": dict(per_tier_idle_fpr) if per_tier_idle_fpr is not None else {},
+        "conformalThresholds": conformal_thresholds or [],
+        "conformalIdleFpr": conformal_idle_fpr,
+        "deepOptimized": bool(deep_optimized),
         "perClass": per_class,
     }
     reports_dir.mkdir(parents=True, exist_ok=True)
@@ -656,6 +855,8 @@ def run_phase6(
     engine_version: str | None = None,
     room_filter: str | None = None,
     env_tier_filter: str | None = None,
+    deep_optimize: bool = False,
+    conformal_alpha: float = 0.06,
 ) -> dict[str, Any]:
     art = Path(artifacts_dir)
     rep = Path(reports_dir)
@@ -663,7 +864,10 @@ def run_phase6(
     rep.mkdir(parents=True, exist_ok=True)
     dev = select_device(device_pref)
 
-    manifest, x_all, tr12_all, tr6_all, y_all, abs_paths = load_real_phase6_arrays(
+    eff_ft_epochs = max(ft_epochs, 60) if deep_optimize else ft_epochs
+    n_seeds = 3 if deep_optimize else 1
+
+    manifest, x_all, tr12_all, tr6_all, y_all, abs_paths, vis_kin_all, has_vk_all = load_real_phase6_with_kinematics(
         data_dir,
         engine_version=engine_version,
         room_filter=room_filter,
@@ -672,6 +876,7 @@ def run_phase6(
     sublabels = manifest["sublabel"].astype(str).to_numpy() if "sublabel" in manifest.columns else manifest["label"].astype(str).to_numpy()
     hn_mask = np.isin(sublabels, ["hard_negative", "hostel_ambient_auto"])
     rooms = sorted(manifest["room"].astype(str).unique().tolist())
+    clutter_x, clutter_t = load_clutter_bank(data_dir, rooms=rooms)
     users = sorted(manifest["user"].astype(str).unique().tolist())
     if "env_tier" in manifest.columns:
         tier_series = manifest["env_tier"].fillna(
@@ -685,7 +890,12 @@ def run_phase6(
     env_tier_counts = {t: int(np.sum(env_tiers == t)) for t in ("quiet", "balanced", "loud")}
     user_counts = {u: int(np.sum(manifest["user"].astype(str).to_numpy() == u)) for u in users}
 
-    print(f"[0/5] Loaded {len(manifest)} real clips ({int(np.sum(hn_mask))} hard negatives) | device={dev}")
+    clutter_n = 0 if clutter_x is None else int(clutter_x.shape[0])
+    print(
+        f"[0/5] Loaded {len(manifest)} real clips ({int(np.sum(hn_mask))} hard negatives, "
+        f"{int(np.sum(has_vk_all))} w/ vision kinematics, {clutter_n} clutter snippets) | "
+        f"device={dev} | deep={deep_optimize} ({n_seeds} seeds × {eff_ft_epochs} ep)"
+    )
     print(f"[1/5] Pretraining PingNet on {pretrain_samples} physics-varied Doppler-first synthetic clips...")
     x_syn, y_syn = generate_doppler_first_pretrain_tensors(n_samples=pretrain_samples, seed=seed)
     pre_state = pretrain_pingnet_synthetic(x_syn, y_syn, dev, epochs=pretrain_epochs, seed=seed)
@@ -729,8 +939,13 @@ def run_phase6(
     oof_lo_phys = np.zeros((len(y_all), len(PING_GESTURES)), dtype=np.float32)
     oof_p_active = np.zeros(len(y_all), dtype=np.float32)
 
+    tuned_phys_cs: list[float] = []
+    tuned_rock_as: list[float] = []
+    fold_ids = np.zeros(len(y_all), dtype=np.int64)
+
     print(f"[3/5] Running zero-leakage 5-Fold Stratified CV (Class-aware RobuCIR {aug_factor}× inside train folds)...")
     for fi, s in enumerate(cv):
+        fold_ids[s.test_idx] = fi
         # Strictly expand ONLY train_idx (val & test stay 100% untouched real clips!)
         x_tr_aug, t_tr_aug, y_tr_aug = expand_robucir_dataset(
             x_all[s.train_idx],
@@ -740,10 +955,28 @@ def run_phase6(
             hn_mask=hn_mask[s.train_idx],
             seed=seed + 100 + fi,
             class_names=PING_GESTURES,
+            clutter_x=clutter_x,
+            clutter_t=clutter_t,
+            include_clutter_as_hn=(clutter_x is not None),
+            idle_idx=IDLE_IDX,
         )
+        n_base_aug = int(s.train_idx.size) * max(1, int(aug_factor))
+        kin_tr_aug = np.zeros((x_tr_aug.shape[0], WINDOW_FRAMES, 4), dtype=np.float32)
+        km_tr_aug = np.zeros(x_tr_aug.shape[0], dtype=bool)
+        if bool(np.any(has_vk_all[s.train_idx])):
+            kin_rep = np.tile(vis_kin_all[s.train_idx], (max(1, int(aug_factor)), 1, 1))
+            km_rep = np.tile(has_vk_all[s.train_idx], max(1, int(aug_factor)))
+            kin_tr_aug[:n_base_aug] = kin_rep
+            km_tr_aug[:n_base_aug] = km_rep
 
-        # (a0) Phase 8 Physics v2 Head + Stage-1 Active Gate (strictly on real train fold)
-        pm, ps, pc, pi = _fit_physics_head(phys_raw_all[s.train_idx], y_all[s.train_idx])
+        # (a0) Phase 8/9 Physics v2 Head + Stage-1 Active Gate (fold-internal tuning in deep mode)
+        c_val = (
+            _tune_physics_c(phys_raw_all[s.train_idx], y_all[s.train_idx], phys_raw_all[s.val_idx], y_all[s.val_idx])
+            if deep_optimize
+            else 0.45
+        )
+        tuned_phys_cs.append(c_val)
+        pm, ps, pc, pi = _fit_physics_head(phys_raw_all[s.train_idx], y_all[s.train_idx], c_val=c_val)
         lo_ph_te = _score_physics_head(phys_raw_all[s.test_idx], pm, ps, pc, pi)
         phys_oof[s.test_idx] = np.argmax(lo_ph_te, axis=1)
         oof_lo_phys[s.test_idx] = lo_ph_te
@@ -756,10 +989,10 @@ def run_phase6(
         lgb_clf = LGBMClassifier(
             objective="multiclass",
             num_class=len(PING_GESTURES),
-            n_estimators=180,
-            learning_rate=0.05,
-            num_leaves=12,
-            min_child_samples=10,
+            n_estimators=220 if deep_optimize else 180,
+            learning_rate=0.045 if deep_optimize else 0.05,
+            num_leaves=10 if deep_optimize else 12,
+            min_child_samples=12 if deep_optimize else 10,
             subsample=0.85,
             colsample_bytree=0.80,
             random_state=seed + fi,
@@ -769,21 +1002,47 @@ def run_phase6(
         lgb_clf.fit(pd.DataFrame(lgb_tr_k), y_tr_aug)
         lgb_oof[s.test_idx] = np.argmax(lgb_clf.predict_proba(pd.DataFrame(kin_raw_all[s.test_idx])), axis=1)
 
-        # (b) MiniROCKET + Ridge (RobuCIR Augmented)
+        # (b) MiniROCKET + Ridge (RobuCIR Augmented, fold-internal alpha tuning in deep mode)
         r_tr = rocket.transform_batch(t_tr_aug)
-        rmean, rstd, rcoef, rint = _fit_rocket_linear(r_tr, y_tr_aug)
+        r_alpha = (
+            _tune_rocket_alpha(r_tr, y_tr_aug, rock_raw_all[s.val_idx], y_all[s.val_idx])
+            if deep_optimize
+            else 300.0
+        )
+        tuned_rock_as.append(r_alpha)
+        rmean, rstd, rcoef, rint = _fit_rocket_linear(r_tr, y_tr_aug, alpha=r_alpha)
         lo_r_te = _score_rocket_linear(rock_raw_all[s.test_idx], rmean, rstd, rcoef, rint)
         rock_oof[s.test_idx] = np.argmax(lo_r_te, axis=1)
         oof_lo_rock[s.test_idx] = lo_r_te
 
-        # (c) PingNet (Pretrained + RobuCIR Real Fine-Tuned)
-        fm, fscaler = finetune_pingnet_robucir(
-            pre_state, x_tr_aug, y_tr_aug, x_all[s.val_idx], y_all[s.val_idx],
-            dev, epochs=ft_epochs, seed=seed + 200 + fi,
-        )
-        tr_lo, tr_emb, _ = infer_outputs(fm, x_all[s.train_idx], dev)
-        te_lo, te_emb, _ = infer_outputs(fm, x_all[s.test_idx], dev)
-        lo_o_te = te_lo / max(0.45, fscaler.temperature)
+        # (c) PingNet (1-seed fast OR 3-seed EMA ensemble + multi-task kinematic distillation)
+        tr_emb_seeds: list[np.ndarray] = []
+        te_emb_seeds: list[np.ndarray] = []
+        te_lo_seeds: list[np.ndarray] = []
+        for sd_i in range(n_seeds):
+            fm, fscaler = finetune_pingnet_robucir(
+                pre_state,
+                x_tr_aug,
+                y_tr_aug,
+                x_all[s.val_idx],
+                y_all[s.val_idx],
+                dev,
+                epochs=eff_ft_epochs,
+                seed=seed + 200 + fi * 10 + sd_i,
+                kin_train_aug=kin_tr_aug if bool(np.any(km_tr_aug)) else None,
+                kin_mask_aug=km_tr_aug if bool(np.any(km_tr_aug)) else None,
+                use_ema=deep_optimize,
+            )
+            tr_lo_s, tr_emb_s, _ = infer_outputs(fm, x_all[s.train_idx], dev)
+            te_lo_s, te_emb_s, _ = infer_outputs(fm, x_all[s.test_idx], dev)
+            tr_emb_seeds.append(tr_emb_s)
+            te_emb_seeds.append(te_emb_s)
+            te_lo_seeds.append(te_lo_s / max(0.45, fscaler.temperature))
+        tr_emb = np.mean(np.stack(tr_emb_seeds, axis=0), axis=0).astype(np.float32)
+        tr_emb /= np.maximum(np.linalg.norm(tr_emb, axis=1, keepdims=True), 1e-8)
+        te_emb = np.mean(np.stack(te_emb_seeds, axis=0), axis=0).astype(np.float32)
+        te_emb /= np.maximum(np.linalg.norm(te_emb, axis=1, keepdims=True), 1e-8)
+        lo_o_te = np.mean(np.stack(te_lo_seeds, axis=0), axis=0).astype(np.float32)
         pn_oof[s.test_idx] = np.argmax(lo_o_te, axis=1)
         oof_lo_onnx[s.test_idx] = lo_o_te
 
@@ -824,37 +1083,87 @@ def run_phase6(
     hn_ungated = _idle_fpr(y_all, np.argmax(hybrid_probs_raw, axis=1), mask=hn_mask) if np.any(hn_mask) else 0.0
     hn_gated = _idle_fpr(y_all, np.argmax(hybrid_probs_gated, axis=1), mask=hn_mask) if np.any(hn_mask) else 0.0
     use_gate = (f1_gated >= f1_ungated - 0.01) or (hn_gated + 5.0 <= hn_ungated and f1_gated >= f1_ungated - 0.03)
-    hybrid_oof = np.argmax(hybrid_probs_gated if use_gate else hybrid_probs_raw, axis=1)
+    eff_oof_probs = hybrid_probs_gated if use_gate else hybrid_probs_raw
+    hybrid_oof = np.argmax(eff_oof_probs, axis=1)
 
+    # Strict leak-free leave-one-fold-out conformal abstention check (target Idle+HN FPR <= 8%)
+    conf_lofo_pred = np.zeros_like(y_all)
+    for fi in range(len(cv)):
+        cal_m = fold_ids != fi
+        ev_m = fold_ids == fi
+        if not np.any(cal_m) or not np.any(ev_m):
+            continue
+        f_th, _ = calibrate_conformal_thresholds(
+            eff_oof_probs[cal_m], y_all[cal_m], hn_mask=hn_mask[cal_m], alpha=conformal_alpha, target_fpr=0.08
+        )
+        conf_lofo_pred[ev_m] = apply_conformal_abstention(eff_oof_probs[ev_m], f_th)
+    conformal_thresholds, _ = calibrate_conformal_thresholds(
+        eff_oof_probs, y_all, hn_mask=hn_mask, alpha=conformal_alpha, target_fpr=0.08
+    )
+    conf_f1 = float(f1_score(y_all, conf_lofo_pred, average="macro", zero_division=0))
+    conf_idle_fpr = _idle_fpr(y_all, conf_lofo_pred)
+    conf_hn_fpr = _idle_fpr(y_all, conf_lofo_pred, mask=hn_mask) if np.any(hn_mask) else 0.0
+
+    best_phys_c = float(np.median(tuned_phys_cs)) if tuned_phys_cs else 0.45
+    best_rock_a = float(np.median(tuned_rock_as)) if tuned_rock_as else 300.0
     print(
         f"[4/5] Fusion weights (O/R/D/P/Ph) = {(w_o, w_r, w_d, w_p, w_ph)} | "
-        f"Stage-1 gate={use_gate} (ungated={f1_ungated*100:.1f}%/{hn_ungated:.1f}% vs gated={f1_gated*100:.1f}%/{hn_gated:.1f}%)"
+        f"Stage-1 gate={use_gate} (ungated={f1_ungated*100:.1f}%/{hn_ungated:.1f}% vs gated={f1_gated*100:.1f}%/{hn_gated:.1f}%) | "
+        f"Conformal LOFO={conf_f1*100:.1f}% / Idle FPR={conf_idle_fpr:.1f}% / HN FPR={conf_hn_fpr:.1f}% | "
+        f"C={best_phys_c:.2f}, alpha={best_rock_a:.0f}"
     )
     rng_dep = np.random.default_rng(seed)
     dep_tr, dep_val = _stratified_split(np.arange(len(manifest), dtype=np.int64), sublabels, 0.14, rng_dep)
     x_dep_aug, t_dep_aug, y_dep_aug = expand_robucir_dataset(
         x_all[dep_tr], tr12_all[dep_tr], y_all[dep_tr],
         factor=aug_factor, hn_mask=hn_mask[dep_tr], seed=seed + 999, class_names=PING_GESTURES,
+        clutter_x=clutter_x, clutter_t=clutter_t, include_clutter_as_hn=(clutter_x is not None), idle_idx=IDLE_IDX,
     )
-    dep_model, dep_scaler = finetune_pingnet_robucir(
-        pre_state, x_dep_aug, y_dep_aug, x_all[dep_val], y_all[dep_val],
-        dev, epochs=ft_epochs, seed=seed + 999,
-    )
-    _, all_emb, _ = infer_outputs(dep_model, x_all, dev)
-    params = count_parameters(dep_model)
-    torch.save({"state_dict": dep_model.state_dict(), "temperature": dep_scaler.temperature, "params": params}, art / "pingnet.pt")
+    n_dep_base = int(dep_tr.size) * max(1, int(aug_factor))
+    kin_dep_aug = np.zeros((x_dep_aug.shape[0], WINDOW_FRAMES, 4), dtype=np.float32)
+    km_dep_aug = np.zeros(x_dep_aug.shape[0], dtype=bool)
+    if bool(np.any(has_vk_all[dep_tr])):
+        kin_dep_aug[:n_dep_base] = np.tile(vis_kin_all[dep_tr], (max(1, int(aug_factor)), 1, 1))
+        km_dep_aug[:n_dep_base] = np.tile(has_vk_all[dep_tr], max(1, int(aug_factor)))
+
+    dep_models: list[PingNet] = []
+    dep_temps: list[float] = []
+    dep_embs: list[np.ndarray] = []
+    for sd_i in range(n_seeds):
+        dm, dsc = finetune_pingnet_robucir(
+            pre_state, x_dep_aug, y_dep_aug, x_all[dep_val], y_all[dep_val],
+            dev, epochs=eff_ft_epochs, seed=seed + 999 + sd_i * 17,
+            kin_train_aug=kin_dep_aug if bool(np.any(km_dep_aug)) else None,
+            kin_mask_aug=km_dep_aug if bool(np.any(km_dep_aug)) else None,
+            use_ema=deep_optimize,
+        )
+        dep_models.append(dm)
+        dep_temps.append(float(max(0.45, dsc.temperature)))
+        _, e_s, _ = infer_outputs(dm, x_all, dev)
+        dep_embs.append(e_s)
+    dep_model = dep_models[0]
+    dep_temp_mean = float(np.mean(dep_temps))
+    all_emb = np.mean(np.stack(dep_embs, axis=0), axis=0).astype(np.float32)
+    all_emb /= np.maximum(np.linalg.norm(all_emb, axis=1, keepdims=True), 1e-8)
+    params = count_parameters(dep_model) * len(dep_models)
+    torch.save({"state_dict": dep_model.state_dict(), "temperature": dep_temp_mean, "params": params, "n_seeds": len(dep_models)}, art / "pingnet.pt")
     onnx_path = art / "pingnet.onnx"
-    max_diff = export_onnx(dep_model, onnx_path, verify_parity=True)
+    max_diff = (
+        export_ensemble_onnx(dep_models, onnx_path, verify_parity=True)
+        if len(dep_models) > 1
+        else export_onnx(dep_model, onnx_path, verify_parity=True)
+    )
 
     # Fit final MiniROCKET+Ridge on full RobuCIR-expanded dataset
     x_full_aug, t_full_aug, y_full_aug = expand_robucir_dataset(
         x_all, tr12_all, y_all, factor=aug_factor, hn_mask=hn_mask, seed=seed + 1234, class_names=PING_GESTURES,
+        clutter_x=clutter_x, clutter_t=clutter_t, include_clutter_as_hn=(clutter_x is not None), idle_idx=IDLE_IDX,
     )
     r_full = rocket.transform_batch(t_full_aug)
-    rmean_f, rstd_f, rcoef_f, rint_f = _fit_rocket_linear(r_full, y_full_aug)
+    rmean_f, rstd_f, rcoef_f, rint_f = _fit_rocket_linear(r_full, y_full_aug, alpha=best_rock_a)
 
     # Fit final Physics v2 Head & Stage-1 Active Gate on ALL real clips
-    pm_f, ps_f, pc_f, pi_f = _fit_physics_head(phys_raw_all, y_all)
+    pm_f, ps_f, pc_f, pi_f = _fit_physics_head(phys_raw_all, y_all, c_val=best_phys_c)
     gm_f, gs_f, gc_f, gi_f = _fit_active_gate(phys_raw_all, y_all)
 
     # Fit final DTW medoids & Prototype bundle on ALL real clips
@@ -865,14 +1174,14 @@ def run_phase6(
     save_adaptation_bundle(
         art / "prototypes.npz",
         prototypes=pa_full.prototypes if pa_full.prototypes is not None else np.zeros((len(PING_GESTURES), 128), dtype=np.float32),
-        temperature=float(max(0.45, dep_scaler.temperature)),
+        temperature=dep_temp_mean,
         channel_mean=c_mean,
         channel_std=c_std,
         ridge_coef=pa_full.ridge.coef_ if pa_full.ridge is not None else None,
         ridge_intercept=pa_full.ridge.intercept_ if pa_full.ridge is not None else None,
     )
 
-    # Save Phase 8 hybrid_bundle.npz (< 1 MB) with engine_version & trained_rooms metadata
+    # Save Phase 9 hybrid_bundle.npz (< 1 MB) with engine_version, trained_rooms & conformal_thresholds
     hb_payload: dict[str, np.ndarray] = {
         "engine_version": np.asarray([engine_version or "phase6_100hz"]),
         "trained_rooms": np.asarray(rooms),
@@ -886,7 +1195,10 @@ def run_phase6(
         "phys_coef": pc_f,
         "phys_intercept": pi_f,
         "fusion_weights": np.asarray([w_o, w_r, w_d, w_p, w_ph], dtype=np.float32),
-        "temperature": np.asarray([float(max(0.45, dep_scaler.temperature))], dtype=np.float32),
+        "temperature": np.asarray([dep_temp_mean], dtype=np.float32),
+        "conformal_thresholds": conformal_thresholds.astype(np.float32),
+        "conformal_alpha": np.asarray([float(conformal_alpha)], dtype=np.float32),
+        "deep_optimized": np.asarray([1 if deep_optimize else 0], dtype=np.int32),
     }
     if use_gate:
         hb_payload.update({
@@ -939,14 +1251,20 @@ def run_phase6(
         _row("Physics v2 (66-d Carrier-Suppressed)", phys_oof, 0.0),
         _row("MiniROCKET + Ridge (RobuCIR 12×)", rock_oof, 0.0),
         _row("PingNet (Pretrained + RobuCIR)", pn_oof, p95_ms),
-        _row("PingNet Hybrid (Phase 8: 5-Head + Gate)", hybrid_oof, p95_ms),
+        _row("PingNet Hybrid (Phase 9: 5-Head + Gate)", hybrid_oof, p95_ms),
+        _row("PingNet Hybrid + Conformal Abstention", conf_lofo_pred, p95_ms),
     ]
 
     payload: dict[str, Any] = {
-        "mode": "phase6_real_5fold_cv",
+        "mode": "phase9_deep_5fold_cv" if deep_optimize else "phase6_real_5fold_cv",
         "device": str(dev),
+        "deep_optimized": bool(deep_optimize),
+        "n_seeds": int(n_seeds),
+        "ft_epochs": int(eff_ft_epochs),
         "dataset_clips": int(len(manifest)),
         "hard_negative_clips": int(np.sum(hn_mask)),
+        "vision_kinematic_clips": int(np.sum(has_vk_all)),
+        "clutter_snippets": int(clutter_n),
         "aug_factor": int(aug_factor),
         "rooms": rooms,
         "users": users,
@@ -955,6 +1273,12 @@ def run_phase6(
         "depth_mae_status": "N/A (real unmeasured)",
         "fusion_weights": [w_o, w_r, w_d, w_p, w_ph],
         "use_active_gate": bool(use_gate),
+        "conformal_alpha": float(conformal_alpha),
+        "conformal_thresholds": [round(float(v), 4) for v in conformal_thresholds.tolist()],
+        "conformal_idle_fpr_pct": round(float(conf_idle_fpr), 2),
+        "conformal_hn_fpr_pct": round(float(conf_hn_fpr), 2),
+        "physics_v2_c": round(best_phys_c, 3),
+        "rocket_alpha": round(best_rock_a, 1),
         "physics_v2_f1": round(float(f1_score(y_all, phys_oof, average="macro", zero_division=0)), 4),
         "params": params,
         "onnx_max_abs_diff": max_diff,
@@ -965,15 +1289,16 @@ def run_phase6(
     }
     (rep / "ablation_results.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
-    best_pc = results[-1]["per_class_f1"]
+    best_pc = results[-2]["per_class_f1"]
     lines = [
-        "# Ping Phase 8 — Real MacBook Air Hybrid Evaluation Table",
+        "# Ping Phase 9 — Real MacBook Air Hybrid Evaluation Table",
         "",
-        f"- **Dataset:** `{len(manifest)}` real clips (`{', '.join(rooms)}`, user `{', '.join(users)}`, `{int(np.sum(hn_mask))}` hard negatives under `idle`)",
-        f"- **Augmentation:** Class-aware RobuCIR physics-preserving augmentation (`{aug_factor}×` strictly inside each training fold)",
-        f"- **Hybrid:** `PingNet` (`{params:,}` params, ONNX parity `max_abs_diff = {max_diff:.2e}`) + `MiniROCKET/Ridge` + `DTW (band=4)` + `Prototypes` + `Physics v2` (`weights = {w_o:.2f}/{w_r:.2f}/{w_d:.2f}/{w_p:.2f}/{w_ph:.2f}`, Stage-1 gate `{use_gate}`)",
+        f"- **Dataset:** `{len(manifest)}` real clips (`{', '.join(rooms)}`, user `{', '.join(users)}`, `{int(np.sum(hn_mask))}` hard negatives under `idle`, `{int(np.sum(has_vk_all))}` w/ vision kinematics, `{clutter_n}` clutter snippets)",
+        f"- **Mode:** `{'Deep Optimize (' + str(n_seeds) + '-seed EMA + tuned Physics/ROCKET + Conformal)' if deep_optimize else 'Fast Retrain'}` (`{eff_ft_epochs}` ep, RobuCIR `{aug_factor}×` strictly inside train folds)",
+        f"- **Hybrid:** `PingNet` (`{params:,}` params, ONNX parity `max_abs_diff = {max_diff:.2e}`) + `MiniROCKET/Ridge (α={best_rock_a:.0f})` + `DTW (band=4)` + `Prototypes` + `Physics v2 (C={best_phys_c:.2f})` (`weights = {w_o:.2f}/{w_r:.2f}/{w_d:.2f}/{w_p:.2f}/{w_ph:.2f}`, Stage-1 gate `{use_gate}`)",
+        f"- **Conformal Abstention (`α={conformal_alpha}`):** LOFO Macro-F1 `{conf_f1*100:.1f}%`, Idle FPR `{conf_idle_fpr:.1f}%`, Hard-Neg FPR `{conf_hn_fpr:.1f}%`",
         f"- **Hybrid Bundle:** `{hb_path.stat().st_size:,}` bytes | **CPU Latency:** `p50 = {p50_ms:.2f} ms`, `p95 = {p95_ms:.2f} ms`",
-        f"- **Cross-Room / Depth:** LORO = `Pending Room 2` · LOUO = `Pending User 2` · Depth MAE = `N/A (real unmeasured)`",
+        f"- **Cross-Room / Depth:** LORO = `{'Pending Room 2' if len(rooms) < 2 else 'Computed'}` · LOUO = `{'Pending User 2' if len(users) < 2 else 'Computed'}` · Depth MAE = `N/A (real unmeasured)`",
         "",
         "| Method | 5-Fold CV Macro-F1 | Idle FPR (All) | Hard-Neg Idle FPR | LORO | Hybrid p95 |",
         "| --- | ---: | ---: | ---: | :---: | ---: |",
@@ -1026,6 +1351,9 @@ def run_phase6(
         env_tier_counts=env_tier_counts,
         user_counts=user_counts,
         per_tier_idle_fpr=per_tier_idle_fpr,
+        conformal_thresholds=[round(float(v), 4) for v in conformal_thresholds.tolist()],
+        conformal_idle_fpr=round(float(conf_idle_fpr), 2),
+        deep_optimized=deep_optimize,
     )
 
     _render_phase6_charts(results, y_all, hybrid_oof, lats_ms, rep, len(manifest), rooms[0])
@@ -1048,6 +1376,8 @@ def main() -> None:
     parser.add_argument("--engine-version", default=None)
     parser.add_argument("--room-filter", default=None)
     parser.add_argument("--env-tier-filter", default="all", choices=["all", "quiet", "balanced", "loud"])
+    parser.add_argument("--deep-optimize", action="store_true")
+    parser.add_argument("--conformal-alpha", type=float, default=0.06)
     args = parser.parse_args()
     run_phase6(
         data_dir=args.data_dir,
@@ -1062,6 +1392,8 @@ def main() -> None:
         engine_version=args.engine_version,
         room_filter=args.room_filter,
         env_tier_filter=args.env_tier_filter,
+        deep_optimize=bool(args.deep_optimize),
+        conformal_alpha=float(args.conformal_alpha),
     )
 
 

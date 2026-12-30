@@ -2,23 +2,21 @@
 
 **Camera-less ultrasonic sonar for laptops** — senses 8 mid-air hand gestures, presence wake/sleep, hand proximity/velocity, and phase-synced contactless breathing using only a stock speaker and microphone, adapting to any room in 5 seconds.
 
-## Architecture (Phases 1–7.6)
+## Architecture (Phases 1–9)
 
-- **`web/` (Phases 1, 4, 5, 6, 7, 7.5 & 7.6 UI)** — Full-bleed **100% camera-free** React 19 + TypeScript + Vite stage (`/`) featuring Microsoft Animated Fluent Emojis, Apple Memoji studio radial gradients, spring-physics micro-choreography, and two hidden panels:
-  - **Raw Sonar Proof Drawer (`D`):** Environment selector (`Auto`/`Quiet`/`Balanced`/`Loud`), live **Classifier Switcher** (`PingNet Hybrid` ↔ `DSP Rules`), **Live 1-Shot Adapt** (`Capture Shot` + `Reset`), auto-reset **Viva Room Lock (2 shots/gesture)**, visible `Gate:` + `Doppler:` readout above the MTI heatmap, and a subtle footer link to **Training Studio ↗**.
+- **`web/` (Phases 1–9 UI)** — Full-bleed **100% camera-free** React 19 + TypeScript + Vite stage (`/`) featuring Microsoft Animated Fluent Emojis, Apple Memoji studio radial gradients, spring-physics micro-choreography, and three toggleable panels (all hidden by default):
+  - **Live Acoustic Feedback Bar (`F`, Phase 9):** Minimal camera-free bar near the bottom edge showing the latest prediction with one-click **`✓ Right`** (`Y`), **`✕ Wrong`** (gesture chips + `Idle / Fan Noise`), **`Missed Gesture`** fallback (captures latest 1.6 s ring window), and live corrections counter (`POST /api/feedback/save-live-burst` saves exact live bursts to disk for batch retraining — zero online per-click gradient updates).
+  - **Raw Sonar Proof Drawer (`D`):** Environment selector (`Auto`/`Quiet`/`Balanced`/`Loud`), live **Classifier Switcher** (`PingNet Hybrid` ↔ `DSP Rules`), **Live 1-Shot Adapt** (`Capture Shot` + `Reset`), auto-reset **Viva Room Lock (2 shots/gesture)**, `Gate:` + `Doppler:` readout (including `Abstained (uncertain)` conformal cutoff status), **Fan Shield & TX Health** (`Fan Hz`, `SVD dB`, `NF ratio`, `Peak`/`IMD`), **`Live Feedback Mode (F)`** toggle, and footer link to **Training Studio ↗**.
   - **Dev Simulator Bar (`H`):** Includes `Live Sonar` / `Sim Override` toggle for `1`–`8` & `0` keyboard gesture previews.
-- **Cross-Modal Teacher-Student Training Studio (`/?studio=1`, Phases 7–7.6)** — Strictly lazy-loaded (`React.lazy()`) and completely excluded from the initial `/` bundle (**`0` MediaPipe imports, `0` `getUserMedia` calls on `/`**). Uses `@mediapipe/tasks-vision` 21-point hand landmarks locally in-browser strictly at training time to verify gesture physics, coach/auto-reject sloppy reps, send the exact vision-detected peak timestamp (`peakOffsetMs`) to slice the backend's `4.0 s` (`100`-frame) full-fidelity sonar ring buffer, manage 1-click per-user Undo, trigger async **M4 MPS retraining** (`ml/.venv/bin/python -m ping_ml.phase6_eval --engine-version phase6_100hz [--env-tier-filter quiet|balanced|loud]`), hot-reload exported ONNX/hybrid artifacts, and display the per-class **Readiness Scorecard** (`ml/reports/studio_readiness.json`, including `envTierCounts`, `userCounts`, and `perTierIdleFpr`). Includes `Camera Off (Manual Pace)` for dark rooms / hard-negative recording and `?studio=1&studio_mock=1` deterministic synthetic landmarks for E2E QA.
-  - **Phase 7.5 Hostel Disturbance Guard & Auto-Resume:** Automatically locks calibrated room acoustic tier (`quiet <= -53.2 dB`, `balanced`, `loud >= -38.4 dB`), rejects sudden noise spikes (`+6 / +8 / +10 dB` over baseline, `noise_gated > 15%`, or broadband swamp) with HTTP `200 { saved: false, reason: "disturbance" }` without affecting prior reps, polls `GET /api/studio/room-noise-status` until calm (`>= 1.5 s`) and retries only the affected rep, offers **`Auto-salvage hostel noise → hard_negative`** (`sublabel="hostel_ambient_auto"`, `disturbance_auto=1`, `4 s` cooldown, capped at `repsPerClass`), and persists `room` / `user` / `repsPerClass` / `mode` / `autoSalvage` in `localStorage` for per-user session auto-resume.
-  - **Phase 7.6 Live Canvas Gesture Guide, Instant Flagging & Right-Panel Sync:** Silent visual-only coaching (`studioCanvasGuide.ts` + `evaluateLiveProgress` in `gestureCoach.ts`) renders a dynamic sweet-spot box, animated ghost gesture guides for all 8 archetypes, severity-colored 21-point skeleton trails, live progress bars + flipping checklist pills, and ~1.1 s emerald/amber/red flash badges directly over the webcam canvas. `POST /api/studio/save-clip` returns `savedClip` + updated `counts` and `GET /api/studio/dataset-stats` returns `recentClips` so the right panel updates immediately with zero polling lag (`Saved` / `Flagged` / `Noise Paused` counters, active `Recording` row accent, emerald `row-saved-flash` pulse + per-rep dots, and rolling 5-entry Live Rep Log).
-- **`backend/` (Phases 2, 2.5, 2.6, 4 & 6 Engine)** — Lean Python 3.13 + FastAPI + WebSocket (`ws://localhost:8000/ws/ping`) server (**zero PyTorch dependency** — runs pure `numpy` + `scipy` + `onnxruntime` CPU inference):
-  - **100 Hz Sub-Frame Multi-Tone Stereo CW-Doppler + FMCW (`48 kHz`, 4 × 10 ms sub-hops / 40 ms block):**
-    - Left tones **`{16.8, 17.4 kHz}`** (672 & 696 exact integer cycles/block) + Right tones **`{18.2, 18.8 kHz}`** (728 & 752 exact cycles/block) combined per side via SNR-weighted **Maximal-Ratio Combining (MRC)**, sharp **64 ms Hann Doppler FFT**, and **LLAP-style LEVD static-vector tracking** (`cw_amp = 0.30/tone`).
-    - Shared **`19.35–20.35 kHz`** FMCW chirp (`fmcw_amp = 0.20`, peak TX `0.80 <= 0.85`) for static-range `hold` and **NeuroKit2** CW + FMCW contactless breathing fusion.
-  - **Noise Immunity & Relative Blast Gate:** Guard-band (`15.0–16.3 kHz`) + broadband speech/knock (`2–12 kHz`) stateful Butterworth SOS monitors, relative broadband blast gating (prevents strong close-range hand sidelobes from self-gating), and adaptive `quiet`/`balanced`/`loud` profiles.
-  - **Optional Camera-Less MacBook SPU Fusion (`spu_sensors.py` + `scripts/spu_sidecar.py`):** Zero-`sudo`, zero-failure safe listener on `/tmp/ping_spu.sock` supporting **IMU vibration veto** (`350 ms` typing/knock rejection) and **ALS shadow `hold` assist** (`>= 15 lux` baseline, `>= 18%` drop for `>= 450 ms`). Falls back silently to `acoustic_only` when the sidecar isn't running.
-  - **Zero-Skew Shared Tensor & Motion-Burst Alignment (`features.py` + `rocket_dtw.py`):** Peak-centered `align_motion_window` + Doppler-first `(5, 40, 32)` tensor (`L`, `R`, `R-L`, `d/dt mean`, `FMCW`), pure-NumPy **MiniROCKET** (`576`-d: `504` PPV/Max + `72` kinematics), and **Sakoe-Chiba banded DTW** (`band=4`).
-  - **Live `PingNetONNXClassifier` (`onnx_classifier.py`):** Motion-burst event segmentation (`idle_watch → capturing_burst → align & hybrid classify → latch → cooldown`), fusing `PingNet ONNX` + `MiniROCKET/Ridge` + `DTW` + `Prototypes` with persistent **Stage-2 Viva Room Lock** (`ml/artifacts/live_room_profile.npz`, gitignored).
-- **`ml/` (Phases 3, 5 & 6 Training & Evaluation)** — Isolated Python 3.13 environment (`ml/.venv`, editable-installed `ping_ml` & `ping_backend`) with PyTorch `PingNet` (`60,594` params), **RobuCIR zero-hand 12× physics augmentation** (`augment_robucir.py`, strictly inside train folds), and 5-model zero-leakage 5-Fold CV (`phase6_eval.py`, executed locally on MacBook Air M4 MPS; [ablation_table.md](ml/reports/ablation_table.md)).
+- **Cross-Modal Teacher-Student Training Studio (`/?studio=1`, Phases 7–9)** — Strictly lazy-loaded (`React.lazy()`) and completely excluded from the initial `/` bundle (**`0` MediaPipe imports, `0` `getUserMedia` calls on `/`**).
+  - **Guided Recording** | **Shadow Live Practice (Phase 9):** Mirrored 21-pt MediaPipe coach alongside a live `/ws/ping` sonar emoji inset; auto-detects gestures via pure-TS `classifyVisionGesture(frames)`, scores `±600 ms` agreement (`Live Agreement: X/Y`), and auto-saves mismatches (plus optional capped matches) with `(40, 4)` 3D **`vision_kinematics`** (`[vx, vy, vz_scale_vel, hand_scale]`) for multi-task distillation.
+  - **Fan Clutter Bank, TX Check & Fast/Deep Optimize (Phase 9):** `Record 12 s Fan / Room Clutter` (`POST /api/studio/capture-clutter`), clickable **`TX` Volume / Clipping Check** pill (`POST /api/studio/volume-check`), and **`Fast Retrain (~45 s)`** vs **`Deep Optimize (M4 MPS, ~3–5 min)`** toggle (passing `--deep-optimize`).
+  - **Phase 7.5–7.6 Guard & Live Canvas Coach:** Hostel disturbance guard (`+6 / +8 / +10 dB`, `noise_gated > 15%`), auto env-tier tagging, `Auto-salvage hostel noise → hard_negative`, per-user `localStorage` auto-resume, silent 60 FPS Canvas 2D ghost guides + instant right-panel sync, and full Readiness Scorecard (`5-Fold F1`, `HN Idle FPR`, per-class chips, `Top Up Weak (<85%)`).
+- **`backend/` (Phases 2–9 Engine)** — Lean Python 3.13 + FastAPI + WebSocket (`ws://localhost:8000/ws/ping`) server (**zero PyTorch dependency** — runs pure `numpy` + `scipy` + `onnxruntime` CPU inference):
+  - **100 Hz Sub-Frame Multi-Tone Stereo CW-Doppler + FMCW (`48 kHz`, 4 × 10 ms sub-hops / 40 ms block):** Left `{16.8, 17.4 kHz}` + Right `{18.2, 18.8 kHz}` MRC + LLAP LEVD static-vector tracking + shared `19.35–20.35 kHz` FMCW + **NeuroKit2** CW/FMCW breathing.
+  - **Phase 9 Fan/Clutter DSP Shield & TX Health (`sonar_engine.py`):** Pre-demodulation **`> 16.0 kHz` 4th-order Chebyshev-I SOS high-pass filter** (`-176.3 dB` @ `200 Hz`, `-120.4 dB` @ `1 kHz`, `< 0.30 dB` loss across `16.8–20.35 kHz`), **FMCW Spatial Range Shield** (`15–65 cm` near-field vs `> 75 cm` far-field clutter), calibrated **periodic fan blade-pass detector (`3–18 Hz`) + `iirnotch` envelope attenuation**, **Rank-2 SVD background clutter projection** (`alpha = 0.72` bounded), and live **speaker clipping/IMD `txHealth` monitor**.
+  - **Zero-Skew Features, Conformal Abstention & Burst History (`features.py`, `rocket_dtw.py`, `onnx_classifier.py`):** Carrier-suppressed `build_5ch_tensor`, `66`-d `extract_v2_physics_features`, `MiniROCKET` (`576`-d), Sakoe-Chiba banded `DTW`, balanced 5-head fusion + covariate-shift-aware room lock, per-class **conformal abstention thresholds** (`Abstained (uncertain)`), lightweight `< 0.4 ms` Physics v2 idle heartbeat staggered away from NeuroKit2 refreshes (`p95 = 7.09 ms` live CoreAudio), and 5-burst memory ring for `✓/✕` feedback.
+- **`ml/` (Phases 3–9 Training & Evaluation)** — Isolated Python 3.13 environment (`ml/.venv`) with multi-task `PingNet` (`kinematics_head` predicting `(B, 40, 4)` during training, omitted from classification-only fused ONNX export), clutter-bank SNR `6–18 dB` mixing inside training folds (`augment_robucir.py`), **Deep Optimize** (`3`-seed EMA ensemble, fold-internal `Physics v2 C` & `MiniROCKET α` tuning, leave-one-fold-out conformal abstention targeting `<= 8%` Idle/HN FPR), and [ablation_table.md](ml/reports/ablation_table.md).
 
 ## Live MacBook Air M4 Frequency Sweep (Before vs. After)
 
@@ -66,7 +64,8 @@ Open `http://localhost:5173`. The top-left status dot turns **emerald** when liv
 - `C` — Run 5-second **Adapt Room** calibration
 - `T` — Cycle Memoji studio gradient background
 - `H` — Toggle **Dev Simulator Bar** (`Live Sonar` / `Sim Override` toggle)
-- `F` — Toggle Fullscreen stage mode (standard + WebKit Safari API; HUD fades after 2 s idle)
+- `F` — Toggle camera-free **Live Acoustic Feedback Bar** (`✓ Right` [`Y`], `✕ Wrong`, `Missed Gesture`)
+- `Shift+F` — Toggle Fullscreen stage mode (standard + WebKit Safari API; HUD fades after 2 s idle)
 - `1`–`8` — Preview gestures (`1` idle, `2` wave, `3` push, `4` pull, `5` hold, `6` double tap, `7` orbit, `8` swipe)
 - `0` — Toggle absent/sleeping ↔ approaching/seated
 - `Esc` — Close open popover or drawer
@@ -104,13 +103,13 @@ ml/.venv/bin/python -m ping_ml.phase6_eval \
 ## Verification
 
 ```bash
-# Backend (34 tests: DSP, NeuroKit2, noise immunity, stereo Doppler, ONNX parity, Phase 6 hybrid/SPU/room lock, Phase 7/7.5 Studio & disturbance guard)
+# Backend (40 tests: DSP, fan/SVD shield, txHealth, feedback/clutter, NeuroKit2, ONNX parity, conformal & Studio)
 backend/.venv/bin/pytest -v backend/tests
 
-# ML (13 tests: shared tensor contract, splits, ONNX export, RobuCIR, auto-pace dry-run, notebook, readiness & env-tier filter)
+# ML (17 tests: shared tensor contract, distillation, ensemble ONNX, clutter mixing, conformal, RobuCIR & readiness)
 ml/.venv/bin/pytest -v ml/tests
 
-# Frontend (typecheck, 26 unit tests & production build)
+# Frontend (typecheck, 28 unit tests & production build)
 cd web && npx tsc --noEmit && npm test && npm run build
 ```
 

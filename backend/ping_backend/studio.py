@@ -51,6 +51,9 @@ MANIFEST_FIELDS: tuple[str, ...] = (
     "vision_score",
     "env_tier",
     "disturbance_auto",
+    "source",
+    "predicted_before",
+    "was_correct",
 )
 
 ALL_STUDIO_KEYS: tuple[str, ...] = (
@@ -112,6 +115,24 @@ class SaveClipRequest(BaseModel):
     visionVerified: bool = True
     isAutoHardNeg: bool = False
     dryRun: bool = False
+    visionKinematics: list[list[float]] | None = None
+    source: str = "studio"
+    predictedBefore: str = ""
+    wasCorrect: int | None = None
+
+
+class LiveFeedbackRequest(BaseModel):
+    burstId: str | None = None
+    isCorrect: bool = True
+    trueLabel: str
+    room: str = Field(default="room_viva", min_length=1, max_length=64)
+    user: str = Field(default="bala", min_length=1, max_length=64)
+    missed: bool = False
+
+
+class ClutterCaptureRequest(BaseModel):
+    room: str = Field(default="room_viva", min_length=1, max_length=64)
+    durationSec: float = Field(default=12.0, ge=0.4, le=30.0)
 
 
 class RetrainRequest(BaseModel):
@@ -120,6 +141,7 @@ class RetrainRequest(BaseModel):
     envTierFilter: str | None = None
     augFactor: int = Field(default=12, ge=1, le=24)
     ftEpochs: int = Field(default=26, ge=4, le=80)
+    deepOptimize: bool = False
 
 
 def _sanitize_token(raw: str) -> str:
@@ -152,6 +174,9 @@ class StudioManager:
         self._on_retrain_complete = on_retrain_complete
 
         self._ring: deque[BufferedSonarFrame] = deque(maxlen=100)  # 4.0 s @ 25 Hz
+        self._clutter_ring: deque[tuple[np.ndarray, np.ndarray, np.ndarray]] = deque(
+            maxlen=300
+        )  # 12.0 s @ 25 Hz lightweight clutter bank buffer
         self._lock = threading.Lock()
         self._saved_stack: list[tuple[Path, str, str, str]] = []  # (abs, rel, room, user)
         self._clip_meta_by_path: dict[str, dict[str, Any]] = {}
@@ -250,6 +275,7 @@ class StudioManager:
         )
         with self._lock:
             self._ring.append(snap)
+            self._clutter_ring.append((snap.doppler_l, snap.doppler_r, snap.z_fast))
             self._current_noise_db = amb_db
             self._current_noise_gated = bool(frame.noise_gated)
             self._last_wall_ms = ts_ms
@@ -334,6 +360,12 @@ class StudioManager:
                     row["env_tier"] = _row_env_tier(row)
                 if not row.get("disturbance_auto"):
                     row["disturbance_auto"] = "0"
+                if not row.get("source"):
+                    row["source"] = "studio"
+                if row.get("predicted_before") is None:
+                    row["predicted_before"] = ""
+                if row.get("was_correct") is None:
+                    row["was_correct"] = ""
                 rows.append(row)
             return rows
 
@@ -420,6 +452,7 @@ class StudioManager:
         rooms_present: set[str] = set()
         matching_rows: list[dict[str, str]] = []
         total_engine = 0
+        live_feedback_count = 0
 
         room_f = _sanitize_token(room) if (room and room != "all") else None
         user_f = _sanitize_token(user) if (user and user != "all") else None
@@ -439,6 +472,9 @@ class StudioManager:
             if user_f and r_user != user_f:
                 continue
 
+            if (r.get("source") or "").strip() == "live_feedback":
+                live_feedback_count += 1
+
             tier = _row_env_tier(r)
             env_tier_counts[tier] = env_tier_counts.get(tier, 0) + 1
 
@@ -451,6 +487,7 @@ class StudioManager:
             matching_rows.append(r)
 
         recent_clips = [self._build_recent_clip_summary(r) for r in reversed(matching_rows[-5:])]
+        clutter_clips = self.count_clutter_clips(room=room_f)
 
         min_per_class = 6
         recommended_per_class = 15
@@ -487,6 +524,153 @@ class StudioManager:
             "readyToTrain": ready_to_train,
             "canUndo": can_undo,
             "readiness": readiness,
+            "clutterClips": clutter_clips,
+            "liveFeedbackCount": live_feedback_count,
+        }
+
+    def count_clutter_clips(self, room: str | None = None) -> int:
+        if not self.recordings_dir.is_dir():
+            return 0
+        if room:
+            cdir = self.recordings_dir / _sanitize_token(room) / "clutter_bank"
+            return sum(1 for p in cdir.glob("clutter_*.npz")) if cdir.is_dir() else 0
+        return sum(1 for _ in self.recordings_dir.glob("*/clutter_bank/clutter_*.npz"))
+
+    def capture_clutter(self, req: ClutterCaptureRequest) -> tuple[int, dict[str, Any]]:
+        """Saves buffered background fan/hostel clutter into `clutter_bank/clutter_<ts>.npz`."""
+        room = _sanitize_token(req.room)
+        target_frames = max(WINDOW_FRAMES, min(100, int(round(req.durationSec * 25.0))))
+        with self._lock:
+            buf = list(self._ring)
+            cbuf = list(self._clutter_ring)
+        if len(buf) < WINDOW_FRAMES:
+            return 409, {
+                "saved": False,
+                "error": f"Ring buffer warming up ({len(buf)}/{WINDOW_FRAMES} frames). Wait ~2s and retry.",
+            }
+        last = buf[-1]
+        use_c = cbuf[-target_frames:] if len(cbuf) >= target_frames else cbuf
+        dop_l = np.stack([x[0] for x in use_c], axis=0).astype(np.float32)
+        dop_r = np.stack([x[1] for x in use_c], axis=0).astype(np.float32)
+        z_fast = np.stack([x[2] for x in use_c], axis=0).astype(np.complex64)
+        ts = int(time.time() * 1000)
+        cdir = self.recordings_dir / room / "clutter_bank"
+        cdir.mkdir(parents=True, exist_ok=True)
+        dst = cdir / f"clutter_{ts}.npz"
+        np.savez_compressed(
+            dst,
+            doppler_l=dop_l,
+            doppler_r=dop_r,
+            complex_fast=z_fast,
+            room_mu=last.room_mu,
+            room_sigma=last.room_sigma,
+            doppler_l_mu=np.float32(last.doppler_l_mu),
+            doppler_r_mu=np.float32(last.doppler_r_mu),
+            env_tier=np.asarray(self._calibrated_env_tier),
+            engine_version=np.asarray(ENGINE_VERSION),
+        )
+        return 200, {
+            "saved": True,
+            "path": str(dst.relative_to(self.recordings_dir)),
+            "frames": int(dop_l.shape[0]),
+            "clutterClips": self.count_clutter_clips(room=room),
+        }
+
+    def save_live_burst(
+        self,
+        req: LiveFeedbackRequest,
+        burst: dict[str, Any] | None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Persists an exact live-framed 40-frame burst from `/` `✓/✕` or Shadow Live Practice."""
+        is_hn = req.trueLabel == "hard_negative"
+        eff_label = "idle" if is_hn else req.trueLabel
+        if eff_label not in PING_GESTURES:
+            return 400, {"saved": False, "error": f"Invalid trueLabel '{req.trueLabel}'"}
+        if burst is None:
+            return 409, {"saved": False, "error": "No live burst available yet — perform a gesture first."}
+
+        dop_l = np.asarray(burst["doppler_l"], dtype=np.float32)
+        dop_r = np.asarray(burst["doppler_r"], dtype=np.float32)
+        z_fast = np.asarray(burst["complex_fast"], dtype=np.complex64)
+        if dop_l.shape[0] != WINDOW_FRAMES or dop_r.shape[0] != WINDOW_FRAMES:
+            return 409, {"saved": False, "error": f"Incomplete burst window ({dop_l.shape[0]}/{WINDOW_FRAMES})."}
+
+        room = _sanitize_token(req.room)
+        user = _sanitize_token(req.user)
+        sublabel = "hard_negative" if is_hn else eff_label
+        predicted_before = str(burst.get("predictedLabel", "idle"))
+        was_correct = 1 if req.isCorrect else 0
+        env_tier = str(burst.get("envTier", self._calibrated_env_tier))
+        ts = int(time.time() * 1000)
+        stats_before = self.get_dataset_stats(room=room, user=user, engine=ENGINE_VERSION)
+        bucket_key = "hard_negative" if is_hn else eff_label
+        rep_idx = int(stats_before["counts"].get(bucket_key, 0))
+        clip_id = f"{room}_{user}_fb_{sublabel}_{rep_idx:03d}_{ts}"
+        rel_path = f"{room}/{eff_label}/{clip_id}.npz"
+        abs_path = self.recordings_dir / rel_path
+        abs_path.parent.mkdir(parents=True, exist_ok=True)
+
+        np.savez_compressed(
+            abs_path,
+            doppler_l=dop_l,
+            doppler_r=dop_r,
+            complex_fast=z_fast,
+            complex_slow=np.zeros((WINDOW_FRAMES, max(1, z_fast.shape[1] // 2)), dtype=np.complex64),
+            subframe_kinematics=np.zeros((WINDOW_FRAMES, 4, 8), dtype=np.float32),
+            room_mu=np.asarray(burst["room_mu"], dtype=np.float32),
+            room_sigma=np.asarray(burst["room_sigma"], dtype=np.float32),
+            doppler_l_mu=np.float32(burst["doppler_l_mu"]),
+            doppler_r_mu=np.float32(burst["doppler_r_mu"]),
+            hand_cm_est=np.float32(-1.0),
+            active_environment=np.asarray(env_tier),
+            env_tier=np.asarray(env_tier),
+            disturbance_auto=np.asarray(0),
+            ambient_noise_db=np.float32(self._current_noise_db),
+            engine_version=np.asarray(ENGINE_VERSION),
+            vision_verified=np.asarray(False),
+            vision_score=np.float32(0.0),
+            has_vision_kinematics=np.asarray(False),
+            source=np.asarray("live_feedback"),
+            predicted_before=np.asarray(predicted_before),
+            was_correct=np.asarray(was_correct),
+        )
+        self._append_manifest_row(
+            {
+                "path": rel_path,
+                "label": eff_label,
+                "sublabel": sublabel,
+                "room": room,
+                "user": user,
+                "active_environment": env_tier,
+                "ambient_noise_db": round(self._current_noise_db, 2),
+                "hand_cm": -1.0,
+                "rep": rep_idx,
+                "left_snr_db": 0.0,
+                "right_snr_db": 0.0,
+                "engine_version": ENGINE_VERSION,
+                "vision_verified": "0",
+                "vision_score": 0.0,
+                "env_tier": env_tier,
+                "disturbance_auto": "0",
+                "source": "live_feedback",
+                "predicted_before": predicted_before,
+                "was_correct": str(was_correct),
+            }
+        )
+        with self._lock:
+            self._saved_stack.append((abs_path, rel_path, room, user))
+            self._clip_meta_by_path[rel_path] = {"peakRatio": 0.0, "timestamp": ts}
+        stats_after = self.get_dataset_stats(room=room, user=user, engine=ENGINE_VERSION)
+        return 200, {
+            "saved": True,
+            "clipId": clip_id,
+            "path": rel_path,
+            "trueLabel": bucket_key,
+            "predictedBefore": predicted_before,
+            "wasCorrect": was_correct,
+            "liveFeedbackCount": stats_after["liveFeedbackCount"],
+            "counts": stats_after["counts"],
+            "totalClips": stats_after["totalClips"],
         }
 
     def save_clip(self, req: SaveClipRequest) -> tuple[int, dict[str, Any]]:
@@ -590,6 +774,14 @@ class StudioManager:
         rel_path = f"{room}/{eff_label}/{clip_id}.npz"
         abs_path = self.recordings_dir / rel_path
 
+        has_vk = False
+        vk_arr = np.zeros((WINDOW_FRAMES, 4), dtype=np.float32)
+        if req.visionKinematics is not None:
+            cand = np.asarray(req.visionKinematics, dtype=np.float32)
+            if cand.shape == (WINDOW_FRAMES, 4) and np.all(np.isfinite(cand)):
+                vk_arr = cand
+                has_vk = True
+
         if not req.dryRun:
             abs_path.parent.mkdir(parents=True, exist_ok=True)
             np.savez_compressed(
@@ -613,6 +805,8 @@ class StudioManager:
                 vision_score=np.float32(req.visionScore),
                 vision_hand_scale=np.float32(req.visionHandScale),
                 peak_offset_ms=np.float32(req.peakOffsetMs),
+                vision_kinematics=vk_arr,
+                has_vision_kinematics=np.asarray(has_vk),
             )
             self._append_manifest_row(
                 {
@@ -632,6 +826,9 @@ class StudioManager:
                     "vision_score": round(float(req.visionScore), 3),
                     "env_tier": env_tier,
                     "disturbance_auto": disturbance_auto,
+                    "source": req.source or "studio",
+                    "predicted_before": req.predictedBefore or "",
+                    "was_correct": "" if req.wasCorrect is None else str(int(req.wasCorrect)),
                 }
             )
             with self._lock:
@@ -785,6 +982,8 @@ class StudioManager:
                 cmd.extend(["--room-filter", req.roomFilter])
             if req.envTierFilter and req.envTierFilter != "all":
                 cmd.extend(["--env-tier-filter", req.envTierFilter])
+            if req.deepOptimize:
+                cmd.append("--deep-optimize")
             env_map = dict(os.environ)
             env_map.setdefault("OMP_NUM_THREADS", "1")
             env_map.setdefault("OPENBLAS_NUM_THREADS", "1")

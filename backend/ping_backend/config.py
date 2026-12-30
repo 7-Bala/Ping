@@ -131,6 +131,22 @@ class SonarConfig:
     bandpass_high_hz: float = 20_500.0
     bandpass_order: int = 8
 
+    # Phase 9 Fan/Clutter DSP Shield & Volume/Clipping Diagnostic
+    hp_cutoff_hz: float = 16_000.0
+    hp_order: int = 4
+    hp_passband_ripple_db: float = 0.3
+    near_field_min_cm: float = 15.0
+    near_field_max_cm: float = 65.0
+    far_field_min_cm: float = 75.0
+    fan_freq_min_hz: float = 3.0
+    fan_freq_max_hz: float = 18.0
+    fan_prominence_mult: float = 4.5
+    svd_clutter_rank: int = 2
+    svd_clutter_alpha: float = 0.72
+    clipping_peak_thresh: float = 0.92
+    imd_warn_db: float = -20.0
+    quiet_snr_db: float = 20.0
+
     # Guard-band acoustic ambient noise monitor (speech/claps/knocks below CW tones)
     guard_low_hz: float = 15_000.0
     guard_high_hz: float = 16_300.0

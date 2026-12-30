@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   STUDIO_TARGET_CUES,
+  classifyVisionGesture,
   computeFrameMetrics,
   evaluateLiveProgress,
   evaluateRep,
+  extractVisionKinematics,
   type DistanceZone,
   type HandLandmark,
   type LandmarkFrame,
   type LiveProgress,
   type StudioTargetKey,
 } from './gestureCoach';
+import { EMOJI_ASSETS } from '../constants/emojis';
 import { generateSyntheticRep } from './mockLandmarks';
 import {
   drawStudioCanvasOverlay,
@@ -29,6 +32,15 @@ interface HealthInfo {
   calibratedNoiseDb?: number;
 }
 
+interface TxHealthInfo {
+  status: 'optimal' | 'too_quiet' | 'clipping_or_limiter';
+  peakAbs: number;
+  imdDb: number;
+  lSnrDb: number;
+  rSnrDb: number;
+  recommendation: string;
+}
+
 interface RoomNoiseStatus {
   envTier: 'quiet' | 'balanced' | 'loud';
   baselineDb: number;
@@ -37,6 +49,23 @@ interface RoomNoiseStatus {
   thresholdDb: number;
   settled: boolean;
   noiseGated: boolean;
+  fanDetectedHz?: number | null;
+  clutterSuppressionDb?: number;
+  nearFieldRatio?: number;
+  txHealth?: TxHealthInfo;
+}
+
+interface SonarPredEvent {
+  tsMs: number;
+  gesture: StudioTargetKey;
+  confidence: number;
+}
+
+interface ShadowRecord {
+  visionGesture: StudioTargetKey;
+  sonarGesture: StudioTargetKey;
+  matched: boolean;
+  tsMs: number;
 }
 
 interface SavedClipSummary {
@@ -91,6 +120,8 @@ interface DatasetStats {
   readyToTrain: boolean;
   canUndo: boolean;
   readiness: ReadinessReport | null;
+  clutterClips?: number;
+  liveFeedbackCount?: number;
 }
 
 interface RetrainStatus {
@@ -100,6 +131,8 @@ interface RetrainStatus {
   logs: string[];
   error: string | null;
   readiness: ReadinessReport | null;
+  clutterClips?: number;
+  liveFeedbackCount?: number;
 }
 
 interface StudioPrefs {
@@ -192,6 +225,13 @@ function loadStudioPrefs(): StudioPrefs {
   } catch {
     return defaults;
   }
+}
+
+function resolveWsUrl(): string {
+  const params = new URLSearchParams(window.location.search);
+  const wsParam = params.get('ws');
+  if (wsParam) return wsParam;
+  return 'ws://127.0.0.1:8000/ws/ping';
 }
 
 function resolveBackendBase(): string {
@@ -296,6 +336,29 @@ export default function TrainingStudio() {
   const [flashedRowKey, setFlashedRowKey] = useState<StudioTargetKey | null>(null);
   const [repLog, setRepLog] = useState<RepLogEntry[]>([]);
 
+  // Phase 9 modes: Guided Recording | Shadow Live Practice, Clutter Bank & Fast/Deep Retrain
+  const [studioMode, setStudioMode] = useState<'guided' | 'shadow'>('guided');
+  const [deepOptimize, setDeepOptimize] = useState(false);
+  const [clutterBusy, setClutterBusy] = useState(false);
+  const [clutterNote, setClutterNote] = useState<string | null>(null);
+  const [volumeNote, setVolumeNote] = useState<string | null>(null);
+  const [shadowSaveMatches, setShadowSaveMatches] = useState(false);
+  const [shadowSonar, setShadowSonar] = useState<SonarPredEvent>({
+    tsMs: 0,
+    gesture: 'idle',
+    confidence: 1,
+  });
+  const [shadowHistory, setShadowHistory] = useState<ShadowRecord[]>([]);
+  const shadowRecentSonarRef = useRef<SonarPredEvent[]>([]);
+  const shadowFramesRef = useRef<LandmarkFrame[]>([]);
+  const shadowCooldownRef = useRef(0);
+  const shadowAutoMatchesSavedRef = useRef(0);
+  const studioModeRef = useRef<'guided' | 'shadow'>(studioMode);
+  const gradeShadowTrialRef = useRef<
+    ((g: StudioTargetKey, c: number, f: LandmarkFrame[]) => Promise<void>) | null
+  >(null);
+  const wsUrl = useRef<string>(resolveWsUrl()).current;
+
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -347,6 +410,50 @@ export default function TrainingStudio() {
   useEffect(() => {
     phaseRef.current = phase;
   }, [phase]);
+
+  useEffect(() => {
+    studioModeRef.current = studioMode;
+  }, [studioMode]);
+
+  // Lightweight live sonar prediction socket strictly while Shadow Live Practice is active
+  useEffect(() => {
+    if (studioMode !== 'shadow') return;
+    let ws: WebSocket | null = null;
+    try {
+      ws = new WebSocket(wsUrl);
+      ws.onmessage = (ev) => {
+        if (typeof ev.data !== 'string') return;
+        try {
+          const parsed = JSON.parse(ev.data) as {
+            gesture?: string;
+            confidence?: number;
+          };
+          const g = (parsed.gesture || 'idle') as StudioTargetKey;
+          const evObj: SonarPredEvent = {
+            tsMs: Date.now(),
+            gesture: STUDIO_KEYS.includes(g) ? g : 'idle',
+            confidence: typeof parsed.confidence === 'number' ? parsed.confidence : 0,
+          };
+          shadowRecentSonarRef.current.push(evObj);
+          if (shadowRecentSonarRef.current.length > 60) {
+            shadowRecentSonarRef.current.shift();
+          }
+          if (mountedRef.current) setShadowSonar(evObj);
+        } catch {
+          // ignore malformed frame
+        }
+      };
+    } catch {
+      // backend offline
+    }
+    return () => {
+      try {
+        ws?.close();
+      } catch {
+        // ignore
+      }
+    };
+  }, [studioMode, wsUrl]);
 
   useEffect(() => {
     currentTargetRef.current = currentTarget;
@@ -634,6 +741,23 @@ export default function TrainingStudio() {
               );
             }
 
+            if (studioModeRef.current === 'shadow') {
+              shadowFramesRef.current.push({ tsMs: nowMs, landmarks: lm });
+              if (shadowFramesRef.current.length > 42) shadowFramesRef.current.shift();
+              if (
+                lm &&
+                shadowFramesRef.current.length >= 24 &&
+                Date.now() - shadowCooldownRef.current > 1300
+              ) {
+                const autoDet = classifyVisionGesture(shadowFramesRef.current);
+                if (autoDet && autoDet.confidence >= 0.62) {
+                  shadowCooldownRef.current = Date.now();
+                  void gradeShadowTrialRef.current?.(autoDet.gesture, autoDet.confidence, shadowFramesRef.current.slice());
+                  shadowFramesRef.current = [];
+                }
+              }
+            }
+
             if (metrics.handPresent) {
               trailRef.current.push({ x: 1 - metrics.palmX, y: metrics.palmY });
               if (trailRef.current.length > 26) trailRef.current.shift();
@@ -744,6 +868,8 @@ export default function TrainingStudio() {
       visionScore: number,
       handScale: number,
       visionVerified: boolean,
+      visionKinematics?: number[][],
+      extraMeta?: { source?: string; predictedBefore?: string; wasCorrect?: number | null },
     ): Promise<SaveOutcome> => {
       const { label, sublabel } = keyToLabelAndSub(target);
       const res = await fetch(`${apiBase}/api/studio/save-clip`, {
@@ -759,6 +885,10 @@ export default function TrainingStudio() {
           visionScore,
           visionHandScale: handScale,
           visionVerified,
+          visionKinematics: visionKinematics ?? null,
+          source: extraMeta?.source ?? 'studio',
+          predictedBefore: extraMeta?.predictedBefore ?? '',
+          wasCorrect: extraMeta?.wasCorrect ?? null,
         }),
       });
       const data = await res.json();
@@ -824,6 +954,50 @@ export default function TrainingStudio() {
     [apiBase, prependRepLog, room, triggerFlash, triggerRowSavedFlash, user],
   );
 
+  const gradeShadowTrial = useCallback(
+    async (
+      visionGesture: StudioTargetKey,
+      visionConfidence: number,
+      frames: LandmarkFrame[],
+    ) => {
+      const nowWall = Date.now();
+      const recent = shadowRecentSonarRef.current.filter((e) => Math.abs(nowWall - e.tsMs) <= 600);
+      const bestActive = recent.find((e) => e.gesture !== 'idle');
+      const sonarPick = bestActive ?? recent[recent.length - 1] ?? shadowSonar;
+      const matched = sonarPick.gesture === visionGesture;
+
+      if (mountedRef.current) {
+        setShadowHistory((prev) =>
+          [{ visionGesture, sonarGesture: sonarPick.gesture, matched, tsMs: nowWall }, ...prev].slice(0, 40),
+        );
+      }
+
+      const shouldSave = !matched || (shadowSaveMatches && shadowAutoMatchesSavedRef.current < 15);
+      if (shouldSave) {
+        if (matched) shadowAutoMatchesSavedRef.current += 1;
+        const vk = extractVisionKinematics(frames, 0, 40);
+        await saveVerifiedClip(
+          visionGesture,
+          0,
+          visionConfidence,
+          0.20,
+          true,
+          vk,
+          {
+            source: 'shadow_practice',
+            predictedBefore: sonarPick.gesture,
+            wasCorrect: matched ? 1 : 0,
+          },
+        );
+      }
+    },
+    [saveVerifiedClip, shadowSaveMatches, shadowSonar],
+  );
+
+  useEffect(() => {
+    gradeShadowTrialRef.current = gradeShadowTrial;
+  }, [gradeShadowTrial]);
+
   // Trigger a single rep evaluation with live guide streaming, instant flagging & zero-loss disturbance retry
   const runSingleCapture = useCallback(
     async (target: StudioTargetKey, forcedFrames?: LandmarkFrame[]): Promise<boolean> => {
@@ -880,12 +1054,14 @@ export default function TrainingStudio() {
             });
             return false;
           }
+          const vk = extractVisionKinematics(frames, verdict.peakOffsetMs, 40);
           outcome = await saveVerifiedClip(
             target,
             verdict.peakOffsetMs,
             verdict.score,
             verdict.metrics.maxHandScale,
             true,
+            vk,
           );
         }
 
@@ -1025,7 +1201,12 @@ export default function TrainingStudio() {
     const res = await fetch(`${apiBase}/api/studio/retrain`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ engineVersion: 'phase6_100hz', roomFilter: null }),
+      body: JSON.stringify({
+        engineVersion: 'phase6_100hz',
+        roomFilter: null,
+        deepOptimize,
+        ftEpochs: deepOptimize ? 60 : 26,
+      }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
@@ -1033,7 +1214,50 @@ export default function TrainingStudio() {
       setBannerSub(String(err.error || 'Need >= 6 clips/class first'));
     }
     await refreshHealthAndStats();
-  }, [apiBase, refreshHealthAndStats]);
+  }, [apiBase, deepOptimize, refreshHealthAndStats]);
+
+  const handleCaptureClutter = useCallback(async () => {
+    if (clutterBusy) return;
+    setClutterBusy(true);
+    setClutterNote('Saving 12 s fan / room clutter...');
+    try {
+      const res = await fetch(`${apiBase}/api/studio/capture-clutter`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ room, durationSec: 12.0 }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.saved) {
+        setClutterNote(`Clutter saved (${data.clutterClips} total)`);
+        setStats((prev) => (prev ? { ...prev, clutterClips: data.clutterClips } : prev));
+      } else {
+        setClutterNote(String(data.error || 'Buffer warming up'));
+      }
+    } catch {
+      setClutterNote('Backend offline');
+    } finally {
+      setClutterBusy(false);
+      window.setTimeout(() => {
+        if (mountedRef.current) setClutterNote(null);
+      }, 2800);
+    }
+  }, [apiBase, clutterBusy, room]);
+
+  const handleVolumeCheck = useCallback(async () => {
+    try {
+      const res = await fetch(`${apiBase}/api/studio/volume-check`, { method: 'POST' });
+      const data = (await res.json().catch(() => ({}))) as { txHealth?: TxHealthInfo };
+      if (res.ok && data.txHealth) {
+        setRoomNoise((prev) => (prev ? { ...prev, txHealth: data.txHealth } : prev));
+        setVolumeNote(data.txHealth.recommendation);
+        window.setTimeout(() => {
+          if (mountedRef.current) setVolumeNote(null);
+        }, 3200);
+      }
+    } catch {
+      // ignore
+    }
+  }, [apiBase]);
 
   const handleSyncRoomLock = useCallback(async () => {
     const res = await fetch(`${apiBase}/api/studio/sync-room-lock`, { method: 'POST' });
@@ -1073,6 +1297,13 @@ export default function TrainingStudio() {
   const perTierFprEntries = activeReadiness?.perTierIdleFpr
     ? Object.entries(activeReadiness.perTierIdleFpr)
     : [];
+  const txHealth = roomNoise?.txHealth;
+  const shadowMatched = shadowHistory.filter((r) => r.matched).length;
+  const shadowPerGesture = STUDIO_KEYS.filter((k) => k !== 'idle' && k !== 'hard_negative').map((g) => {
+    const rows = shadowHistory.filter((r) => r.visionGesture === g);
+    const hits = rows.filter((r) => r.matched).length;
+    return { gesture: g, hits, total: rows.length };
+  }).filter((x) => x.total > 0);
 
   return (
     <div className="studio-shell">
@@ -1080,8 +1311,51 @@ export default function TrainingStudio() {
         <div className="studio-brand">
           <span className="studio-title">Ping · Training Studio</span>
           <span className="studio-badge">Teacher-Student (Offline)</span>
+          <div className="studio-mode-switch" role="tablist" aria-label="Studio mode">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={studioMode === 'guided'}
+              className={`studio-mode-btn ${studioMode === 'guided' ? 'is-active' : ''}`}
+              onClick={() => setStudioMode('guided')}
+            >
+              Guided Recording
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={studioMode === 'shadow'}
+              className={`studio-mode-btn ${studioMode === 'shadow' ? 'is-active' : ''}`}
+              onClick={() => setStudioMode('shadow')}
+            >
+              Shadow Live Practice
+            </button>
+          </div>
         </div>
         <div className="studio-header-right">
+          <button
+            type="button"
+            className={`studio-env-pill studio-tx-pill ${
+              txHealth?.status === 'clipping_or_limiter'
+                ? 'is-disturbed'
+                : txHealth?.status === 'too_quiet'
+                  ? 'is-loud'
+                  : 'is-quiet'
+            }`}
+            onClick={() => void handleVolumeCheck()}
+            title={txHealth?.recommendation || 'Click to check speaker volume & clipping'}
+            aria-label="Volume / Clipping Check"
+          >
+            <span>
+              TX:{' '}
+              {txHealth?.status === 'clipping_or_limiter'
+                ? 'Clipping'
+                : txHealth?.status === 'too_quiet'
+                  ? 'Quiet'
+                  : 'Optimal'}
+              {txHealth ? ` (${txHealth.peakAbs.toFixed(2)})` : ''}
+            </span>
+          </button>
           <div className={`studio-env-pill ${envPillClass}`} aria-label="Room acoustic tier">
             <span
               className={`studio-dot ${envDisturbed ? 'is-err' : health ? (health.calibrated ? 'is-live' : 'is-cal') : ''}`}
@@ -1141,7 +1415,79 @@ export default function TrainingStudio() {
                 {zoneLabel(liveZone)}
               </span>
             </div>
+            {studioMode === 'shadow' && (
+              <div className="shadow-inset" aria-label="Live Ping sonar prediction inset">
+                <img
+                  src={
+                    EMOJI_ASSETS[
+                      shadowSonar.gesture === 'hard_negative' ? 'idle' : shadowSonar.gesture
+                    ].src
+                  }
+                  alt={STUDIO_LABELS[shadowSonar.gesture]}
+                  className="shadow-inset-emoji"
+                />
+                <div className="shadow-inset-meta">
+                  <span className="shadow-inset-label">Ping Sonar</span>
+                  <span className="shadow-inset-pred">
+                    {STUDIO_LABELS[shadowSonar.gesture]} ({Math.round(shadowSonar.confidence * 100)}%)
+                  </span>
+                </div>
+              </div>
+            )}
           </div>
+
+          {volumeNote && <div className="studio-muted">{volumeNote}</div>}
+
+          {studioMode === 'shadow' && (
+            <div className="shadow-panel" aria-label="Shadow Live Practice scorecard">
+              <div className="studio-section-title">
+                <span data-testid="shadow-agreement">
+                  Live Agreement: {shadowMatched}/{shadowHistory.length}
+                </span>
+                <label className="studio-toggle-label">
+                  <input
+                    type="checkbox"
+                    checked={shadowSaveMatches}
+                    onChange={(e) => setShadowSaveMatches(e.target.checked)}
+                  />
+                  <span>Auto-save matches (cap 15)</span>
+                </label>
+              </div>
+              {shadowPerGesture.length > 0 ? (
+                <div className="scorecard-chips">
+                  {shadowPerGesture.map((row) => (
+                    <span
+                      key={row.gesture}
+                      className={`scorecard-chip ${row.hits === row.total ? 'is-ready' : 'is-amber'}`}
+                    >
+                      {STUDIO_LABELS[row.gesture]} {row.hits}/{row.total}
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <div className="studio-muted">
+                  Perform gestures naturally — MediaPipe auto-grades Ping&apos;s sonar prediction (±600 ms) and saves mismatches with 3D vision kinematics.
+                </div>
+              )}
+              {mockMode && (
+                <div className="studio-controls-row">
+                  <button
+                    type="button"
+                    className="studio-btn"
+                    onClick={() =>
+                      void gradeShadowTrial(
+                        'wave',
+                        0.91,
+                        generateSyntheticRep('wave', 1500, 32, false),
+                      )
+                    }
+                  >
+                    Sim Shadow Trial (Wave)
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
           <div
             className={`coach-banner ${
@@ -1236,6 +1582,17 @@ export default function TrainingStudio() {
             >
               Undo Last
             </button>
+            <button
+              type="button"
+              className="studio-btn"
+              disabled={clutterBusy}
+              onClick={() => void handleCaptureClutter()}
+            >
+              {clutterBusy ? 'Capturing Clutter…' : 'Record 12 s Fan / Room Clutter'}
+            </button>
+            <span className="studio-meta-chip" data-testid="clutter-count">
+              {clutterNote || `Clutter clips: ${stats?.clutterClips ?? 0}`}
+            </span>
           </div>
         </section>
 
@@ -1430,6 +1787,26 @@ export default function TrainingStudio() {
               <span>M4 MPS Retrain · Readiness Scorecard</span>
               <span>{retrain.status === 'running' ? `${retrain.elapsedSec.toFixed(0)}s` : retrain.stage}</span>
             </div>
+            <div className="studio-mode-switch" role="radiogroup" aria-label="Retrain optimization mode">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={!deepOptimize}
+                className={`studio-mode-btn ${!deepOptimize ? 'is-active' : ''}`}
+                onClick={() => setDeepOptimize(false)}
+              >
+                Fast Retrain (~45 s)
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={deepOptimize}
+                className={`studio-mode-btn ${deepOptimize ? 'is-active' : ''}`}
+                onClick={() => setDeepOptimize(true)}
+              >
+                Deep Optimize (M4 MPS, ~3–5 min)
+              </button>
+            </div>
             <div className="studio-controls-row">
               <button
                 type="button"
@@ -1437,7 +1814,11 @@ export default function TrainingStudio() {
                 disabled={retrain.status === 'running'}
                 onClick={() => void handleRetrain()}
               >
-                {retrain.status === 'running' ? 'Training…' : 'Train Model (M4 MPS)'}
+                {retrain.status === 'running'
+                  ? 'Training…'
+                  : deepOptimize
+                    ? 'Deep Optimize Model (M4 MPS)'
+                    : 'Train Model (M4 MPS)'}
               </button>
               <button
                 type="button"

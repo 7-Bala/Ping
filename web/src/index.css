@@ -1010,3 +1010,122 @@ body,
     max-width: 100vw;
   }
 }
+
+/* Phase 9 Minimal Toggleable Live Acoustic Feedback Bar (F, hidden by default) */
+.live-feedback-bar {
+  position: fixed;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(560px, calc(100vw - 32px));
+  padding: 10px 14px;
+  border-radius: 16px;
+  background-color: var(--popover-bg);
+  border: 1px solid var(--popover-border);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 22;
+  color: var(--ink);
+}
+
+.live-fb-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.live-fb-detected {
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+.live-fb-detected strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.live-fb-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.live-fb-btn {
+  appearance: none;
+  border: 1px solid var(--popover-border);
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-stack);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.live-fb-btn:hover:not(:disabled) {
+  background-color: var(--hover-bg);
+}
+
+.live-fb-btn.is-right:hover:not(:disabled) {
+  background-color: rgba(22, 163, 74, 0.24);
+  border-color: rgba(34, 197, 94, 0.55);
+}
+
+.live-fb-btn.is-wrong:hover:not(:disabled),
+.live-fb-btn.is-wrong.is-active {
+  background-color: rgba(220, 38, 38, 0.22);
+  border-color: rgba(248, 113, 113, 0.55);
+}
+
+.live-fb-btn.is-active {
+  background-color: var(--active-bg);
+}
+
+.live-fb-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.live-fb-chip {
+  appearance: none;
+  border: 1px solid var(--popover-border);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--ink);
+  font-family: var(--font-stack);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 4px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.live-fb-chip:hover:not(:disabled) {
+  background-color: var(--active-bg);
+}
+
+.live-fb-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--ink-subtle);
+}
+
+.live-fb-link {
+  color: var(--ink-muted);
+  text-decoration: none;
+}
+
+.live-fb-link:hover {
+  color: var(--ink);
+  text-decoration: underline;
+}

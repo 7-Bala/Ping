@@ -11,7 +11,7 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 
 import numpy as np
-from scipy.signal import butter, sosfilt
+from scipy.signal import butter, cheby1, iirnotch, sosfilt, tf2sos
 from scipy.signal.windows import hann, tukey
 
 from .config import (
@@ -74,6 +74,23 @@ class SonarFrame:
         default_factory=lambda: np.zeros((4, 8), dtype=np.float32)
     )
     ultrasonic_guard_ratio: float = 1.0
+    # Phase 9 Fan/Clutter DSP Shield & Speaker Volume/Clipping Diagnostics
+    near_field_ratio: float = 1.0
+    far_field_clutter_db: float = -60.0
+    fan_detected_hz: float | None = None
+    clutter_suppression_db: float = 0.0
+    peak_abs: float = 0.0
+    imd_db: float = -45.0
+    tx_health: dict[str, object] = field(
+        default_factory=lambda: {
+            "status": "optimal",
+            "peakAbs": 0.0,
+            "imdDb": -45.0,
+            "lSnrDb": 0.0,
+            "rSnrDb": 0.0,
+            "recommendation": "Signal clean — keep speaker volume near 70–80%.",
+        }
+    )
 
 
 def _tukey_win(cfg: SonarConfig) -> np.ndarray:
@@ -372,7 +389,7 @@ class SonarEngine:
         )
         self._cw_r_slow_bg: complex | None = None
 
-        # Precompute SNR FFT masks over 1920-pt Hann-windowed rx frame
+        # Precompute SNR & 3rd-order IMD FFT masks over 1920-pt Hann-windowed rx frame
         self._rx_win = hann(self._n).astype(np.float64)
         self._rx_freqs = np.fft.rfftfreq(self._n, d=1.0 / self.cfg.fs)
         self._snr_left_masks = [np.abs(self._rx_freqs - f) <= 35.0 for f in self.cfg.f_left_tones]
@@ -380,8 +397,26 @@ class SonarEngine:
         self._snr_noise_mask = (self._rx_freqs >= self.cfg.guard_low_hz) & (
             self._rx_freqs <= self.cfg.guard_high_hz
         )
+        # Exact 3rd-order IMD product bands between {16.8, 17.4, 18.2, 18.8} kHz (spike on DRC/limiter clip)
+        imd_freqs = (16_200.0, 17_600.0, 18_000.0, 19_000.0)
+        self._imd_mask = np.zeros_like(self._rx_freqs, dtype=bool)
+        for f_imd in imd_freqs:
+            self._imd_mask |= np.abs(self._rx_freqs - f_imd) <= 45.0
         self._last_left_snr_db = 0.0
         self._last_right_snr_db = 0.0
+        self._last_imd_db = -45.0
+        self._peak_history: deque[float] = deque(maxlen=max(10, int(round(1.0 * self.cfg.fps))))
+
+        # Phase 9 strict pre-demodulation >16.0 kHz SOS high-pass filter (order=4, <0.35 dB passband loss)
+        self._hp_sos = cheby1(
+            self.cfg.hp_order,
+            self.cfg.hp_passband_ripple_db,
+            self.cfg.hp_cutoff_hz,
+            btype="highpass",
+            fs=self.cfg.fs,
+            output="sos",
+        )
+        self._hp_zi = np.zeros((self._hp_sos.shape[0], 2), dtype=np.float64)
 
         # Stateful continuous 8th-order Butterworth SOS bandpass for FMCW range channel
         self._bp_sos = butter(
@@ -441,7 +476,27 @@ class SonarEngine:
         self._cal_buffer: list[np.ndarray] = []
         self._cal_dop_l: list[float] = []
         self._cal_dop_r: list[float] = []
+        self._cal_dop_env_100hz: list[float] = []
+        self._cal_clutter_vecs: list[np.ndarray] = []
         self._cal_progress = 0.0
+
+        # Phase 9 calibrated periodic fan blade-pass notch & Rank-2 SVD background clutter subspace
+        self._fan_hz: float | None = None
+        self._fan_notch_sos: np.ndarray | None = None
+        self._fan_notch_zi: np.ndarray | None = None
+        self._clutter_mean: np.ndarray | None = None
+        self._clutter_u: np.ndarray | None = None  # (k, 64) right singular vectors
+        self._last_clutter_supp_db: float = 0.0
+        self._last_near_field_ratio: float = 1.0
+        self._last_far_field_db: float = -60.0
+        self._last_tx_health: dict[str, object] = {
+            "status": "optimal",
+            "peakAbs": 0.0,
+            "imdDb": -45.0,
+            "lSnrDb": 0.0,
+            "rSnrDb": 0.0,
+            "recommendation": "Signal clean — keep speaker volume near 70–80%.",
+        }
 
         # Adaptive environment state & rolling 2.5 s guard/speech RMS history
         self._env_mode: EnvironmentMode = self.cfg.environment_mode
@@ -531,8 +586,129 @@ class SonarEngine:
         return float(self._doppler_r_mu)
 
     @property
+    def fan_detected_hz(self) -> float | None:
+        return self._fan_hz
+
+    @property
+    def clutter_suppression_db(self) -> float:
+        return round(float(self._last_clutter_supp_db), 2)
+
+    @property
+    def tx_health(self) -> dict[str, object]:
+        return dict(self._last_tx_health)
+
+    @property
+    def near_field_ratio(self) -> float:
+        return round(float(self._last_near_field_ratio), 3)
+
+    @property
+    def far_field_clutter_db(self) -> float:
+        return round(float(self._last_far_field_db), 1)
+
+    @property
     def mock_source(self) -> MockSonarSource | None:
         return self._mock_source
+
+    def apply_ultrasonic_highpass(self, raw: np.ndarray, stateful: bool = True) -> np.ndarray:
+        """Applies the Phase 9 >16.0 kHz pre-demodulation high-pass filter."""
+        arr = np.asarray(raw, dtype=np.float64)
+        if stateful:
+            out, self._hp_zi = sosfilt(self._hp_sos, arr, zi=self._hp_zi)
+            return out
+        return np.asarray(sosfilt(self._hp_sos, arr), dtype=np.float64)
+
+    def fit_clutter_model(
+        self,
+        dop_env_100hz: np.ndarray,
+        clutter_vecs: np.ndarray,
+        env_fs: float = 100.0,
+    ) -> tuple[float | None, np.ndarray | None]:
+        """Fits periodic fan blade-pass notch (3–18 Hz) and Rank-2 SVD clutter subspace."""
+        fan_hz: float | None = None
+        env = np.asarray(dop_env_100hz, dtype=np.float64).reshape(-1)
+        if env.size >= 40:
+            ec = env - float(np.mean(env))
+            spec = np.abs(np.fft.rfft(ec * hann(ec.size))) ** 2
+            freqs = np.fft.rfftfreq(ec.size, d=1.0 / env_fs)
+            band = (freqs >= self.cfg.fan_freq_min_hz) & (freqs <= self.cfg.fan_freq_max_hz)
+            if np.any(band):
+                b_spec = spec[band]
+                b_freqs = freqs[band]
+                pk_idx = int(np.argmax(b_spec))
+                pk_val = float(b_spec[pk_idx])
+                med_val = float(np.median(b_spec)) + 1e-12
+                if pk_val > 1e-5 and pk_val >= self.cfg.fan_prominence_mult * med_val:
+                    fan_hz = round(float(b_freqs[pk_idx]), 2)
+
+        clutter_u: np.ndarray | None = None
+        clutter_mean: np.ndarray | None = None
+        mat = np.asarray(clutter_vecs, dtype=np.float64)
+        if mat.ndim == 2 and mat.shape[0] >= 4 and mat.shape[1] >= 4:
+            clutter_mean = np.median(mat, axis=0)
+            xc = mat - clutter_mean[None, :]
+            col_energy = float(np.sum(xc * xc))
+            if col_energy > 1e-12:
+                _, s_vals, vt = np.linalg.svd(xc, full_matrices=False)
+                rank = min(int(self.cfg.svd_clutter_rank), vt.shape[0])
+                if rank > 0 and s_vals[0] > 1e-8:
+                    clutter_u = vt[:rank].copy()
+
+        self._fan_hz = fan_hz
+        if fan_hz is not None and fan_hz < 0.45 * env_fs:
+            b_n, a_n = iirnotch(fan_hz, Q=6.0, fs=env_fs)
+            self._fan_notch_sos = tf2sos(b_n, a_n)
+            self._fan_notch_zi = np.zeros((self._fan_notch_sos.shape[0], 2), dtype=np.float64)
+        else:
+            self._fan_notch_sos = None
+            self._fan_notch_zi = None
+        self._clutter_mean = clutter_mean
+        self._clutter_u = clutter_u
+        return fan_hz, clutter_u
+
+    def apply_clutter_projection(
+        self,
+        dop_spec_l: np.ndarray,
+        dop_spec_r: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, float]:
+        """Projects out the calibrated Rank-2 SVD clutter subspace with bounded alpha."""
+        if self._clutter_u is None or self._clutter_mean is None:
+            return dop_spec_l, dop_spec_r, 0.0
+        n_l = dop_spec_l.size
+        x = np.concatenate([dop_spec_l, dop_spec_r]).astype(np.float64)
+        if x.size != self._clutter_mean.size:
+            return dop_spec_l, dop_spec_r, 0.0
+        xc = x - self._clutter_mean
+        proj = (xc @ self._clutter_u.T) @ self._clutter_u
+        alpha = max(0.0, min(0.90, float(self.cfg.svd_clutter_alpha)))
+        xc_clean = xc - alpha * proj
+        e_in = float(np.sum(xc * xc))
+        e_out = float(np.sum(xc_clean * xc_clean))
+        supp_db = 10.0 * math.log10((e_in + 1e-12) / (e_out + 1e-12)) if e_in > 1e-12 else 0.0
+        x_clean = np.maximum(0.0, self._clutter_mean + xc_clean)
+        return (
+            x_clean[:n_l].astype(np.float32),
+            x_clean[n_l:].astype(np.float32),
+            float(max(0.0, supp_db)),
+        )
+
+    def _compute_tx_health(self, peak_abs: float, imd_db: float, l_snr: float, r_snr: float) -> dict[str, object]:
+        if peak_abs >= self.cfg.clipping_peak_thresh or imd_db > self.cfg.imd_warn_db:
+            status = "clipping_or_limiter"
+            rec = "Clipping or speaker limiter active — lower volume to ~70–80%."
+        elif min(l_snr, r_snr) < self.cfg.quiet_snr_db:
+            status = "too_quiet"
+            rec = "Ultrasonic carrier weak — raise volume to ~65–80% & set Mic Mode to Standard."
+        else:
+            status = "optimal"
+            rec = "Signal clean — keep speaker volume near 70–80%."
+        return {
+            "status": status,
+            "peakAbs": round(float(peak_abs), 3),
+            "imdDb": round(float(imd_db), 1),
+            "lSnrDb": round(float(l_snr), 1),
+            "rSnrDb": round(float(r_snr), 1),
+            "recommendation": rec,
+        }
 
     def set_environment_mode(self, mode: EnvironmentMode) -> None:
         if mode not in ENV_MODES:
@@ -679,6 +855,8 @@ class SonarEngine:
             self._cal_buffer = []
             self._cal_dop_l = []
             self._cal_dop_r = []
+            self._cal_dop_env_100hz = []
+            self._cal_clutter_vecs = []
             self._cal_target_frames = max(5, int(round(dur * self.cfg.fps)))
             if self._mock_source is not None:
                 self._mock_source.set_calibrating_quiet(True)
@@ -889,7 +1067,7 @@ class SonarEngine:
             sub_kin,
         )
 
-    def _compute_cw_snrs(self, arr: np.ndarray) -> tuple[float, float]:
+    def _compute_cw_snrs(self, arr: np.ndarray) -> tuple[float, float, float]:
         pwr = np.abs(np.fft.rfft(arr * self._rx_win)) ** 2
         noise_bins = pwr[self._snr_noise_mask]
         noise_med = float(np.median(noise_bins)) + 1e-18 if noise_bins.size else 1e-12
@@ -901,9 +1079,14 @@ class SonarEngine:
             (float(np.max(pwr[m])) for m in self._snr_right_masks if np.any(m)),
             default=1e-12,
         )
+        carrier_ref = max(pk_l, pk_r, 1e-18)
+        imd_bins = pwr[self._imd_mask]
+        imd_pk = float(np.max(imd_bins)) if imd_bins.size else 1e-18
+        imd_db = 10.0 * math.log10(max(1e-18, imd_pk) / carrier_ref)
         return (
             round(10.0 * math.log10(max(1e-18, pk_l) / noise_med), 1),
             round(10.0 * math.log10(max(1e-18, pk_r) / noise_med), 1),
+            round(float(max(-90.0, min(0.0, imd_db))), 1),
         )
 
     def process_frame(self, rx: np.ndarray, timestamp: float | None = None) -> SonarFrame:
@@ -923,7 +1106,11 @@ class SonarEngine:
         idx = self._frame_index
         self._frame_index += 1
 
-        # 1. Ultrasonic guard-band (15.0–16.3 kHz) + broadband speech/knock probe (2–12 kHz)
+        # 1. Raw pre-filter peak monitor + ultrasonic guard-band (15.0–16.3 kHz) + speech/knock (2–12 kHz)
+        frame_peak_abs = float(np.max(np.abs(arr))) if arr.size else 0.0
+        self._peak_history.append(frame_peak_abs)
+        peak_abs_1s = max(self._peak_history) if self._peak_history else frame_peak_abs
+
         guard_arr, self._guard_zi = sosfilt(self._guard_sos, arr, zi=self._guard_zi)
         guard_rms = float(np.sqrt(np.mean(guard_arr * guard_arr)))
         speech_arr, self._speech_zi = sosfilt(self._speech_sos, arr, zi=self._speech_zi)
@@ -947,6 +1134,9 @@ class SonarEngine:
             and guard_rms > profile.transient_mult * med_guard
         )
 
+        # Phase 9 pre-demodulation >16.0 kHz high-pass rejects fan rumble/speech before CW & FMCW DSP
+        arr_ultra = self.apply_ultrasonic_highpass(arr, stateful=True)
+
         # 2. 100 Hz sub-frame Multi-Tone MRC Stereo CW Doppler + LLAP I/Q
         (
             e_l_pos,
@@ -960,13 +1150,42 @@ class SonarEngine:
             dop_spec_r,
             cw_r_slow,
             sub_kin,
-        ) = self._compute_cw_doppler_100hz(arr, skip_ring_update=guard_jump)
+        ) = self._compute_cw_doppler_100hz(arr_ultra, skip_ring_update=guard_jump)
 
         if idx % 5 == 0 or idx == self.cfg.warmup_frames:
-            self._last_left_snr_db, self._last_right_snr_db = self._compute_cw_snrs(arr)
+            (
+                self._last_left_snr_db,
+                self._last_right_snr_db,
+                self._last_imd_db,
+            ) = self._compute_cw_snrs(arr)
+        self._last_tx_health = self._compute_tx_health(
+            peak_abs_1s, self._last_imd_db, self._last_left_snr_db, self._last_right_snr_db
+        )
 
-        e_l_tot = e_l_pos + e_l_neg
-        e_r_tot = e_r_pos + e_r_neg
+        # Apply calibrated periodic fan notch (100 Hz envelope) & Rank-2 SVD clutter projection
+        dop_env_raw = sub_kin[:, 0] + sub_kin[:, 1] + sub_kin[:, 2] + sub_kin[:, 3]
+        if self._fan_notch_sos is not None and self._fan_notch_zi is not None and not self._calibrating:
+            notched, self._fan_notch_zi = sosfilt(
+                self._fan_notch_sos, dop_env_raw.astype(np.float64), zi=self._fan_notch_zi
+            )
+            notch_scale = float(
+                np.clip(
+                    (np.mean(np.abs(notched)) + 1e-9) / (np.mean(np.abs(dop_env_raw)) + 1e-9),
+                    0.15,
+                    1.0,
+                )
+            )
+        else:
+            notch_scale = 1.0
+
+        dop_spec_l_raw = dop_spec_l
+        dop_spec_r_raw = dop_spec_r
+        if not self._calibrating and self._clutter_u is not None:
+            dop_spec_l, dop_spec_r, supp_db = self.apply_clutter_projection(dop_spec_l, dop_spec_r)
+            self._last_clutter_supp_db = 0.85 * self._last_clutter_supp_db + 0.15 * supp_db
+
+        e_l_tot = (e_l_pos + e_l_neg) * notch_scale
+        e_r_tot = (e_r_pos + e_r_neg) * notch_scale
         doppler_ratio_l = e_l_tot / max(self._doppler_l_mu, 1e-6)
         doppler_ratio_r = e_r_tot / max(self._doppler_r_mu, 1e-6)
         doppler_ratio = max(doppler_ratio_l, doppler_ratio_r)
@@ -977,8 +1196,8 @@ class SonarEngine:
         ambient_jump = max(1.0, 0.5 * (speech_jump + guard_jump_ratio))
         ultrasonic_guard_ratio = float(doppler_ratio / ambient_jump)
 
-        # 3. FMCW Range Channel (lightweight static-range / hold / breathing assist)
-        bp_arr, self._bp_zi = sosfilt(self._bp_sos, arr, zi=self._bp_zi)
+        # 3. FMCW Range Channel (fed with >16 kHz high-passed audio)
+        bp_arr, self._bp_zi = sosfilt(self._bp_sos, arr_ultra, zi=self._bp_zi)
         z = np.fft.ifft(np.fft.fft(bp_arr) * self._matched_filter)
         mag = np.abs(z)
 
@@ -1135,6 +1354,10 @@ class SonarEngine:
                     self._cal_buffer.append(fast_mag.copy())
                     self._cal_dop_l.append(e_l_tot)
                     self._cal_dop_r.append(e_r_tot)
+                    self._cal_dop_env_100hz.extend(float(v) for v in dop_env_raw)
+                    self._cal_clutter_vecs.append(
+                        np.concatenate([dop_spec_l_raw, dop_spec_r_raw]).astype(np.float64)
+                    )
                 count = len(self._cal_buffer)
                 cal_progress = min(1.0, count / max(1, self._cal_target_frames))
                 self._cal_progress = cal_progress
@@ -1161,6 +1384,14 @@ class SonarEngine:
                     self._doppler_l_sigma = max(1.4826 * float(np.median(np.abs(dl - dl_med))), 1e-4)
                     self._doppler_r_sigma = max(1.4826 * float(np.median(np.abs(dr - dr_med))), 1e-4)
 
+                    # Phase 9 periodic fan blade-pass notch & Rank-2 SVD clutter subspace
+                    if len(self._cal_clutter_vecs) >= 4:
+                        self.fit_clutter_model(
+                            np.asarray(self._cal_dop_env_100hz, dtype=np.float64),
+                            np.vstack(self._cal_clutter_vecs),
+                            env_fs=self.cfg.fps * float(self.cfg.subframe_count),
+                        )
+
                     self._calibrated = True
                     self._calibrating = False
                     cal_active = False
@@ -1168,6 +1399,8 @@ class SonarEngine:
                     self._cal_buffer = []
                     self._cal_dop_l = []
                     self._cal_dop_r = []
+                    self._cal_dop_env_100hz = []
+                    self._cal_clutter_vecs = []
                     if self._env_mode == "auto":
                         self._active_env = self._classify_raw_env(med_guard)
                         self._env_candidate = self._active_env
@@ -1184,6 +1417,20 @@ class SonarEngine:
         if noise_gated:
             norm_row = norm_row * 0.25
         sonar_row = _downsample_64(norm_row, self.cfg.sonar_bins)
+
+        # Phase 9 FMCW Spatial Range Shield (15–65 cm near-field vs > 75 cm far-field clutter)
+        r_cm = (min_b + np.arange(n_range, dtype=np.float64)) * self.cfg.cm_per_sample
+        nf_mask = (r_cm >= self.cfg.near_field_min_cm) & (r_cm <= self.cfg.near_field_max_cm)
+        ff_mask = r_cm >= self.cfg.far_field_min_cm
+        nf_e = float(np.mean(fast_mag[nf_mask] ** 2)) if np.any(nf_mask) else 0.0
+        ff_e = float(np.mean(fast_mag[ff_mask] ** 2)) if np.any(ff_mask) else 0.0
+        if nf_e <= 1e-7 and ff_e <= 1e-7:
+            near_field_ratio = 1.0
+        else:
+            near_field_ratio = float(max(0.0, min(20.0, nf_e / (ff_e + 1e-8))))
+        far_field_clutter_db = float(20.0 * math.log10(math.sqrt(ff_e) + 1e-9))
+        self._last_near_field_ratio = near_field_ratio
+        self._last_far_field_db = far_field_clutter_db
 
         chest_z_slice = fast_energy_z[c_min:c_max]
         gross_motion_z = float(np.percentile(chest_z_slice, 95)) if chest_z_slice.size else 0.0
@@ -1227,4 +1474,11 @@ class SonarEngine:
             stereo_mode=self._stereo_mode,
             subframe_kinematics=sub_kin,
             ultrasonic_guard_ratio=ultrasonic_guard_ratio,
+            near_field_ratio=round(near_field_ratio, 3),
+            far_field_clutter_db=round(far_field_clutter_db, 1),
+            fan_detected_hz=self._fan_hz,
+            clutter_suppression_db=round(self._last_clutter_supp_db, 2),
+            peak_abs=round(peak_abs_1s, 3),
+            imd_db=round(self._last_imd_db, 1),
+            tx_health=dict(self._last_tx_health),
         )

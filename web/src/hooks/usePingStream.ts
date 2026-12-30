@@ -11,6 +11,7 @@ import {
   type PingGesture,
   type PingTelemetry,
   type PresenceState,
+  type TxHealth,
 } from '../types/telemetry';
 import { CALIBRATION_DURATION_SEC, PingSimulator, SONAR_BINS, computeP95 } from '../utils/telemetrySim';
 
@@ -66,6 +67,37 @@ function isEnvironmentName(value: unknown): value is EnvironmentName {
 
 function isClassifierMode(value: unknown): value is ClassifierMode {
   return typeof value === 'string' && (CLASSIFIER_MODES as readonly string[]).includes(value);
+}
+
+function parseTxHealth(raw: unknown, fallback?: TxHealth): TxHealth | undefined {
+  if (!isRecord(raw)) return fallback;
+  const status =
+    raw.status === 'optimal' || raw.status === 'too_quiet' || raw.status === 'clipping_or_limiter'
+      ? raw.status
+      : fallback?.status ?? 'optimal';
+  return {
+    status,
+    peakAbs:
+      typeof raw.peakAbs === 'number' && Number.isFinite(raw.peakAbs)
+        ? raw.peakAbs
+        : fallback?.peakAbs ?? 0,
+    imdDb:
+      typeof raw.imdDb === 'number' && Number.isFinite(raw.imdDb)
+        ? raw.imdDb
+        : fallback?.imdDb ?? -45,
+    lSnrDb:
+      typeof raw.lSnrDb === 'number' && Number.isFinite(raw.lSnrDb)
+        ? raw.lSnrDb
+        : fallback?.lSnrDb ?? 0,
+    rSnrDb:
+      typeof raw.rSnrDb === 'number' && Number.isFinite(raw.rSnrDb)
+        ? raw.rSnrDb
+        : fallback?.rSnrDb ?? 0,
+    recommendation:
+      typeof raw.recommendation === 'string' && raw.recommendation.length > 0
+        ? raw.recommendation
+        : fallback?.recommendation ?? 'Signal clean — keep speaker volume near 70–80%.',
+  };
 }
 
 function parseIncomingTelemetry(raw: string, fallback: PingTelemetry): PingTelemetry | null {
@@ -190,6 +222,35 @@ function parseIncomingTelemetry(raw: string, fallback: PingTelemetry): PingTelem
       typeof parsed.calibratedNoiseDb === 'number' && Number.isFinite(parsed.calibratedNoiseDb)
         ? parsed.calibratedNoiseDb
         : fallback.calibratedNoiseDb,
+    nearFieldRatio:
+      typeof parsed.nearFieldRatio === 'number' && Number.isFinite(parsed.nearFieldRatio)
+        ? parsed.nearFieldRatio
+        : fallback.nearFieldRatio,
+    farFieldClutterDb:
+      typeof parsed.farFieldClutterDb === 'number' && Number.isFinite(parsed.farFieldClutterDb)
+        ? parsed.farFieldClutterDb
+        : fallback.farFieldClutterDb,
+    fanDetectedHz:
+      parsed.fanDetectedHz === null
+        ? null
+        : typeof parsed.fanDetectedHz === 'number' && Number.isFinite(parsed.fanDetectedHz)
+          ? parsed.fanDetectedHz
+          : fallback.fanDetectedHz ?? null,
+    clutterSuppressionDb:
+      typeof parsed.clutterSuppressionDb === 'number' && Number.isFinite(parsed.clutterSuppressionDb)
+        ? parsed.clutterSuppressionDb
+        : fallback.clutterSuppressionDb,
+    txHealth: parseTxHealth(parsed.txHealth, fallback.txHealth),
+    lastBurstId:
+      parsed.lastBurstId === null
+        ? null
+        : typeof parsed.lastBurstId === 'string'
+          ? parsed.lastBurstId
+          : fallback.lastBurstId ?? null,
+    lastBurstConfidence:
+      typeof parsed.lastBurstConfidence === 'number' && Number.isFinite(parsed.lastBurstConfidence)
+        ? Math.max(0, Math.min(1, parsed.lastBurstConfidence))
+        : fallback.lastBurstConfidence ?? 0,
   };
 }
 

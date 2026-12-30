@@ -1,80 +1,92 @@
 {
-  "overallMacroF1": 0.7678,
+  "overallMacroF1": 0.717,
   "loroMacroF1": null,
-  "hardNegIdleFpr": 35.0,
-  "clipCount": 110,
+  "hardNegIdleFpr": 30.0,
+  "clipCount": 141,
   "rooms": [
     "room_viva"
   ],
   "engineVersion": "phase6_100hz",
-  "timestamp": "2026-12-30T16:29:08Z",
+  "timestamp": "2026-12-30T17:52:32Z",
   "envTierCounts": {
-    "quiet": 110,
+    "quiet": 141,
     "balanced": 0,
     "loud": 0
   },
   "userCounts": {
-    "bala": 110
+    "bala": 141
   },
   "perTierIdleFpr": {
-    "quiet": 22.5
+    "quiet": 15.0
   },
+  "conformalThresholds": [
+    0.0,
+    0.6529,
+    0.7271,
+    0.52,
+    0.54,
+    0.5593,
+    0.94,
+    0.5308
+  ],
+  "conformalIdleFpr": 12.5,
+  "deepOptimized": true,
   "perClass": [
     {
       "gesture": "idle",
-      "f1": 0.8267,
+      "f1": 0.7816,
       "count": 40,
-      "status": "amber",
-      "topConfusion": "hold"
-    },
-    {
-      "gesture": "wave",
-      "f1": 0.7273,
-      "count": 10,
       "status": "amber",
       "topConfusion": "orbit"
     },
     {
-      "gesture": "push",
-      "f1": 0.8571,
-      "count": 10,
-      "status": "ready",
+      "gesture": "wave",
+      "f1": 0.7027,
+      "count": 20,
+      "status": "amber",
       "topConfusion": "swipe"
     },
     {
+      "gesture": "push",
+      "f1": 0.9524,
+      "count": 10,
+      "status": "ready",
+      "topConfusion": "none"
+    },
+    {
       "gesture": "pull",
-      "f1": 0.8421,
+      "f1": 0.7368,
       "count": 10,
       "status": "amber",
       "topConfusion": "idle"
     },
     {
       "gesture": "hold",
-      "f1": 0.5714,
-      "count": 10,
+      "f1": 0.6061,
+      "count": 20,
       "status": "needs_more",
       "topConfusion": "idle"
     },
     {
       "gesture": "double_tap",
-      "f1": 0.9,
+      "f1": 0.9474,
       "count": 10,
       "status": "ready",
-      "topConfusion": "push"
+      "topConfusion": "pull"
     },
     {
       "gesture": "orbit",
-      "f1": 0.6,
-      "count": 10,
+      "f1": 0.4,
+      "count": 11,
       "status": "needs_more",
-      "topConfusion": "wave"
+      "topConfusion": "swipe"
     },
     {
       "gesture": "swipe",
-      "f1": 0.8182,
-      "count": 10,
-      "status": "amber",
-      "topConfusion": "orbit"
+      "f1": 0.6087,
+      "count": 20,
+      "status": "needs_more",
+      "topConfusion": "hold"
     }
   ]
 }
