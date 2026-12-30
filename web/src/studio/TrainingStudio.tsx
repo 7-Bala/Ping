@@ -2,13 +2,20 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   STUDIO_TARGET_CUES,
   computeFrameMetrics,
+  evaluateLiveProgress,
   evaluateRep,
   type DistanceZone,
   type HandLandmark,
   type LandmarkFrame,
+  type LiveProgress,
   type StudioTargetKey,
 } from './gestureCoach';
 import { generateSyntheticRep } from './mockLandmarks';
+import {
+  drawStudioCanvasOverlay,
+  type StudioFlash,
+  type StudioPhase,
+} from './studioCanvasGuide';
 import './studio.css';
 
 interface HealthInfo {
@@ -30,6 +37,19 @@ interface RoomNoiseStatus {
   thresholdDb: number;
   settled: boolean;
   noiseGated: boolean;
+}
+
+interface SavedClipSummary {
+  clipId: string;
+  label: string;
+  sublabel?: string;
+  visionScore: number;
+  envTier: string;
+  leftSnrDb: number;
+  rightSnrDb: number;
+  peakRatio: number;
+  timestamp: number;
+  disturbanceAuto?: number;
 }
 
 interface ReadinessRow {
@@ -60,6 +80,7 @@ interface DatasetStats {
   engineVersion: string;
   counts: Record<StudioTargetKey, number>;
   totalClips: number;
+  recentClips?: SavedClipSummary[];
   envTierCounts?: Record<string, number>;
   userCounts?: Record<string, number>;
   calibratedEnvTier?: 'quiet' | 'balanced' | 'loud';
@@ -96,10 +117,19 @@ interface SaveOutcome {
   detail?: string;
 }
 
+interface RepLogEntry {
+  id: string;
+  kind: 'ok' | 'fail' | 'noise';
+  text: string;
+  clipId?: string;
+}
+
 const PREFS_KEY = 'ping.studio.prefs.v1';
 const AUTO_SALVAGE_COOLDOWN_MS = 4000;
 const SETTLE_POLL_MS = 400;
 const MAX_DISTURBANCE_RETRIES = 4;
+const FLASH_DURATION_MS = 1150;
+const MAX_REP_LOG = 5;
 
 const STUDIO_KEYS: readonly StudioTargetKey[] = [
   'idle',
@@ -131,15 +161,6 @@ const HARD_NEG_PROMPTS = [
   'desk knocks',
   'keyboard typing',
   'chair shifting',
-];
-
-const HAND_CONNECTIONS: readonly [number, number][] = [
-  [0, 1], [1, 2], [2, 3], [3, 4],
-  [0, 5], [5, 6], [6, 7], [7, 8],
-  [5, 9], [9, 10], [10, 11], [11, 12],
-  [9, 13], [13, 14], [14, 15], [15, 16],
-  [13, 17], [17, 18], [18, 19], [19, 20],
-  [0, 17],
 ];
 
 function loadStudioPrefs(): StudioPrefs {
@@ -200,7 +221,7 @@ function zoneLabel(z: DistanceZone): string {
   return 'No Hand';
 }
 
-function formatTierName(tier: 'quiet' | 'balanced' | 'loud'): string {
+function formatTierName(tier: string): string {
   if (tier === 'quiet') return 'Quiet';
   if (tier === 'loud') return 'Loud';
   return 'Balanced';
@@ -209,6 +230,25 @@ function formatTierName(tier: 'quiet' | 'balanced' | 'loud'): string {
 function formatDeltaDb(delta: number): string {
   const rounded = delta.toFixed(1);
   return delta >= 0 ? `+${rounded}` : rounded;
+}
+
+function formatClipLabel(rawLabel: string): string {
+  if (rawLabel in STUDIO_LABELS) {
+    return STUDIO_LABELS[rawLabel as StudioTargetKey];
+  }
+  return rawLabel;
+}
+
+function clipToLogEntry(clip: SavedClipSummary): RepLogEntry {
+  const pct = Math.round((clip.visionScore ?? 1) * 100);
+  const snr = Math.round(clip.rightSnrDb || clip.leftSnrDb || 0);
+  const tag = clip.disturbanceAuto ? ' · auto' : '';
+  return {
+    id: `clip-${clip.clipId}`,
+    clipId: clip.clipId,
+    kind: 'ok',
+    text: `${formatClipLabel(clip.label)} · ${pct}% · ${snr} dB · ${clip.envTier}${tag}`,
+  };
 }
 
 export default function TrainingStudio() {
@@ -241,12 +281,20 @@ export default function TrainingStudio() {
 
   const [sessionRunning, setSessionRunning] = useState(false);
   const [currentTarget, setCurrentTarget] = useState<StudioTargetKey>('wave');
-  const [phase, setPhase] = useState<'idle' | 'ready' | 'capture' | 'saved' | 'rejected' | 'waiting'>('idle');
+  const [activeRepIndex, setActiveRepIndex] = useState(1);
+  const [phase, setPhase] = useState<StudioPhase>('idle');
   const [bannerText, setBannerText] = useState('Ready to record verified ultrasonic clips.');
   const [bannerSub, setBannerSub] = useState('Select room, user & reps, then click Start Session.');
   const [liveZone, setLiveZone] = useState<DistanceZone>('none');
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [salvageNote, setSalvageNote] = useState<string | null>(null);
+
+  // Phase 7.6 live right-panel state
+  const [savedCounter, setSavedCounter] = useState(0);
+  const [flaggedCounter, setFlaggedCounter] = useState(0);
+  const [noisePausedCounter, setNoisePausedCounter] = useState(0);
+  const [flashedRowKey, setFlashedRowKey] = useState<StudioTargetKey | null>(null);
+  const [repLog, setRepLog] = useState<RepLogEntry[]>([]);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -255,22 +303,36 @@ export default function TrainingStudio() {
     detectForVideo: (video: HTMLVideoElement, tsMs: number) => { landmarks: HandLandmark[][] };
     close?: () => void;
   } | null>(null);
+  const rowRefs = useRef<Partial<Record<StudioTargetKey, HTMLDivElement | null>>>({});
+
   const trailRef = useRef<{ x: number; y: number }[]>([]);
   const repFramesRef = useRef<LandmarkFrame[]>([]);
+  const currentLandmarksRef = useRef<HandLandmark[] | null>(null);
+  const liveProgressRef = useRef<LiveProgress>(evaluateLiveProgress('wave', []));
+  const flashRef = useRef<StudioFlash | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
+  const rowFlashTimerRef = useRef<number | null>(null);
+
   const capturingRef = useRef(false);
-  const lastLandmarksRef = useRef<HandLandmark[] | null>(null);
+  const mockStreamingRef = useRef(false);
   const mountedRef = useRef(true);
+  const mountedAtRef = useRef(Date.now());
   const sessionActiveRef = useRef(false);
   const liveZoneRef = useRef<DistanceZone>('none');
-  const phaseRef = useRef(phase);
+  const phaseRef = useRef<StudioPhase>(phase);
+  const currentTargetRef = useRef<StudioTargetKey>(currentTarget);
+  const activeRepIndexRef = useRef(activeRepIndex);
+  const repsPerClassRef = useRef(repsPerClass);
   const statsRef = useRef<DatasetStats | null>(null);
   const lastAutoSalvageMsRef = useRef(0);
-  const mountedAtRef = useRef(Date.now());
+  const hydratedScopeRef = useRef('');
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+      if (rowFlashTimerRef.current !== null) window.clearTimeout(rowFlashTimerRef.current);
     };
   }, []);
 
@@ -283,8 +345,28 @@ export default function TrainingStudio() {
   }, [phase]);
 
   useEffect(() => {
+    currentTargetRef.current = currentTarget;
+    liveProgressRef.current = evaluateLiveProgress(currentTarget, repFramesRef.current);
+  }, [currentTarget]);
+
+  useEffect(() => {
+    activeRepIndexRef.current = activeRepIndex;
+  }, [activeRepIndex]);
+
+  useEffect(() => {
+    repsPerClassRef.current = repsPerClass;
+  }, [repsPerClass]);
+
+  useEffect(() => {
     statsRef.current = stats;
   }, [stats]);
+
+  // Auto-scroll active target row into view when capturing/recording
+  useEffect(() => {
+    if (sessionRunning || phase === 'capture' || phase === 'ready') {
+      rowRefs.current[currentTarget]?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+  }, [currentTarget, phase, sessionRunning]);
 
   useEffect(() => {
     try {
@@ -294,6 +376,41 @@ export default function TrainingStudio() {
       // Ignore storage quota errors
     }
   }, [room, user, repsPerClass, sessionMode, autoSalvage]);
+
+  const triggerFlash = useCallback((kind: StudioFlash['kind'], text: string, sub: string) => {
+    flashRef.current = {
+      kind,
+      text,
+      sub,
+      startedAtMs: performance.now(),
+      durationMs: FLASH_DURATION_MS,
+    };
+    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = window.setTimeout(() => {
+      flashRef.current = null;
+    }, FLASH_DURATION_MS + 60);
+  }, []);
+
+  const triggerRowSavedFlash = useCallback((target: StudioTargetKey) => {
+    setFlashedRowKey(null);
+    window.requestAnimationFrame(() => {
+      if (!mountedRef.current) return;
+      setFlashedRowKey(target);
+      if (rowFlashTimerRef.current !== null) window.clearTimeout(rowFlashTimerRef.current);
+      rowFlashTimerRef.current = window.setTimeout(() => {
+        if (mountedRef.current) setFlashedRowKey(null);
+      }, 920);
+    });
+  }, []);
+
+  const prependRepLog = useCallback((entry: RepLogEntry) => {
+    setRepLog((prev) => {
+      if (entry.clipId && prev.some((p) => p.clipId === entry.clipId)) {
+        return prev;
+      }
+      return [entry, ...prev].slice(0, MAX_REP_LOG);
+    });
+  }, []);
 
   const stopCamera = useCallback(() => {
     const s = streamRef.current;
@@ -306,21 +423,36 @@ export default function TrainingStudio() {
     }
   }, []);
 
+  const applyHydratedStats = useCallback((data: DatasetStats, scopeKey: string) => {
+    setStats(data);
+    if (data.recentClips && hydratedScopeRef.current !== scopeKey) {
+      hydratedScopeRef.current = scopeKey;
+      setRepLog(data.recentClips.slice(0, MAX_REP_LOG).map(clipToLogEntry));
+    } else if (data.recentClips && data.recentClips.length > 0) {
+      setRepLog((prev) => {
+        if (prev.length > 0) return prev;
+        return data.recentClips!.slice(0, MAX_REP_LOG).map(clipToLogEntry);
+      });
+    }
+  }, []);
+
   const fetchDatasetStats = useCallback(async (): Promise<DatasetStats | null> => {
+    const scopeKey = `${room}::${user}`;
     try {
       const sRes = await fetch(
         `${apiBase}/api/studio/dataset-stats?room=${encodeURIComponent(room)}&user=${encodeURIComponent(user)}&engine=phase6_100hz`,
       );
       if (!sRes.ok) return null;
       const data = (await sRes.json()) as DatasetStats;
-      if (mountedRef.current) setStats(data);
+      if (mountedRef.current) applyHydratedStats(data, scopeKey);
       return data;
     } catch {
       return null;
     }
-  }, [apiBase, room, user]);
+  }, [apiBase, applyHydratedStats, room, user]);
 
   const refreshHealthAndStats = useCallback(async () => {
+    const scopeKey = `${room}::${user}`;
     try {
       const [hRes, sRes, rRes, nRes] = await Promise.all([
         fetch(`${apiBase}/health`),
@@ -332,13 +464,13 @@ export default function TrainingStudio() {
       ]);
       if (!mountedRef.current) return;
       if (hRes.ok) setHealth((await hRes.json()) as HealthInfo);
-      if (sRes.ok) setStats((await sRes.json()) as DatasetStats);
+      if (sRes.ok) applyHydratedStats((await sRes.json()) as DatasetStats, scopeKey);
       if (rRes.ok) setRetrain((await rRes.json()) as RetrainStatus);
       if (nRes.ok) setRoomNoise((await nRes.json()) as RoomNoiseStatus);
     } catch {
       // Backend may be starting up
     }
-  }, [apiBase, room, user]);
+  }, [apiBase, applyHydratedStats, room, user]);
 
   useEffect(() => {
     void refreshHealthAndStats();
@@ -382,23 +514,49 @@ export default function TrainingStudio() {
         });
         const data = await res.json().catch(() => ({}));
         if (res.ok && data.saved && mountedRef.current) {
-          setSalvageNote(`Salvaged hostel noise → hard_negative (${data.counts?.hard_negative ?? currentHn + 1}/${repsPerClass})`);
+          setStats((prev) =>
+            prev
+              ? { ...prev, counts: data.counts, totalClips: data.totalClips, canUndo: true }
+              : prev,
+          );
+          if (data.savedClip) {
+            prependRepLog(clipToLogEntry(data.savedClip as SavedClipSummary));
+          }
+          setSavedCounter((c) => c + 1);
+          triggerRowSavedFlash('hard_negative');
+          setSalvageNote(
+            `Salvaged hostel noise → hard_negative (${data.counts?.hard_negative ?? currentHn + 1}/${repsPerClass})`,
+          );
           window.setTimeout(() => {
             if (mountedRef.current) setSalvageNote(null);
           }, 3000);
-          await refreshHealthAndStats();
         }
       } catch {
         // Ignore transient network errors
       }
     })();
-  }, [apiBase, autoSalvage, cameraOff, health?.calibrated, mockMode, refreshHealthAndStats, repsPerClass, room, roomNoise, user]);
+  }, [
+    apiBase,
+    autoSalvage,
+    cameraOff,
+    health?.calibrated,
+    mockMode,
+    prependRepLog,
+    repsPerClass,
+    room,
+    roomNoise,
+    triggerRowSavedFlash,
+    user,
+  ]);
 
   // Camera + MediaPipe HandLandmarker lifecycle (STRICTLY inside TrainingStudio, never mounted at /)
   useEffect(() => {
     if (mockMode || cameraOff) {
       stopCamera();
-      setLiveZone('none');
+      if (!mockStreamingRef.current) {
+        currentLandmarksRef.current = null;
+        setLiveZone('none');
+      }
       return;
     }
     let cancelled = false;
@@ -439,19 +597,28 @@ export default function TrainingStudio() {
         landmarkerRef.current = hl;
         setModelReady(true);
 
-        const drawLoop = () => {
+        const detectLoop = () => {
           if (cancelled) return;
           const v = videoRef.current;
-          const c = canvasRef.current;
-          if (v && c && v.readyState >= 2) {
+          if (v && v.readyState >= 2) {
             const nowMs = performance.now();
             const res = hl.detectForVideo(v, nowMs);
             const lm = res.landmarks?.[0] ?? null;
-            lastLandmarksRef.current = lm;
+            currentLandmarksRef.current = lm;
             const metrics = computeFrameMetrics(lm);
             setLiveZone(metrics.zone);
+
             if (capturingRef.current) {
               repFramesRef.current.push({ tsMs: nowMs, landmarks: lm });
+              liveProgressRef.current = evaluateLiveProgress(
+                currentTargetRef.current,
+                repFramesRef.current,
+              );
+            } else {
+              liveProgressRef.current = evaluateLiveProgress(
+                currentTargetRef.current,
+                [{ tsMs: nowMs, landmarks: lm }],
+              );
             }
 
             if (metrics.handPresent) {
@@ -460,57 +627,10 @@ export default function TrainingStudio() {
             } else if (trailRef.current.length > 0) {
               trailRef.current.shift();
             }
-
-            const ctx = c.getContext('2d');
-            if (ctx) {
-              const w = c.width;
-              const h = c.height;
-              ctx.clearRect(0, 0, w, h);
-
-              ctx.strokeStyle =
-                metrics.zone === 'sweet_spot'
-                  ? 'rgba(74, 222, 128, 0.72)'
-                  : 'rgba(255, 255, 255, 0.28)';
-              ctx.lineWidth = 1.5;
-              ctx.setLineDash([6, 6]);
-              ctx.strokeRect(w * 0.28, h * 0.16, w * 0.44, h * 0.68);
-              ctx.setLineDash([]);
-
-              if (trailRef.current.length > 1) {
-                ctx.beginPath();
-                ctx.strokeStyle = 'rgba(96, 165, 250, 0.85)';
-                ctx.lineWidth = 2.5;
-                trailRef.current.forEach((p, idx) => {
-                  if (idx === 0) ctx.moveTo(p.x * w, p.y * h);
-                  else ctx.lineTo(p.x * w, p.y * h);
-                });
-                ctx.stroke();
-              }
-
-              if (lm) {
-                ctx.strokeStyle = 'rgba(255, 255, 255, 0.90)';
-                ctx.lineWidth = 2;
-                for (const [a, b] of HAND_CONNECTIONS) {
-                  const pa = lm[a];
-                  const pb = lm[b];
-                  if (!pa || !pb) continue;
-                  ctx.beginPath();
-                  ctx.moveTo((1 - pa.x) * w, pa.y * h);
-                  ctx.lineTo((1 - pb.x) * w, pb.y * h);
-                  ctx.stroke();
-                }
-                ctx.fillStyle = '#FFD23F';
-                for (const pt of lm) {
-                  ctx.beginPath();
-                  ctx.arc((1 - pt.x) * w, pt.y * h, 3.2, 0, Math.PI * 2);
-                  ctx.fill();
-                }
-              }
-            }
           }
-          rafId = window.requestAnimationFrame(drawLoop);
+          rafId = window.requestAnimationFrame(detectLoop);
         };
-        rafId = window.requestAnimationFrame(drawLoop);
+        rafId = window.requestAnimationFrame(detectLoop);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Webcam or MediaPipe unavailable';
         setCameraError(`${msg} — use Camera Off (Manual Pace) to continue.`);
@@ -527,6 +647,62 @@ export default function TrainingStudio() {
       stopCamera();
     };
   }, [cameraOff, mockMode, stopCamera]);
+
+  // Continuous 60 FPS Canvas 2D ghost guide + live skeleton + checklist + flash renderer
+  useEffect(() => {
+    let rafId = 0;
+    const render = () => {
+      const c = canvasRef.current;
+      if (c) {
+        const ctx = c.getContext('2d');
+        if (ctx) {
+          const tgt = currentTargetRef.current;
+          drawStudioCanvasOverlay(ctx, c.width, c.height, {
+            nowMs: performance.now(),
+            phase: phaseRef.current,
+            target: tgt,
+            targetLabel: STUDIO_LABELS[tgt],
+            repIndex: activeRepIndexRef.current,
+            repsTotal: repsPerClassRef.current,
+            landmarks: currentLandmarksRef.current,
+            trail: trailRef.current,
+            live: liveProgressRef.current,
+            flash: flashRef.current,
+          });
+        }
+      }
+      rafId = window.requestAnimationFrame(render);
+    };
+    rafId = window.requestAnimationFrame(render);
+    return () => window.cancelAnimationFrame(rafId);
+  }, []);
+
+  const streamSyntheticFrames = useCallback(
+    async (target: StudioTargetKey, frames: LandmarkFrame[], totalMs = 520) => {
+      mockStreamingRef.current = true;
+      capturingRef.current = true;
+      repFramesRef.current = [];
+      trailRef.current = [];
+      const stepMs = Math.max(12, Math.floor(totalMs / Math.max(1, frames.length)));
+      for (let i = 0; i < frames.length; i++) {
+        if (!mountedRef.current) break;
+        const fr = frames[i]!;
+        repFramesRef.current.push(fr);
+        currentLandmarksRef.current = fr.landmarks;
+        const metrics = computeFrameMetrics(fr.landmarks);
+        setLiveZone(metrics.zone);
+        if (metrics.handPresent) {
+          trailRef.current.push({ x: 1 - metrics.palmX, y: metrics.palmY });
+          if (trailRef.current.length > 26) trailRef.current.shift();
+        }
+        liveProgressRef.current = evaluateLiveProgress(target, repFramesRef.current);
+        await new Promise((r) => setTimeout(r, stepMs));
+      }
+      capturingRef.current = false;
+      mockStreamingRef.current = false;
+    },
+    [],
+  );
 
   const waitForRoomSettle = useCallback(async (maxWaitMs = 15000): Promise<boolean> => {
     const start = Date.now();
@@ -583,50 +759,89 @@ export default function TrainingStudio() {
         };
       }
       if (!res.ok || !data.saved) {
+        const errMsg = String(data.error || 'Acoustic check rejected');
         setPhase('rejected');
+        setFlaggedCounter((c) => c + 1);
         setBannerText(`Acoustic check rejected · ${STUDIO_LABELS[target]}`);
-        setBannerSub(String(data.error || 'Try again'));
+        setBannerSub(errMsg);
+        triggerFlash('flagged', `✕ Flagged: ${STUDIO_LABELS[target]}`, errMsg);
+        prependRepLog({
+          id: `err-${Date.now()}`,
+          kind: 'fail',
+          text: `${STUDIO_LABELS[target]} · ${errMsg}`,
+        });
         return { ok: false, disturbance: false };
       }
+
+      // Instant right-side panel update directly from save-clip response (zero polling lag!)
+      const savedClip = data.savedClip as SavedClipSummary | undefined;
+      setStats((prev) => ({
+        room: prev?.room ?? room,
+        user: prev?.user ?? user,
+        engineVersion: prev?.engineVersion ?? 'phase6_100hz',
+        counts: data.counts,
+        totalClips: data.totalClips,
+        recentClips: data.recentClips ?? prev?.recentClips,
+        envTierCounts: prev?.envTierCounts,
+        userCounts: prev?.userCounts,
+        calibratedEnvTier: prev?.calibratedEnvTier,
+        calibratedNoiseDb: prev?.calibratedNoiseDb,
+        roomsPresent: prev?.roomsPresent ?? [room],
+        minPerClass: prev?.minPerClass ?? 6,
+        recommendedPerClass: prev?.recommendedPerClass ?? 15,
+        readyToTrain: prev?.readyToTrain ?? false,
+        canUndo: true,
+        readiness: prev?.readiness ?? null,
+      }));
+      setSavedCounter((c) => c + 1);
+      triggerRowSavedFlash(target);
+      if (savedClip) {
+        prependRepLog(clipToLogEntry(savedClip));
+      }
+      const pct = Math.round(visionScore * 100);
+      const snrText = `L ${data.leftSnrDb} / R ${data.rightSnrDb} dB`;
       setPhase('saved');
       setBannerText(`Verified & Saved ✓ · ${STUDIO_LABELS[target]}`);
       setBannerSub(
-        `Tier ${formatTierName(data.envTier || 'balanced')} · Peak ${Number(data.peakRatio || 0).toFixed(1)}× · L ${data.leftSnrDb} / R ${data.rightSnrDb} dB`,
+        `Tier ${formatTierName(data.envTier || 'balanced')} · Peak ${Number(data.peakRatio || 0).toFixed(1)}× · ${snrText}`,
       );
-      await refreshHealthAndStats();
+      triggerFlash('saved', `✓ Saved · ${pct}% · ${STUDIO_LABELS[target]}`, `${snrText} · ${formatTierName(data.envTier || 'balanced')}`);
       return { ok: true };
     },
-    [apiBase, refreshHealthAndStats, room, user],
+    [apiBase, prependRepLog, room, triggerFlash, triggerRowSavedFlash, user],
   );
 
-  // Trigger a single rep evaluation with zero-loss disturbance pause + settle poll + single-rep retry
+  // Trigger a single rep evaluation with live guide streaming, instant flagging & zero-loss disturbance retry
   const runSingleCapture = useCallback(
     async (target: StudioTargetKey, forcedFrames?: LandmarkFrame[]): Promise<boolean> => {
+      const savedNow = statsRef.current?.counts[target] ?? 0;
+      setCurrentTarget(target);
+      setActiveRepIndex(Math.min(repsPerClassRef.current, savedNow + 1));
+
       for (let attempt = 0; attempt <= MAX_DISTURBANCE_RETRIES; attempt++) {
         if (!mountedRef.current) return false;
-        setCurrentTarget(target);
+        setPhase('capture');
+        const hnTip =
+          target === 'hard_negative'
+            ? ` (${HARD_NEG_PROMPTS[Math.floor(Math.random() * HARD_NEG_PROMPTS.length)]})`
+            : '';
+        setBannerText(`Perform ${STUDIO_LABELS[target].toUpperCase()}${hnTip}`);
+        setBannerSub(STUDIO_TARGET_CUES[target]);
 
         let frames: LandmarkFrame[];
         if (forcedFrames) {
+          await streamSyntheticFrames(target, forcedFrames, 480);
           frames = forcedFrames;
         } else if (cameraOff || mockMode) {
-          setPhase('capture');
-          const hnTip =
-            target === 'hard_negative'
-              ? ` (${HARD_NEG_PROMPTS[Math.floor(Math.random() * HARD_NEG_PROMPTS.length)]})`
-              : '';
-          setBannerText(`Perform ${STUDIO_LABELS[target].toUpperCase()}${hnTip}`);
-          setBannerSub(STUDIO_TARGET_CUES[target]);
-          await new Promise((r) => setTimeout(r, 1500));
-          frames = mockMode ? generateSyntheticRep(target, 1500, 32, false) : [];
+          if (mockMode) {
+            const synth = generateSyntheticRep(target, 1400, 28, false);
+            await streamSyntheticFrames(target, synth, 900);
+            frames = synth;
+          } else {
+            await new Promise((r) => setTimeout(r, 1500));
+            frames = [];
+          }
         } else {
-          setPhase('capture');
-          const hnTip =
-            target === 'hard_negative'
-              ? ` (${HARD_NEG_PROMPTS[Math.floor(Math.random() * HARD_NEG_PROMPTS.length)]})`
-              : '';
-          setBannerText(`Perform ${STUDIO_LABELS[target].toUpperCase()}${hnTip}`);
-          setBannerSub(STUDIO_TARGET_CUES[target]);
           repFramesRef.current = [];
           capturingRef.current = true;
           await new Promise((r) => setTimeout(r, 1600));
@@ -641,8 +856,15 @@ export default function TrainingStudio() {
           const verdict = evaluateRep(target, frames);
           if (!verdict.valid) {
             setPhase('rejected');
-            setBannerText(`Rejected: ${STUDIO_LABELS[target]}`);
+            setFlaggedCounter((c) => c + 1);
+            setBannerText(`Flagged: ${STUDIO_LABELS[target]}`);
             setBannerSub(verdict.cue);
+            triggerFlash('flagged', `✕ Flagged: ${verdict.cue}`, 'Rep not saved — adjust form & retry');
+            prependRepLog({
+              id: `flag-${Date.now()}-${attempt}`,
+              kind: 'fail',
+              text: `${STUDIO_LABELS[target]} · ${verdict.cue}`,
+            });
             return false;
           }
           outcome = await saveVerifiedClip(
@@ -660,12 +882,19 @@ export default function TrainingStudio() {
         // Zero-loss single-rep pause: never touch prior saved reps, wait for 1.5s calm air, retry only this rep
         const deltaLabel = formatDeltaDb(outcome.deltaDb ?? 0);
         setPhase('waiting');
+        setNoisePausedCounter((c) => c + 1);
         setBannerText(`Noise spike (${deltaLabel} dB) — waiting for room to settle...`);
         setBannerSub(outcome.detail || 'Prior reps kept safe. Auto-retrying this rep when calm.');
+        triggerFlash('noise', `⚠ Noise spike (${deltaLabel} dB) — waiting to settle...`, 'Prior reps safe · auto-retrying');
+        prependRepLog({
+          id: `noise-${Date.now()}-${attempt}`,
+          kind: 'noise',
+          text: `${STUDIO_LABELS[target]} · Noise spike ${deltaLabel} dB — paused`,
+        });
+
         const settled = await waitForRoomSettle(15000);
         if (!settled || !mountedRef.current) return false;
         if (forcedFrames) {
-          // Allow ring buffer to flush the burst frames before re-saving this single rep in QA/mock mode
           await new Promise((r) => setTimeout(r, 450));
         }
         setBannerText(`Room calm ✓ — retrying ${STUDIO_LABELS[target]}`);
@@ -673,7 +902,7 @@ export default function TrainingStudio() {
       }
       return false;
     },
-    [cameraOff, mockMode, saveVerifiedClip, waitForRoomSettle],
+    [cameraOff, mockMode, prependRepLog, saveVerifiedClip, streamSyntheticFrames, triggerFlash, waitForRoomSettle],
   );
 
   // Per-user Auto-Resume Guided Session loop
@@ -706,6 +935,7 @@ export default function TrainingStudio() {
         for (let r = alreadySaved; r < needed; r++) {
           if (!active) break;
           setCurrentTarget(tgt);
+          setActiveRepIndex(r + 1);
           setPhase('ready');
           const resumeTag = alreadySaved > 0 && r === alreadySaved ? 'Resuming' : 'Get Ready';
           setBannerText(`${STUDIO_LABELS[tgt]} · Rep ${r + 1}/${needed} — ${resumeTag}`);
@@ -714,7 +944,6 @@ export default function TrainingStudio() {
           if (!active) break;
           const ok = await runSingleCapture(tgt);
           if (!ok && active) {
-            // Brief pause before retrying the same rep slot
             await new Promise((res) => setTimeout(res, 650));
             r -= 1;
           } else {
@@ -733,13 +962,20 @@ export default function TrainingStudio() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionRunning]);
 
-  const handleSimNoiseSpike = useCallback(async () => {
+  const handleSimDisturbance = useCallback(async () => {
     await fetch(`${apiBase}/api/studio/simulate-disturbance`, { method: 'POST' });
     setPhase('waiting');
+    setNoisePausedCounter((c) => c + 1);
     setBannerText('Injected simulated noise spike');
     setBannerSub('Click Sim Valid Wave to verify disturbance pause & single-rep retry.');
+    triggerFlash('noise', '⚠ Noise spike (+14.0 dB) — waiting to settle...', 'Simulated hostel disturbance');
+    prependRepLog({
+      id: `sim-noise-${Date.now()}`,
+      kind: 'noise',
+      text: `${STUDIO_LABELS[currentTarget]} · Simulated disturbance injected`,
+    });
     await refreshHealthAndStats();
-  }, [apiBase, refreshHealthAndStats]);
+  }, [apiBase, currentTarget, prependRepLog, refreshHealthAndStats, triggerFlash]);
 
   const handleUndo = useCallback(async () => {
     const res = await fetch(
@@ -747,10 +983,28 @@ export default function TrainingStudio() {
       { method: 'DELETE' },
     );
     if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (data && data.counts) {
+        setStats((prev) =>
+          prev
+            ? {
+                ...prev,
+                counts: data.counts,
+                totalClips: data.totalClips,
+                recentClips: data.recentClips ?? prev.recentClips,
+                canUndo: Boolean(data.canUndo),
+              }
+            : prev,
+        );
+        if (Array.isArray(data.recentClips)) {
+          setRepLog((data.recentClips as SavedClipSummary[]).slice(0, MAX_REP_LOG).map(clipToLogEntry));
+        }
+      }
+      setSavedCounter((c) => Math.max(0, c - 1));
       setBannerText('Undid last saved clip.');
       setBannerSub(`Updated counts for ${user} in ${room}.`);
       setPhase('idle');
-      await refreshHealthAndStats();
+      void refreshHealthAndStats();
     }
   }, [apiBase, refreshHealthAndStats, room, user]);
 
@@ -839,13 +1093,19 @@ export default function TrainingStudio() {
       </header>
 
       <main className="studio-grid">
-        {/* Left Column: Live Vision Coach Stage */}
+        {/* Left Column: Live Vision Coach Stage with Animated Ghost Gesture Guide */}
         <section className="studio-card" aria-label="Vision Coach Stage">
           <div className="coach-stage">
             {!cameraOff && !mockMode && (
               <video ref={videoRef} className="coach-video" playsInline muted />
             )}
-            <canvas ref={canvasRef} width={640} height={400} className="coach-canvas" />
+            <canvas
+              ref={canvasRef}
+              width={640}
+              height={400}
+              className="coach-canvas"
+              aria-label="Live gesture guide canvas"
+            />
             <div className="coach-overlay-top">
               <span className="coach-pill">
                 {mockMode
@@ -865,7 +1125,7 @@ export default function TrainingStudio() {
                       : ''
                 }`}
               >
-                {mockMode ? 'Sweet Spot ✓' : zoneLabel(liveZone)}
+                {zoneLabel(liveZone)}
               </span>
             </div>
           </div>
@@ -949,9 +1209,9 @@ export default function TrainingStudio() {
                 <button
                   type="button"
                   className="studio-btn"
-                  onClick={() => void handleSimNoiseSpike()}
+                  onClick={() => void handleSimDisturbance()}
                 >
-                  Sim Noise Spike
+                  Sim Disturbance
                 </button>
               </>
             )}
@@ -966,7 +1226,7 @@ export default function TrainingStudio() {
           </div>
         </section>
 
-        {/* Right Column: Dataset Progress, Retrain & Readiness Scorecard */}
+        {/* Right Column: Instant Sync Counters, Per-Class Dots, Live Rep Log & Scorecard */}
         <section className="studio-card" aria-label="Dataset and Retrain Controls">
           <div className="studio-controls-row">
             <label className="studio-field" style={{ flex: 1 }}>
@@ -978,7 +1238,7 @@ export default function TrainingStudio() {
                 onChange={(e) => setRoom(e.target.value)}
               />
             </label>
-            <label className="studio-field" style={{ width: 98 }}>
+            <label className="studio-field" style={{ width: 92 }}>
               User
               <input
                 type="text"
@@ -987,7 +1247,7 @@ export default function TrainingStudio() {
                 onChange={(e) => setUser(e.target.value)}
               />
             </label>
-            <label className="studio-field" style={{ width: 76 }}>
+            <label className="studio-field" style={{ width: 70 }}>
               Reps
               <select
                 className="studio-select"
@@ -1019,7 +1279,11 @@ export default function TrainingStudio() {
               <select
                 className="studio-select"
                 value={singleTarget}
-                onChange={(e) => setSingleTarget(e.target.value as StudioTargetKey)}
+                onChange={(e) => {
+                  const next = e.target.value as StudioTargetKey;
+                  setSingleTarget(next);
+                  if (!sessionRunning) setCurrentTarget(next);
+                }}
               >
                 {STUDIO_KEYS.map((k) => (
                   <option key={k} value={k}>
@@ -1028,6 +1292,27 @@ export default function TrainingStudio() {
                 ))}
               </select>
             </label>
+          </div>
+
+          <div className="studio-counters-strip" aria-label="Live session counters">
+            <div className="studio-counter-card">
+              <span>Saved</span>
+              <span className="studio-counter-val is-ok" data-testid="counter-saved">
+                {savedCounter}
+              </span>
+            </div>
+            <div className="studio-counter-card">
+              <span>Flagged</span>
+              <span className="studio-counter-val is-err" data-testid="counter-flagged">
+                {flaggedCounter}
+              </span>
+            </div>
+            <div className="studio-counter-card">
+              <span>Noise Paused</span>
+              <span className="studio-counter-val is-warn" data-testid="counter-noise">
+                {noisePausedCounter}
+              </span>
+            </div>
           </div>
 
           <div className="studio-section-title">
@@ -1039,7 +1324,7 @@ export default function TrainingStudio() {
             <div className="studio-meta-chips" aria-label="Dataset tier and user breakdown">
               {tierCountEntries.map(([t, c]) => (
                 <span key={`tier-${t}`} className="studio-meta-chip">
-                  {formatTierName(t as 'quiet' | 'balanced' | 'loud')}: {c}
+                  {formatTierName(t)}: {c}
                 </span>
               ))}
               {userCountEntries.map(([u, c]) => (
@@ -1055,31 +1340,76 @@ export default function TrainingStudio() {
               const count = stats?.counts[k] ?? 0;
               const pct = Math.min(100, (count / repsPerClass) * 100);
               const rRow = readinessMap.get(k === 'hard_negative' ? 'idle' : k);
+              const isRecording =
+                currentTarget === k &&
+                (sessionRunning || phase === 'capture' || phase === 'ready' || phase === 'waiting');
+              const isFlashed = flashedRowKey === k;
               return (
                 <div
                   key={k}
-                  className={`progress-cell ${currentTarget === k && sessionRunning ? 'is-target' : ''}`}
+                  ref={(el) => {
+                    rowRefs.current[k] = el;
+                  }}
+                  className={`progress-cell ${isRecording ? 'is-target' : ''} ${isFlashed ? 'is-saved-flash' : ''}`}
+                  data-gesture={k}
                 >
                   <div className="progress-cell-top">
                     <span>{STUDIO_LABELS[k]}</span>
-                    {rRow && (
+                    {isRecording ? (
+                      <span className="recording-chip">Recording</span>
+                    ) : rRow ? (
                       <span className={`readiness-chip ${rRow.status}`}>
                         {Math.round(rRow.f1 * 100)}%
                       </span>
-                    )}
+                    ) : null}
                   </div>
                   <div className="progress-cell-count">
                     {count}/{repsPerClass}
                   </div>
-                  <div className="progress-bar-track">
-                    <div
-                      className={`progress-bar-fill ${count >= repsPerClass ? 'is-ready' : ''}`}
-                      style={{ width: `${pct.toFixed(0)}%` }}
-                    />
-                  </div>
+                  {repsPerClass <= 15 ? (
+                    <div className="rep-dots" aria-hidden="true">
+                      {Array.from({ length: repsPerClass }).map((_, idx) => (
+                        <span
+                          key={idx}
+                          className={`rep-dot ${idx < count ? 'is-filled' : ''}`}
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="progress-bar-track">
+                      <div
+                        className={`progress-bar-fill ${count >= repsPerClass ? 'is-ready' : ''}`}
+                        style={{ width: `${pct.toFixed(0)}%` }}
+                      />
+                    </div>
+                  )}
                 </div>
               );
             })}
+          </div>
+
+          <div className="studio-section-title">
+            <span>Live Rep Log</span>
+            <span>Last {MAX_REP_LOG}</span>
+          </div>
+          <div className="rep-log" aria-label="Live rep log">
+            {repLog.length === 0 ? (
+              <div className="studio-muted">No attempts logged yet for {user}.</div>
+            ) : (
+              repLog.map((entry) => (
+                <div
+                  key={entry.id}
+                  className={`rep-log-item ${
+                    entry.kind === 'ok' ? 'is-ok' : entry.kind === 'noise' ? 'is-noise' : 'is-fail'
+                  }`}
+                >
+                  <span className="rep-log-icon">
+                    {entry.kind === 'ok' ? '✓' : entry.kind === 'noise' ? '⚠' : '✕'}
+                  </span>
+                  <span className="rep-log-text">{entry.text}</span>
+                </div>
+              ))
+            )}
           </div>
 
           <div className="retrain-box" aria-label="Retrain and Readiness Scorecard">
@@ -1129,7 +1459,7 @@ export default function TrainingStudio() {
                   <div className="studio-meta-chips">
                     {perTierFprEntries.map(([t, fpr]) => (
                       <span key={`fpr-${t}`} className="studio-meta-chip">
-                        {formatTierName(t as 'quiet' | 'balanced' | 'loud')} FPR: {fpr.toFixed(1)}%
+                        {formatTierName(t)} FPR: {fpr.toFixed(1)}%
                       </span>
                     ))}
                   </div>

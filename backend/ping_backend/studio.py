@@ -154,6 +154,7 @@ class StudioManager:
         self._ring: deque[BufferedSonarFrame] = deque(maxlen=100)  # 4.0 s @ 25 Hz
         self._lock = threading.Lock()
         self._saved_stack: list[tuple[Path, str, str, str]] = []  # (abs, rel, room, user)
+        self._clip_meta_by_path: dict[str, dict[str, Any]] = {}
 
         # Phase 7.5 calibrated room acoustic baseline & disturbance settle tracking
         self._was_calibrating: bool = False
@@ -361,6 +362,49 @@ class StudioManager:
             writer = csv.DictWriter(fh, fieldnames=list(MANIFEST_FIELDS))
             writer.writerow({k: row.get(k, "") for k in MANIFEST_FIELDS})
 
+    def _build_recent_clip_summary(self, row: dict[str, str]) -> dict[str, Any]:
+        rel_path = (row.get("path") or "").strip()
+        clip_id = Path(rel_path).stem if rel_path else "clip"
+        lbl = (row.get("label") or "").strip()
+        sub = (row.get("sublabel") or lbl).strip()
+        display_label = "hard_negative" if sub in HARD_NEG_SUBLABELS else lbl
+        cached = self._clip_meta_by_path.get(rel_path, {})
+        ts_ms = int(cached.get("timestamp", 0) or 0)
+        if ts_ms <= 0:
+            tail = clip_id.rsplit("_", 1)[-1]
+            if tail.isdigit() and len(tail) >= 12:
+                ts_ms = int(tail)
+            elif rel_path:
+                fp = self.recordings_dir / rel_path
+                try:
+                    ts_ms = int(fp.stat().st_mtime * 1000)
+                except OSError:
+                    ts_ms = 0
+        try:
+            v_score = round(float(row.get("vision_score") or 1.0), 3)
+        except ValueError:
+            v_score = 1.0
+        try:
+            l_snr = round(float(row.get("left_snr_db") or 0.0), 1)
+        except ValueError:
+            l_snr = 0.0
+        try:
+            r_snr = round(float(row.get("right_snr_db") or 0.0), 1)
+        except ValueError:
+            r_snr = 0.0
+        return {
+            "clipId": clip_id,
+            "label": display_label,
+            "sublabel": sub,
+            "visionScore": v_score,
+            "envTier": _row_env_tier(row),
+            "leftSnrDb": l_snr,
+            "rightSnrDb": r_snr,
+            "peakRatio": round(float(cached.get("peakRatio", 0.0) or 0.0), 2),
+            "timestamp": ts_ms,
+            "disturbanceAuto": 1 if (row.get("disturbance_auto") or "0").strip() == "1" else 0,
+        }
+
     def get_dataset_stats(
         self,
         room: str | None = None,
@@ -372,6 +416,7 @@ class StudioManager:
         env_tier_counts: dict[str, int] = {"quiet": 0, "balanced": 0, "loud": 0}
         user_counts: dict[str, int] = {}
         rooms_present: set[str] = set()
+        matching_rows: list[dict[str, str]] = []
         total_engine = 0
 
         room_f = _sanitize_token(room) if (room and room != "all") else None
@@ -401,6 +446,9 @@ class StudioManager:
             if key in counts:
                 counts[key] += 1
             total_engine += 1
+            matching_rows.append(r)
+
+        recent_clips = [self._build_recent_clip_summary(r) for r in reversed(matching_rows[-5:])]
 
         min_per_class = 6
         recommended_per_class = 15
@@ -426,6 +474,7 @@ class StudioManager:
             "engineVersion": engine or "all",
             "counts": counts,
             "totalClips": total_engine,
+            "recentClips": recent_clips,
             "envTierCounts": env_tier_counts,
             "userCounts": user_counts,
             "calibratedEnvTier": cal_tier,
@@ -585,7 +634,20 @@ class StudioManager:
             )
             with self._lock:
                 self._saved_stack.append((abs_path, rel_path, room, user))
+                self._clip_meta_by_path[rel_path] = {"peakRatio": peak_ratio, "timestamp": ts}
 
+        saved_clip = {
+            "clipId": clip_id,
+            "label": bucket_key,
+            "sublabel": sublabel,
+            "visionScore": round(float(req.visionScore), 3),
+            "envTier": env_tier,
+            "leftSnrDb": round(last.left_snr_db, 1),
+            "rightSnrDb": round(last.right_snr_db, 1),
+            "peakRatio": peak_ratio,
+            "timestamp": ts,
+            "disturbanceAuto": int(disturbance_auto),
+        }
         stats_after = self.get_dataset_stats(room=room, user=user, engine=ENGINE_VERSION)
         return 200, {
             "saved": True,
@@ -597,8 +659,10 @@ class StudioManager:
             "peakRatio": peak_ratio,
             "leftSnrDb": round(last.left_snr_db, 1),
             "rightSnrDb": round(last.right_snr_db, 1),
+            "savedClip": saved_clip,
             "counts": stats_after["counts"],
             "totalClips": stats_after["totalClips"],
+            "recentClips": stats_after["recentClips"],
         }
 
     def delete_last_clip(
@@ -646,12 +710,15 @@ class StudioManager:
             new_rows = [r for r in rows if r.get("path") != rel_path]
             self._write_manifest_rows(new_rows)
 
+        with self._lock:
+            self._clip_meta_by_path.pop(rel_path, None)
         stats = self.get_dataset_stats(room=room_f, user=user_f, engine=ENGINE_VERSION)
         return 200, {
             "deleted": True,
             "path": rel_path,
             "counts": stats["counts"],
             "totalClips": stats["totalClips"],
+            "recentClips": stats["recentClips"],
             "canUndo": stats["canUndo"],
         }
 

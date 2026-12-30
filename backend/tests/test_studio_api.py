@@ -92,6 +92,15 @@ def test_studio_ring_buffer_peak_slice_save_stats_and_undo(tmp_path: Path) -> No
         assert data["saved"] is True
         assert data["counts"]["wave"] == 1
         assert data["totalClips"] == 1
+        sc = data["savedClip"]
+        assert sc["clipId"] == data["clipId"]
+        assert sc["label"] == "wave"
+        assert sc["visionScore"] == 0.91
+        assert sc["envTier"] in ("quiet", "balanced", "loud")
+        assert sc["timestamp"] > 0
+        assert "leftSnrDb" in sc and "rightSnrDb" in sc and "peakRatio" in sc
+        assert len(data["recentClips"]) == 1
+        assert data["recentClips"][0]["clipId"] == data["clipId"]
 
         saved_npz = rec_dir / data["path"]
         assert saved_npz.is_file()
@@ -124,17 +133,24 @@ def test_studio_ring_buffer_peak_slice_save_stats_and_undo(tmp_path: Path) -> No
             },
         )
         assert r2.status_code == 200
-        stats = client.get("/api/studio/dataset-stats", params={"room": "room_qa"}).json()
+        stats = client.get("/api/studio/dataset-stats", params={"room": "room_qa", "user": "tester"}).json()
         assert stats["counts"]["wave"] == 1
         assert stats["counts"]["hard_negative"] == 1
         assert stats["totalClips"] == 2
+        assert len(stats["recentClips"]) == 2
+        assert stats["recentClips"][0]["label"] == "hard_negative"
+        assert stats["recentClips"][1]["label"] == "wave"
+        stats_other = client.get("/api/studio/dataset-stats", params={"room": "room_qa", "user": "other"}).json()
+        assert stats_other["recentClips"] == []
         assert stats["readiness"]["overallMacroF1"] == 0.88
 
         # 3. 1-click Undo removes hard_negative clip from disk + manifest
-        undo = client.delete("/api/studio/last-clip", params={"room": "room_qa"})
+        undo = client.delete("/api/studio/last-clip", params={"room": "room_qa", "user": "tester"})
         assert undo.status_code == 200
         assert undo.json()["counts"]["hard_negative"] == 0
         assert undo.json()["counts"]["wave"] == 1
+        assert len(undo.json()["recentClips"]) == 1
+        assert undo.json()["recentClips"][0]["label"] == "wave"
         assert not (rec_dir / r2.json()["path"]).exists()
 
         # 4. Retrain status endpoint healthy

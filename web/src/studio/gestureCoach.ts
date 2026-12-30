@@ -1,6 +1,6 @@
 /**
- * Pure TypeScript 21-landmark 3D hand physics verifier for the Phase 7 Training Studio.
- * Zero browser/DOM dependencies so it is 100% unit-testable in Node/Vitest.
+ * Pure TypeScript 21-landmark 3D hand physics verifier & live in-flight coach
+ * for the Phase 7 / 7.6 Training Studio. Zero browser/DOM dependencies.
  */
 
 export interface HandLandmark {
@@ -27,6 +27,39 @@ export type StudioTargetKey =
 
 export type DistanceZone = 'none' | 'too_close' | 'sweet_spot' | 'too_far';
 
+export type GuideArchetype =
+  | 'wave'
+  | 'push'
+  | 'pull'
+  | 'hold'
+  | 'double_tap'
+  | 'orbit'
+  | 'swipe'
+  | 'clear_frame';
+
+export interface GestureGuideSpec {
+  title: string;
+  shortStep: string;
+  checklistLabels: string[];
+  guideArchetype: GuideArchetype;
+}
+
+export type ChecklistState = 'pending' | 'ok' | 'warn' | 'fail';
+export type FlagSeverity = 'neutral' | 'ok' | 'warn' | 'fail';
+
+export interface ChecklistItem {
+  label: string;
+  state: ChecklistState;
+}
+
+export interface LiveProgress {
+  zone: DistanceZone;
+  progress: number; // 0..1
+  checklist: ChecklistItem[];
+  liveCue: string;
+  flagSeverity: FlagSeverity;
+}
+
 export interface FrameMetrics {
   handPresent: boolean;
   palmX: number;
@@ -41,6 +74,7 @@ export interface RepEvaluation {
   score: number; // 0..1
   peakOffsetMs: number; // ms from peak motion back to end of capture
   cue: string;
+  failCode: string;
   metrics: {
     activeHandRatio: number;
     reversals: number;
@@ -68,6 +102,67 @@ export const STUDIO_TARGET_CUES: Record<StudioTargetKey, string> = {
   orbit: 'Draw 1–2 smooth circles in front of screen',
   swipe: 'One straight brisk pass left → right',
 };
+
+const GESTURE_GUIDE_SPECS: Record<StudioTargetKey, GestureGuideSpec> = {
+  idle: {
+    title: 'Idle',
+    shortStep: 'Keep both hands out of frame',
+    checklistLabels: ['Hands out of frame'],
+    guideArchetype: 'clear_frame',
+  },
+  hard_negative: {
+    title: 'Hard Neg',
+    shortStep: 'Room noise only — hands out of frame',
+    checklistLabels: ['Hands out of frame'],
+    guideArchetype: 'clear_frame',
+  },
+  wave: {
+    title: 'Wave',
+    shortStep: '2–3 brisk side-to-side swings',
+    checklistLabels: ['Sweet spot', '2+ swings', 'Clear travel'],
+    guideArchetype: 'wave',
+  },
+  push: {
+    title: 'Push',
+    shortStep: 'Push straight forward toward screen',
+    checklistLabels: ['Sweet spot', 'Move forward', 'Straight path'],
+    guideArchetype: 'push',
+  },
+  pull: {
+    title: 'Pull',
+    shortStep: 'Start close, pull briskly back',
+    checklistLabels: ['Start close', 'Pull back', 'Clean stop'],
+    guideArchetype: 'pull',
+  },
+  hold: {
+    title: 'Hold',
+    shortStep: 'Hold flat palm steady for ~0.9s',
+    checklistLabels: ['Sweet spot', 'Hold still 0.9s'],
+    guideArchetype: 'hold',
+  },
+  double_tap: {
+    title: 'Double Tap',
+    shortStep: 'Two short forward jabs (knock… knock)',
+    checklistLabels: ['Jab 1', 'Brief pause', 'Jab 2'],
+    guideArchetype: 'double_tap',
+  },
+  orbit: {
+    title: 'Orbit',
+    shortStep: 'Trace 1 smooth circle in front of screen',
+    checklistLabels: ['Sweet spot', 'Circle >= 220°'],
+    guideArchetype: 'orbit',
+  },
+  swipe: {
+    title: 'Swipe',
+    shortStep: 'One straight brisk pass left → right',
+    checklistLabels: ['Start left/right', 'Brisk full pass'],
+    guideArchetype: 'swipe',
+  },
+};
+
+export function getGestureGuideSpec(targetGesture: StudioTargetKey): GestureGuideSpec {
+  return GESTURE_GUIDE_SPECS[targetGesture];
+}
 
 export function classifyDistanceZone(handScale: number, present: boolean): DistanceZone {
   if (!present || handScale <= 0) return 'none';
@@ -124,59 +219,63 @@ function mean(arr: number[]): number {
   return arr.reduce((a, b) => a + b, 0) / arr.length;
 }
 
-export function evaluateRep(target: StudioTargetKey, frames: LandmarkFrame[]): RepEvaluation {
-  const emptyMetrics = {
-    activeHandRatio: 0,
-    reversals: 0,
-    deltaX: 0,
-    deltaScale: 0,
-    drift: 0,
-    angularSweepDeg: 0,
-    pulseCount: 0,
-    holdSec: 0,
-    maxHandScale: 0,
-  };
+interface ExtractedKinematics {
+  endTs: number;
+  activeHandRatio: number;
+  maxHandScale: number;
+  presentCount: number;
+  lastZone: DistanceZone;
+  firstScale: number;
+  firstPalmX: number;
+  peakOffsetMs: number;
+  deltaX: number;
+  spanX: number;
+  deltaScale: number;
+  drift: number;
+  holdSec: number;
+  revsX: number;
+  revsScale: number;
+  reversals: number;
+  angularSweepDeg: number;
+  pulseCount: number;
+  sawPauseAfterFirstPulse: boolean;
+  scaleSpan: number;
+}
 
-  if (frames.length === 0) {
-    return {
-      valid: target === 'idle' || target === 'hard_negative',
-      score: target === 'idle' || target === 'hard_negative' ? 1.0 : 0.0,
-      peakOffsetMs: 0,
-      cue: STUDIO_TARGET_CUES[target],
-      metrics: emptyMetrics,
-    };
-  }
-
+function extractKinematics(frames: LandmarkFrame[]): ExtractedKinematics {
   const endTs = frames[frames.length - 1]!.tsMs;
   const parsed = frames.map((f) => ({ tsMs: f.tsMs, m: computeFrameMetrics(f.landmarks) }));
   const present = parsed.filter((p) => p.m.handPresent);
   const activeHandRatio = present.length / parsed.length;
   const maxHandScale = present.reduce((acc, p) => Math.max(acc, p.m.handScale), 0);
+  const lastZone = parsed[parsed.length - 1]!.m.zone;
 
-  if (target === 'idle' || target === 'hard_negative') {
-    const valid = activeHandRatio < 0.15;
+  if (present.length === 0) {
     return {
-      valid,
-      score: valid ? clamp01(1 - activeHandRatio * 2) : 0.1,
+      endTs,
+      activeHandRatio,
+      maxHandScale,
+      presentCount: 0,
+      lastZone,
+      firstScale: 0,
+      firstPalmX: 0.5,
       peakOffsetMs: 0,
-      cue: valid ? 'Clean idle / hard-negative capture' : STUDIO_TARGET_CUES[target],
-      metrics: { ...emptyMetrics, activeHandRatio, maxHandScale },
+      deltaX: 0,
+      spanX: 0,
+      deltaScale: 0,
+      drift: 0,
+      holdSec: 0,
+      revsX: 0,
+      revsScale: 0,
+      reversals: 0,
+      angularSweepDeg: 0,
+      pulseCount: 0,
+      sawPauseAfterFirstPulse: false,
+      scaleSpan: 0,
     };
   }
 
-  if (present.length < 6) {
-    return {
-      valid: false,
-      score: 0.05,
-      peakOffsetMs: 0,
-      cue: 'Hand not clearly visible — center your palm in frame',
-      metrics: { ...emptyMetrics, activeHandRatio, maxHandScale },
-    };
-  }
-
-  // Build instantaneous velocities & locate peak motion timestamp
   const vxs: number[] = [];
-  const vys: number[] = [];
   const vScales: number[] = [];
   let peakSpeed = -1;
   let peakTs = present[Math.floor(present.length / 2)]!.tsMs;
@@ -187,7 +286,6 @@ export function evaluateRep(target: StudioTargetKey, frames: LandmarkFrame[]): R
     const vy = (present[i]!.m.palmY - present[i - 1]!.m.palmY) / dt;
     const vs = (present[i]!.m.handScale - present[i - 1]!.m.handScale) / dt;
     vxs.push(vx);
-    vys.push(vy);
     vScales.push(vs);
     const spd = Math.hypot(vx, vy) + Math.abs(vs) * 2.2;
     if (spd > peakSpeed) {
@@ -215,7 +313,6 @@ export function evaluateRep(target: StudioTargetKey, frames: LandmarkFrame[]): R
   const revsScale = countSignReversals(vScales, 0.08);
   const reversals = Math.max(revsX, revsScale);
 
-  // Angular sweep around centroid for `orbit`
   let angularSweepRad = 0;
   let prevAng: number | null = null;
   for (const p of present) {
@@ -232,15 +329,16 @@ export function evaluateRep(target: StudioTargetKey, frames: LandmarkFrame[]): R
   }
   const angularSweepDeg = (angularSweepRad * 180) / Math.PI;
 
-  // Forward pulse counter for `double_tap`
   const sMin = Math.min(...scales);
   const sMax = Math.max(...scales);
-  const pulseThresh = sMin + 0.45 * Math.max(0.02, sMax - sMin);
+  const scaleSpan = sMax - sMin;
+  const pulseThresh = sMin + 0.45 * Math.max(0.02, scaleSpan);
   let pulseCount = 0;
   let inPulse = false;
+  let sawPauseAfterFirstPulse = false;
   let lastPulseEndMs = -1e9;
   for (const p of present) {
-    const hi = sMax - sMin >= 0.035 && p.m.handScale >= pulseThresh;
+    const hi = scaleSpan >= 0.035 && p.m.handScale >= pulseThresh;
     if (hi && !inPulse) {
       if (p.tsMs - lastPulseEndMs >= 120) {
         pulseCount += 1;
@@ -249,55 +347,463 @@ export function evaluateRep(target: StudioTargetKey, frames: LandmarkFrame[]): R
     } else if (!hi && inPulse) {
       inPulse = false;
       lastPulseEndMs = p.tsMs;
+      if (pulseCount === 1) sawPauseAfterFirstPulse = true;
     }
   }
 
-  const metrics = {
+  return {
+    endTs,
     activeHandRatio,
-    reversals,
+    maxHandScale,
+    presentCount: present.length,
+    lastZone,
+    firstScale: first.handScale,
+    firstPalmX: first.palmX,
+    peakOffsetMs,
     deltaX,
+    spanX,
     deltaScale,
     drift,
+    holdSec,
+    revsX,
+    revsScale,
+    reversals,
     angularSweepDeg,
     pulseCount,
-    holdSec,
-    maxHandScale,
+    sawPauseAfterFirstPulse,
+    scaleSpan,
+  };
+}
+
+export function evaluateLiveProgress(
+  targetGesture: StudioTargetKey,
+  frames: LandmarkFrame[],
+): LiveProgress {
+  const spec = getGestureGuideSpec(targetGesture);
+  const baseChecklist = (state: ChecklistState = 'pending'): ChecklistItem[] =>
+    spec.checklistLabels.map((label) => ({ label, state }));
+
+  if (frames.length === 0) {
+    if (targetGesture === 'idle' || targetGesture === 'hard_negative') {
+      return {
+        zone: 'none',
+        progress: 0,
+        checklist: baseChecklist('ok'),
+        liveCue: 'Keep hands clear of frame',
+        flagSeverity: 'neutral',
+      };
+    }
+    return {
+      zone: 'none',
+      progress: 0,
+      checklist: baseChecklist('pending'),
+      liveCue:
+        targetGesture === 'pull'
+          ? 'Start close to screen, then pull back'
+          : 'Raise palm into sweet-spot box',
+      flagSeverity: 'neutral',
+    };
+  }
+
+  const k = extractKinematics(frames);
+  if (targetGesture === 'idle' || targetGesture === 'hard_negative') {
+    const handSeen = k.lastZone !== 'none' || k.activeHandRatio >= 0.15;
+    if (handSeen) {
+      return {
+        zone: k.lastZone,
+        progress: 0,
+        checklist: [{ label: spec.checklistLabels[0]!, state: 'fail' }],
+        liveCue: 'Keep hands clear of frame',
+        flagSeverity: 'fail',
+      };
+    }
+    return {
+      zone: 'none',
+      progress: clamp01(frames.length / 24),
+      checklist: [{ label: spec.checklistLabels[0]!, state: 'ok' }],
+      liveCue: 'Frame clear — stay still',
+      flagSeverity: 'ok',
+    };
+  }
+
+  if (k.presentCount === 0) {
+    return {
+      zone: 'none',
+      progress: 0,
+      checklist: baseChecklist('pending'),
+      liveCue: 'Raise palm into sweet-spot box',
+      flagSeverity: 'neutral',
+    };
+  }
+
+  const zone = k.lastZone;
+  const allowCloseStart = targetGesture === 'pull';
+  const outOfZone =
+    zone === 'too_far' || (zone === 'too_close' && !allowCloseStart);
+
+  if (targetGesture === 'wave') {
+    const swingRatio = clamp01(k.revsX / 2);
+    const travelRatio = clamp01(k.spanX / 0.16);
+    const progress = clamp01(0.6 * swingRatio + 0.4 * travelRatio);
+    const zoneState: ChecklistState = outOfZone ? 'warn' : 'ok';
+    const swingState: ChecklistState = k.revsX >= 2 ? 'ok' : k.revsX >= 1 ? 'pending' : 'pending';
+    const travelState: ChecklistState = k.spanX >= 0.16 ? 'ok' : 'pending';
+    let liveCue = 'Wave briskly side-to-side';
+    let sev: FlagSeverity = 'neutral';
+    if (outOfZone) {
+      liveCue = zone === 'too_close' ? 'Step back slightly into box' : 'Move closer into box';
+      sev = 'warn';
+    } else if (k.revsX >= 2 && k.spanX >= 0.16) {
+      liveCue = 'Great wave — finish cleanly ✓';
+      sev = 'ok';
+    } else if (k.revsX === 1) {
+      liveCue = 'Swing 1/2 done — reverse back';
+      sev = 'ok';
+    } else if (k.spanX > 0.08) {
+      liveCue = 'Swing wider across the box';
+    }
+    return {
+      zone,
+      progress,
+      checklist: [
+        { label: spec.checklistLabels[0]!, state: zoneState },
+        { label: spec.checklistLabels[1]!, state: swingState },
+        { label: spec.checklistLabels[2]!, state: travelState },
+      ],
+      liveCue,
+      flagSeverity: sev,
+    };
+  }
+
+  if (targetGesture === 'push') {
+    const fwd = clamp01(k.deltaScale / 0.055);
+    const straight = k.revsScale <= 1;
+    const wrongDir = k.deltaScale < -0.025;
+    let liveCue = 'Push palm toward screen';
+    let sev: FlagSeverity = outOfZone ? 'warn' : 'neutral';
+    if (wrongDir) {
+      liveCue = 'Push forward — not back';
+      sev = 'fail';
+    } else if (outOfZone) {
+      liveCue = zone === 'too_close' ? 'Step back slightly into box' : 'Move closer into box';
+    } else if (fwd >= 1 && straight) {
+      liveCue = 'Clean push reached — stop steady ✓';
+      sev = 'ok';
+    } else if (fwd >= 0.45) {
+      liveCue = `Keep pushing forward (${Math.round(fwd * 100)}%)`;
+      sev = 'ok';
+    }
+    return {
+      zone,
+      progress: wrongDir ? 0 : fwd,
+      checklist: [
+        { label: spec.checklistLabels[0]!, state: outOfZone ? 'warn' : 'ok' },
+        { label: spec.checklistLabels[1]!, state: wrongDir ? 'fail' : fwd >= 1 ? 'ok' : 'pending' },
+        { label: spec.checklistLabels[2]!, state: straight ? (fwd >= 0.5 ? 'ok' : 'pending') : 'warn' },
+      ],
+      liveCue,
+      flagSeverity: sev,
+    };
+  }
+
+  if (targetGesture === 'pull') {
+    const startedClose = k.firstScale >= 0.18;
+    const back = clamp01(-k.deltaScale / 0.055);
+    const clean = k.revsScale <= 1;
+    const wrongDir = k.deltaScale > 0.025;
+    let liveCue = startedClose ? 'Pull briskly back' : 'Start slightly closer, then pull back';
+    let sev: FlagSeverity = !startedClose ? 'warn' : 'neutral';
+    if (wrongDir) {
+      liveCue = 'Pull back — not toward screen';
+      sev = 'fail';
+    } else if (back >= 1 && clean) {
+      liveCue = 'Clean pull reached — stop steady ✓';
+      sev = 'ok';
+    } else if (back >= 0.45) {
+      liveCue = `Keep pulling back (${Math.round(back * 100)}%)`;
+      sev = 'ok';
+    }
+    return {
+      zone,
+      progress: wrongDir ? 0 : back,
+      checklist: [
+        { label: spec.checklistLabels[0]!, state: startedClose ? 'ok' : 'warn' },
+        { label: spec.checklistLabels[1]!, state: wrongDir ? 'fail' : back >= 1 ? 'ok' : 'pending' },
+        { label: spec.checklistLabels[2]!, state: clean ? (back >= 0.5 ? 'ok' : 'pending') : 'warn' },
+      ],
+      liveCue,
+      flagSeverity: sev,
+    };
+  }
+
+  if (targetGesture === 'hold') {
+    const holdRatio = clamp01(k.holdSec / 0.85);
+    const steady = k.drift <= 0.055;
+    let liveCue = `Hold steady (${Math.min(0.9, k.holdSec).toFixed(1)}/0.9 s)`;
+    let sev: FlagSeverity = 'neutral';
+    if (outOfZone) {
+      liveCue = zone === 'too_close' ? 'Step back slightly into box' : 'Move closer into box';
+      sev = 'warn';
+    } else if (!steady) {
+      liveCue = 'Hold steadier — reduce hand drift';
+      sev = 'warn';
+    } else if (holdRatio >= 1) {
+      liveCue = 'Steady hold complete ✓';
+      sev = 'ok';
+    } else {
+      sev = 'ok';
+    }
+    return {
+      zone,
+      progress: holdRatio,
+      checklist: [
+        { label: spec.checklistLabels[0]!, state: outOfZone ? 'warn' : 'ok' },
+        { label: spec.checklistLabels[1]!, state: !steady ? 'warn' : holdRatio >= 1 ? 'ok' : 'pending' },
+      ],
+      liveCue,
+      flagSeverity: sev,
+    };
+  }
+
+  if (targetGesture === 'double_tap') {
+    const jab1 = k.pulseCount >= 1;
+    const pauseOk = k.sawPauseAfterFirstPulse || k.pulseCount >= 2;
+    const jab2 = k.pulseCount >= 2;
+    const progress = clamp01(k.pulseCount / 2);
+    let liveCue = 'Jab 1 forward toward screen';
+    let sev: FlagSeverity = outOfZone ? 'warn' : 'neutral';
+    if (outOfZone) {
+      liveCue = zone === 'too_close' ? 'Step back slightly into box' : 'Move closer into box';
+    } else if (jab2) {
+      liveCue = 'Double tap complete ✓';
+      sev = 'ok';
+    } else if (jab1 && pauseOk) {
+      liveCue = 'Now perform Jab 2';
+      sev = 'ok';
+    } else if (jab1) {
+      liveCue = 'Pause briefly then jab again';
+      sev = 'ok';
+    }
+    return {
+      zone,
+      progress,
+      checklist: [
+        { label: spec.checklistLabels[0]!, state: jab1 ? 'ok' : 'pending' },
+        { label: spec.checklistLabels[1]!, state: pauseOk ? 'ok' : 'pending' },
+        { label: spec.checklistLabels[2]!, state: jab2 ? 'ok' : 'pending' },
+      ],
+      liveCue,
+      flagSeverity: sev,
+    };
+  }
+
+  if (targetGesture === 'orbit') {
+    const sweepRatio = clamp01(k.angularSweepDeg / 220);
+    const bigEnough = k.drift >= 0.055;
+    let liveCue = `Circle ${Math.min(220, Math.round(k.angularSweepDeg))}/220°`;
+    let sev: FlagSeverity = outOfZone ? 'warn' : 'neutral';
+    if (outOfZone) {
+      liveCue = zone === 'too_close' ? 'Step back slightly into box' : 'Move closer into box';
+    } else if (sweepRatio >= 1 && bigEnough) {
+      liveCue = 'Smooth orbit complete ✓';
+      sev = 'ok';
+    } else if (k.angularSweepDeg >= 60 && !bigEnough) {
+      liveCue = 'Draw a wider circle in front of screen';
+      sev = 'warn';
+    } else if (k.angularSweepDeg >= 45) {
+      sev = 'ok';
+    }
+    return {
+      zone,
+      progress: sweepRatio,
+      checklist: [
+        { label: spec.checklistLabels[0]!, state: outOfZone ? 'warn' : 'ok' },
+        { label: spec.checklistLabels[1]!, state: sweepRatio >= 1 && bigEnough ? 'ok' : 'pending' },
+      ],
+      liveCue,
+      flagSeverity: sev,
+    };
+  }
+
+  // swipe
+  const startedEdge = k.firstPalmX <= 0.42 || k.firstPalmX >= 0.58;
+  const passRatio = clamp01(Math.abs(k.deltaX) / 0.30);
+  const straight = k.revsX <= 1;
+  let liveCue = startedEdge ? 'Sweep straight across frame' : 'Start near left or right edge';
+  let sev: FlagSeverity = !startedEdge && k.presentCount < 4 ? 'warn' : 'neutral';
+  if (outOfZone) {
+    liveCue = zone === 'too_close' ? 'Step back slightly into box' : 'Move closer into box';
+    sev = 'warn';
+  } else if (!straight) {
+    liveCue = 'One straight pass — avoid waving back';
+    sev = 'warn';
+  } else if (passRatio >= 1) {
+    liveCue = 'Clean swipe complete ✓';
+    sev = 'ok';
+  } else if (passRatio >= 0.4) {
+    liveCue = `Keep sweeping (${Math.round(passRatio * 100)}%)`;
+    sev = 'ok';
+  }
+  return {
+    zone,
+    progress: passRatio,
+    checklist: [
+      { label: spec.checklistLabels[0]!, state: startedEdge ? 'ok' : 'warn' },
+      { label: spec.checklistLabels[1]!, state: passRatio >= 1 && straight ? 'ok' : !straight ? 'warn' : 'pending' },
+    ],
+    liveCue,
+    flagSeverity: sev,
+  };
+}
+
+export function evaluateRep(target: StudioTargetKey, frames: LandmarkFrame[]): RepEvaluation {
+  const emptyMetrics = {
+    activeHandRatio: 0,
+    reversals: 0,
+    deltaX: 0,
+    deltaScale: 0,
+    drift: 0,
+    angularSweepDeg: 0,
+    pulseCount: 0,
+    holdSec: 0,
+    maxHandScale: 0,
+  };
+
+  if (frames.length === 0) {
+    const isClear = target === 'idle' || target === 'hard_negative';
+    return {
+      valid: isClear,
+      score: isClear ? 1.0 : 0.0,
+      peakOffsetMs: 0,
+      cue: STUDIO_TARGET_CUES[target],
+      failCode: isClear ? '' : 'hand_missing',
+      metrics: emptyMetrics,
+    };
+  }
+
+  const k = extractKinematics(frames);
+
+  if (target === 'idle' || target === 'hard_negative') {
+    const valid = k.activeHandRatio < 0.15;
+    return {
+      valid,
+      score: valid ? clamp01(1 - k.activeHandRatio * 2) : 0.1,
+      peakOffsetMs: 0,
+      cue: valid ? 'Clean idle / hard-negative capture' : STUDIO_TARGET_CUES[target],
+      failCode: valid ? '' : 'hand_in_frame',
+      metrics: { ...emptyMetrics, activeHandRatio: k.activeHandRatio, maxHandScale: k.maxHandScale },
+    };
+  }
+
+  if (k.presentCount < 6) {
+    return {
+      valid: false,
+      score: 0.05,
+      peakOffsetMs: 0,
+      cue: 'Hand not clearly visible — center your palm in frame',
+      failCode: 'hand_missing',
+      metrics: { ...emptyMetrics, activeHandRatio: k.activeHandRatio, maxHandScale: k.maxHandScale },
+    };
+  }
+
+  const metrics = {
+    activeHandRatio: k.activeHandRatio,
+    reversals: k.reversals,
+    deltaX: k.deltaX,
+    deltaScale: k.deltaScale,
+    drift: k.drift,
+    angularSweepDeg: k.angularSweepDeg,
+    pulseCount: k.pulseCount,
+    holdSec: k.holdSec,
+    maxHandScale: k.maxHandScale,
   };
 
   let valid = false;
   let score = 0.2;
   let cue = STUDIO_TARGET_CUES[target];
+  let failCode = 'invalid_form';
 
   if (target === 'wave') {
-    valid = revsX >= 2 && spanX >= 0.16;
-    score = valid ? clamp01(0.55 + 0.12 * revsX + 0.6 * spanX) : 0.22;
-    if (valid) cue = 'Clean wave verified';
+    valid = k.revsX >= 2 && k.spanX >= 0.16;
+    score = valid ? clamp01(0.55 + 0.12 * k.revsX + 0.6 * k.spanX) : 0.22;
+    if (valid) {
+      cue = 'Clean wave verified';
+      failCode = '';
+    } else if (k.revsX < 2) {
+      cue = `Only ${k.revsX} swing${k.revsX === 1 ? '' : 's'} — wave 2+ times side-to-side`;
+      failCode = 'too_few_swings';
+    } else {
+      cue = 'Wave wider across the sweet spot';
+      failCode = 'small_travel';
+    }
   } else if (target === 'push') {
-    valid = deltaScale >= 0.055 && revsScale <= 1;
-    score = valid ? clamp01(0.55 + deltaScale * 2.5) : 0.2;
-    if (valid) cue = 'Clean push verified';
+    valid = k.deltaScale >= 0.055 && k.revsScale <= 1;
+    score = valid ? clamp01(0.55 + k.deltaScale * 2.5) : 0.2;
+    if (valid) {
+      cue = 'Clean push verified';
+      failCode = '';
+    } else {
+      cue = k.deltaScale < 0 ? 'Push toward screen, not away' : 'Push further forward cleanly';
+      failCode = 'wrong_direction';
+    }
   } else if (target === 'pull') {
-    valid = deltaScale <= -0.055 && revsScale <= 1;
-    score = valid ? clamp01(0.55 + Math.abs(deltaScale) * 2.5) : 0.2;
-    if (valid) cue = 'Clean pull verified';
+    valid = k.deltaScale <= -0.055 && k.revsScale <= 1;
+    score = valid ? clamp01(0.55 + Math.abs(k.deltaScale) * 2.5) : 0.2;
+    if (valid) {
+      cue = 'Clean pull verified';
+      failCode = '';
+    } else {
+      cue = k.deltaScale > 0 ? 'Pull away from screen, not closer' : 'Start closer and pull further back';
+      failCode = 'wrong_direction';
+    }
   } else if (target === 'hold') {
-    const inZone = maxHandScale >= SWEET_SPOT_MIN_SCALE && maxHandScale <= SWEET_SPOT_MAX_SCALE + 0.04;
-    valid = holdSec >= 0.85 && drift <= 0.055 && inZone;
-    score = valid ? clamp01(0.95 - drift * 6) : 0.25;
-    if (valid) cue = 'Steady hold verified';
+    const inZone = k.maxHandScale >= SWEET_SPOT_MIN_SCALE && k.maxHandScale <= SWEET_SPOT_MAX_SCALE + 0.04;
+    valid = k.holdSec >= 0.85 && k.drift <= 0.055 && inZone;
+    score = valid ? clamp01(0.95 - k.drift * 6) : 0.25;
+    if (valid) {
+      cue = 'Steady hold verified';
+      failCode = '';
+    } else if (!inZone) {
+      cue = 'Hold palm inside sweet-spot distance box';
+      failCode = 'out_of_zone';
+    } else if (k.holdSec < 0.85) {
+      cue = `Hold longer (${k.holdSec.toFixed(1)}s / 0.9s)`;
+      failCode = 'too_short_hold';
+    } else {
+      cue = 'Keep palm steadier (less drift)';
+      failCode = 'hold_drift';
+    }
   } else if (target === 'double_tap') {
-    valid = pulseCount >= 2 && (sMax - sMin) >= 0.035;
-    score = valid ? clamp01(0.65 + (sMax - sMin) * 2.5) : 0.22;
-    if (valid) cue = 'Double tap verified';
+    valid = k.pulseCount >= 2 && k.scaleSpan >= 0.035;
+    score = valid ? clamp01(0.65 + k.scaleSpan * 2.5) : 0.22;
+    if (valid) {
+      cue = 'Double tap verified';
+      failCode = '';
+    } else {
+      cue = k.pulseCount === 1 ? 'Add second jab after brief pause' : 'Perform two crisp forward jabs';
+      failCode = 'missing_second_jab';
+    }
   } else if (target === 'orbit') {
-    valid = angularSweepDeg >= 220 && drift >= 0.055;
-    score = valid ? clamp01(0.5 + (angularSweepDeg / 540) * 0.5) : 0.2;
-    if (valid) cue = 'Smooth orbit verified';
+    valid = k.angularSweepDeg >= 220 && k.drift >= 0.055;
+    score = valid ? clamp01(0.5 + (k.angularSweepDeg / 540) * 0.5) : 0.2;
+    if (valid) {
+      cue = 'Smooth orbit verified';
+      failCode = '';
+    } else {
+      cue = 'Trace a wider smooth circle (>= 220°)';
+      failCode = 'small_orbit';
+    }
   } else if (target === 'swipe') {
-    valid = Math.abs(deltaX) >= 0.30 && revsX <= 1;
-    score = valid ? clamp01(0.55 + Math.abs(deltaX) * 0.7) : 0.2;
-    if (valid) cue = 'Clean swipe verified';
+    valid = Math.abs(k.deltaX) >= 0.30 && k.revsX <= 1;
+    score = valid ? clamp01(0.55 + Math.abs(k.deltaX) * 0.7) : 0.2;
+    if (valid) {
+      cue = 'Clean swipe verified';
+      failCode = '';
+    } else {
+      cue = k.revsX > 1 ? 'Use one straight pass — no reversal' : 'Swipe further across frame';
+      failCode = 'incomplete_swipe';
+    }
   }
 
-  return { valid, score, peakOffsetMs, cue, metrics };
+  return { valid, score, peakOffsetMs: k.peakOffsetMs, cue, failCode, metrics };
 }
