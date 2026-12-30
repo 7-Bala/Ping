@@ -80,11 +80,27 @@ def _per_class_f1(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
 
 def load_real_phase6_arrays(
     data_dir: str | Path,
+    engine_version: str | None = None,
+    room_filter: str | None = None,
 ) -> tuple[pd.DataFrame, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Loads real `.npz` clips into aligned Doppler-first `(5, 40, 32)` tensors + `(12, 40)` trajectories."""
     root = Path(data_dir)
     manifest = pd.read_csv(root / "manifest.csv")
     manifest = manifest[manifest["label"].isin(PING_GESTURES)].reset_index(drop=True)
+    if engine_version and engine_version != "all":
+        if "engine_version" in manifest.columns:
+            eng_col = manifest["engine_version"].fillna("phase5_legacy").astype(str)
+            filtered = manifest[eng_col == engine_version].reset_index(drop=True)
+            if len(filtered) > 0:
+                manifest = filtered
+    if room_filter:
+        allowed = {r.strip() for r in room_filter.split(",") if r.strip()}
+        if allowed:
+            manifest = manifest[manifest["room"].astype(str).isin(allowed)].reset_index(drop=True)
+    if len(manifest) == 0:
+        raise ValueError(
+            f"No clips found in {root} matching engine_version={engine_version!r}, room_filter={room_filter!r}"
+        )
 
     xs: list[np.ndarray] = []
     trajs: list[np.ndarray] = []
@@ -495,6 +511,54 @@ def _render_phase6_charts(
     plt.close(fig)
 
 
+def write_studio_readiness(
+    reports_dir: Path,
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    hn_mask: np.ndarray,
+    rooms: list[str],
+    engine_version: str | None,
+    loro_macro_f1: float | None = None,
+) -> dict[str, Any]:
+    """Exports `studio_readiness.json` consumed by the Phase 7 Training Studio scorecard."""
+    overall_f1 = float(f1_score(y_true, y_pred, average="macro", zero_division=0))
+    hn_fpr = _idle_fpr(y_true, y_pred, mask=hn_mask) if np.any(hn_mask) else _idle_fpr(y_true, y_pred)
+    pc_vals = f1_score(y_true, y_pred, labels=list(range(len(PING_GESTURES))), average=None, zero_division=0)
+    cm = confusion_matrix(y_true, y_pred, labels=list(range(len(PING_GESTURES))))
+
+    per_class: list[dict[str, Any]] = []
+    for ci, g in enumerate(PING_GESTURES):
+        f1_v = float(pc_vals[ci])
+        cnt = int(np.sum(y_true == ci))
+        status = "ready" if f1_v >= 0.85 else ("amber" if f1_v >= 0.70 else "needs_more")
+        row = cm[ci].copy()
+        row[ci] = 0
+        top_conf = "none"
+        if int(row.max()) > 0:
+            top_conf = PING_GESTURES[int(np.argmax(row))]
+        per_class.append({
+            "gesture": g,
+            "f1": round(f1_v, 4),
+            "count": cnt,
+            "status": status,
+            "topConfusion": top_conf,
+        })
+
+    doc: dict[str, Any] = {
+        "overallMacroF1": round(overall_f1, 4),
+        "loroMacroF1": round(loro_macro_f1, 4) if loro_macro_f1 is not None else None,
+        "hardNegIdleFpr": round(hn_fpr, 2),
+        "clipCount": int(y_true.size),
+        "rooms": rooms,
+        "engineVersion": engine_version or "all",
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "perClass": per_class,
+    }
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    (reports_dir / "studio_readiness.json").write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    return doc
+
+
 def run_phase6(
     data_dir: str | Path = "ml/recordings",
     artifacts_dir: str | Path = "ml/artifacts",
@@ -505,6 +569,8 @@ def run_phase6(
     ft_epochs: int = 28,
     device_pref: str = "auto",
     seed: int = 42,
+    engine_version: str | None = None,
+    room_filter: str | None = None,
 ) -> dict[str, Any]:
     art = Path(artifacts_dir)
     rep = Path(reports_dir)
@@ -512,7 +578,9 @@ def run_phase6(
     rep.mkdir(parents=True, exist_ok=True)
     dev = select_device(device_pref)
 
-    manifest, x_all, tr12_all, tr6_all, y_all, abs_paths = load_real_phase6_arrays(data_dir)
+    manifest, x_all, tr12_all, tr6_all, y_all, abs_paths = load_real_phase6_arrays(
+        data_dir, engine_version=engine_version, room_filter=room_filter
+    )
     sublabels = manifest["sublabel"].astype(str).to_numpy() if "sublabel" in manifest.columns else manifest["label"].astype(str).to_numpy()
     hn_mask = sublabels == "hard_negative"
     rooms = sorted(manifest["room"].astype(str).unique().tolist())
@@ -764,8 +832,34 @@ def run_phase6(
     ])
     (rep / "ablation_table.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
+    # Optional multi-room LORO auto-detection when >= 2 rooms exist
+    loro_f1: float | None = None
+    if len(rooms) >= 2:
+        room_col = manifest["room"].astype(str).to_numpy()
+        loro_pred = np.zeros_like(y_all)
+        for rm in rooms:
+            te_mask = room_col == rm
+            tr_mask = ~te_mask
+            if not np.any(te_mask) or not np.any(tr_mask):
+                continue
+            r_m_tr, r_s_tr, r_c_tr, r_i_tr = _fit_rocket_linear(rock_raw_all[tr_mask], y_all[tr_mask])
+            lo_te = _score_rocket_linear(rock_raw_all[te_mask], r_m_tr, r_s_tr, r_c_tr, r_i_tr)
+            loro_pred[te_mask] = np.argmax(lo_te, axis=1)
+        loro_f1 = float(f1_score(y_all, loro_pred, average="macro", zero_division=0))
+
+    readiness = write_studio_readiness(
+        reports_dir=rep,
+        y_true=y_all,
+        y_pred=hybrid_oof,
+        hn_mask=hn_mask,
+        rooms=rooms,
+        engine_version=engine_version,
+        loro_macro_f1=loro_f1,
+    )
+
     _render_phase6_charts(results, y_all, hybrid_oof, lats_ms, rep, len(manifest), rooms[0])
     print("\n" + "\n".join(lines))
+    payload["studio_readiness"] = readiness
     return payload
 
 
@@ -780,6 +874,8 @@ def main() -> None:
     parser.add_argument("--ft-epochs", type=int, default=28)
     parser.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--engine-version", default=None)
+    parser.add_argument("--room-filter", default=None)
     args = parser.parse_args()
     run_phase6(
         data_dir=args.data_dir,
@@ -791,6 +887,8 @@ def main() -> None:
         ft_epochs=args.ft_epochs,
         device_pref=args.device,
         seed=args.seed,
+        engine_version=args.engine_version,
+        room_filter=args.room_filter,
     )
 
 

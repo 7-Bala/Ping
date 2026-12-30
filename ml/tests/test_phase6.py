@@ -58,3 +58,31 @@ def test_record_dataset_auto_pace_dry_run() -> None:
     assert proc.returncode == 0, f"stderr: {proc.stderr}"
     assert "wave" in proc.stdout and "double_tap" in proc.stdout
     assert "dry run" in proc.stdout.lower()
+
+
+def test_write_studio_readiness_schema(tmp_path) -> None:
+    import json
+    from ping_ml.phase6_eval import write_studio_readiness
+
+    y_true = np.array([0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7], dtype=np.int64)
+    y_pred = y_true.copy()
+    y_pred[2] = 0
+    hn_mask = np.zeros_like(y_true, dtype=bool)
+    hn_mask[1] = True
+
+    doc = write_studio_readiness(
+        reports_dir=tmp_path,
+        y_true=y_true,
+        y_pred=y_pred,
+        hn_mask=hn_mask,
+        rooms=["room_qa", "room_2"],
+        engine_version="phase6_100hz",
+        loro_macro_f1=0.84,
+    )
+    saved = json.loads((tmp_path / "studio_readiness.json").read_text(encoding="utf-8"))
+    assert saved["engineVersion"] == "phase6_100hz"
+    assert saved["loroMacroF1"] == 0.84
+    assert saved["clipCount"] == 16
+    assert len(saved["perClass"]) == 8
+    assert all(r["status"] in ("ready", "amber", "needs_more") for r in saved["perClass"])
+    assert doc["overallMacroF1"] > 0.80

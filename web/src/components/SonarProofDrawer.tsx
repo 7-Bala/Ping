@@ -527,6 +527,11 @@ export function SonarProofDrawer({
           </button>
         </div>
       )}
+      <div className="drawer-footer">
+        <a href="/?studio=1" className="flat-text-btn" style={{ textDecoration: 'none' }}>
+          Open Training Studio ↗
+        </a>
+      </div>
     </aside>
   );
 }

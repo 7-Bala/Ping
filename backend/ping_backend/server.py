@@ -11,6 +11,7 @@ from typing import AsyncIterator
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from .classifier import BaseGestureClassifier, DSPKinematicClassifier, KinematicSample
 from .config import CLASSIFIER_MODES, ENV_MODES, ClassifierMode, SonarConfig
@@ -19,6 +20,7 @@ from .respiration import RespirationEstimator
 from .schemas import PING_GESTURES, HealthResponse, PingTelemetry
 from .sonar_engine import SonarEngine
 from .spu_sensors import SPUSensorFusion
+from .studio import ENGINE_VERSION, RetrainRequest, SaveClipRequest, StudioManager
 from .tracker import HandAndPresenceTracker
 
 logger = logging.getLogger(__name__)
@@ -66,6 +68,38 @@ class PingPipelineRuntime:
         self._stop_event = asyncio.Event()
         self._latest_json: str | None = None
         self._last_frame_ts: float | None = None
+        self.studio = StudioManager(
+            recordings_dir=self.cfg.recordings_dir,
+            readiness_path=self.cfg.readiness_path,
+            ml_python_path=self.cfg.ml_python_path,
+            mock_audio=self.cfg.mock_audio,
+            on_retrain_complete=self.reload_artifacts,
+        )
+
+    def reload_artifacts(self) -> bool:
+        """Hot-reloads freshly exported `pingnet.onnx`, `hybrid_bundle.npz` & `prototypes.npz`."""
+        fresh = PingNetONNXClassifier(
+            model_path=self.cfg.model_path,
+            proto_path=self.cfg.proto_path,
+            hybrid_bundle_path=self.cfg.hybrid_bundle_path,
+            live_room_profile_path=self.cfg.live_room_profile_path,
+        )
+        if not fresh.available:
+            return False
+        self.onnx_classifier = fresh
+        if self._classifier_mode == "onnx":
+            self.classifier = fresh
+        logger.info("Hot-reloaded PingNetONNXClassifier artifacts cleanly.")
+        return True
+
+    def sync_medoids_to_room_lock(self) -> dict[str, object]:
+        """Copies freshly trained DTW medoids from hybrid_bundle into live_room_profile."""
+        if self.onnx_classifier is None or not self.onnx_classifier.available:
+            return {"synced": False, "error": "ONNX classifier unavailable"}
+        clf = self.onnx_classifier
+        clf.reset_adaptation()
+        clf.save_live_room_profile()
+        return {"synced": True, "roomProfileLoaded": clf.room_profile_loaded}
 
     @property
     def classifier_mode(self) -> ClassifierMode:
@@ -217,6 +251,15 @@ class PingPipelineRuntime:
                 chassisVeto=False,
                 roomProfileLoaded=bool(self.onnx_classifier and self.onnx_classifier.room_profile_loaded),
             )
+
+        # Feed 4.0 s Studio full-fidelity sonar ring buffer (< 0.1 ms overhead)
+        self.studio.push_frame(
+            frame=frame,
+            room_mu=self.engine.room_mu,
+            room_sigma=self.engine.room_sigma,
+            doppler_l_mu=self.engine.doppler_l_mu,
+            doppler_r_mu=self.engine.doppler_r_mu,
+        )
 
         # Keep ONNX rolling 40-frame window warm in all modes for zero-downtime live switching
         if self.onnx_classifier is not None and self.onnx_classifier.available:
@@ -409,6 +452,8 @@ def create_app(
         allow_origins=[
             "http://localhost:5173",
             "http://127.0.0.1:5173",
+            "http://localhost:5174",
+            "http://127.0.0.1:5174",
         ],
         allow_credentials=True,
         allow_methods=["*"],
@@ -444,6 +489,36 @@ def create_app(
             leftFreqs=list(config.f_left_tones),
             rightFreqs=list(config.f_right_tones),
         )
+
+    @app.post("/api/studio/save-clip")
+    async def studio_save_clip(req: SaveClipRequest) -> JSONResponse:
+        code, payload = runtime.studio.save_clip(req)
+        return JSONResponse(status_code=code, content=payload)
+
+    @app.delete("/api/studio/last-clip")
+    async def studio_delete_last_clip(room: str | None = None) -> JSONResponse:
+        code, payload = runtime.studio.delete_last_clip(room=room)
+        return JSONResponse(status_code=code, content=payload)
+
+    @app.get("/api/studio/dataset-stats")
+    async def studio_dataset_stats(
+        room: str | None = None,
+        engine: str = ENGINE_VERSION,
+    ) -> dict[str, object]:
+        return runtime.studio.get_dataset_stats(room=room, engine=engine)
+
+    @app.post("/api/studio/retrain")
+    async def studio_retrain(req: RetrainRequest) -> JSONResponse:
+        code, payload = runtime.studio.start_retrain(req)
+        return JSONResponse(status_code=code, content=payload)
+
+    @app.get("/api/studio/retrain-status")
+    async def studio_retrain_status() -> dict[str, object]:
+        return runtime.studio.get_retrain_status()
+
+    @app.post("/api/studio/sync-room-lock")
+    async def studio_sync_room_lock() -> dict[str, object]:
+        return runtime.sync_medoids_to_room_lock()
 
     @app.websocket("/ws/ping")
     async def ws_ping(websocket: WebSocket) -> None:

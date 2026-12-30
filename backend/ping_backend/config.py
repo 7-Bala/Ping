@@ -22,6 +22,9 @@ DEFAULT_MODEL_PATH = str(_REPO_ROOT / "ml" / "artifacts" / "pingnet.onnx")
 DEFAULT_PROTO_PATH = str(_REPO_ROOT / "ml" / "artifacts" / "prototypes.npz")
 DEFAULT_HYBRID_BUNDLE_PATH = str(_REPO_ROOT / "ml" / "artifacts" / "hybrid_bundle.npz")
 DEFAULT_LIVE_ROOM_PROFILE_PATH = str(_REPO_ROOT / "ml" / "artifacts" / "live_room_profile.npz")
+DEFAULT_RECORDINGS_DIR = str(_REPO_ROOT / "ml" / "recordings")
+DEFAULT_READINESS_PATH = str(_REPO_ROOT / "ml" / "reports" / "studio_readiness.json")
+DEFAULT_ML_PYTHON = str(_REPO_ROOT / "ml" / ".venv" / "bin" / "python")
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,6 +174,13 @@ class SonarConfig:
     proto_path: str = field(default_factory=lambda: DEFAULT_PROTO_PATH)
     hybrid_bundle_path: str = field(default_factory=lambda: DEFAULT_HYBRID_BUNDLE_PATH)
     live_room_profile_path: str = field(default_factory=lambda: DEFAULT_LIVE_ROOM_PROFILE_PATH)
+    recordings_dir: str = field(
+        default_factory=lambda: os.environ.get("PING_RECORDINGS_DIR", DEFAULT_RECORDINGS_DIR)
+    )
+    readiness_path: str = field(
+        default_factory=lambda: os.environ.get("PING_READINESS_PATH", DEFAULT_READINESS_PATH)
+    )
+    ml_python_path: str = field(default_factory=lambda: DEFAULT_ML_PYTHON)
     enable_spu: bool = True
 
     def __post_init__(self) -> None:
