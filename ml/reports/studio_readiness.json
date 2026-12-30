@@ -1,0 +1,80 @@
+{
+  "overallMacroF1": 0.7678,
+  "loroMacroF1": null,
+  "hardNegIdleFpr": 35.0,
+  "clipCount": 110,
+  "rooms": [
+    "room_viva"
+  ],
+  "engineVersion": "phase6_100hz",
+  "timestamp": "2026-12-30T16:29:08Z",
+  "envTierCounts": {
+    "quiet": 110,
+    "balanced": 0,
+    "loud": 0
+  },
+  "userCounts": {
+    "bala": 110
+  },
+  "perTierIdleFpr": {
+    "quiet": 22.5
+  },
+  "perClass": [
+    {
+      "gesture": "idle",
+      "f1": 0.8267,
+      "count": 40,
+      "status": "amber",
+      "topConfusion": "hold"
+    },
+    {
+      "gesture": "wave",
+      "f1": 0.7273,
+      "count": 10,
+      "status": "amber",
+      "topConfusion": "orbit"
+    },
+    {
+      "gesture": "push",
+      "f1": 0.8571,
+      "count": 10,
+      "status": "ready",
+      "topConfusion": "swipe"
+    },
+    {
+      "gesture": "pull",
+      "f1": 0.8421,
+      "count": 10,
+      "status": "amber",
+      "topConfusion": "idle"
+    },
+    {
+      "gesture": "hold",
+      "f1": 0.5714,
+      "count": 10,
+      "status": "needs_more",
+      "topConfusion": "idle"
+    },
+    {
+      "gesture": "double_tap",
+      "f1": 0.9,
+      "count": 10,
+      "status": "ready",
+      "topConfusion": "push"
+    },
+    {
+      "gesture": "orbit",
+      "f1": 0.6,
+      "count": 10,
+      "status": "needs_more",
+      "topConfusion": "wave"
+    },
+    {
+      "gesture": "swipe",
+      "f1": 0.8182,
+      "count": 10,
+      "status": "amber",
+      "topConfusion": "orbit"
+    }
+  ]
+}

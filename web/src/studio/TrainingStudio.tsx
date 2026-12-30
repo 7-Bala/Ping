@@ -451,6 +451,8 @@ export default function TrainingStudio() {
     }
   }, [apiBase, applyHydratedStats, room, user]);
 
+  const prevRetrainStatusRef = useRef<string>('idle');
+
   const refreshHealthAndStats = useCallback(async () => {
     const scopeKey = `${room}::${user}`;
     try {
@@ -465,12 +467,19 @@ export default function TrainingStudio() {
       if (!mountedRef.current) return;
       if (hRes.ok) setHealth((await hRes.json()) as HealthInfo);
       if (sRes.ok) applyHydratedStats((await sRes.json()) as DatasetStats, scopeKey);
-      if (rRes.ok) setRetrain((await rRes.json()) as RetrainStatus);
+      if (rRes.ok) {
+        const rs = (await rRes.json()) as RetrainStatus;
+        setRetrain(rs);
+        if (prevRetrainStatusRef.current === 'running' && rs.status === 'done') {
+          void fetchDatasetStats();
+        }
+        prevRetrainStatusRef.current = rs.status;
+      }
       if (nRes.ok) setRoomNoise((await nRes.json()) as RoomNoiseStatus);
     } catch {
       // Backend may be starting up
     }
-  }, [apiBase, applyHydratedStats, room, user]);
+  }, [apiBase, applyHydratedStats, fetchDatasetStats, room, user]);
 
   useEffect(() => {
     void refreshHealthAndStats();
@@ -1455,15 +1464,44 @@ export default function TrainingStudio() {
                     <div className="scorecard-kpi-val">{activeReadiness.clipCount}</div>
                   </div>
                 </div>
-                {perTierFprEntries.length > 0 && (
-                  <div className="studio-meta-chips">
-                    {perTierFprEntries.map(([t, fpr]) => (
-                      <span key={`fpr-${t}`} className="studio-meta-chip">
-                        {formatTierName(t)} FPR: {fpr.toFixed(1)}%
+                <div className="scorecard-chips" aria-label="Per-gesture readiness breakdown">
+                  {activeReadiness.perClass.map((row) => {
+                    const confTag =
+                      row.f1 < 0.85 && row.topConfusion && row.topConfusion !== 'none'
+                        ? ` → ${formatClipLabel(row.topConfusion)}`
+                        : '';
+                    return (
+                      <span
+                        key={row.gesture}
+                        className={`scorecard-chip is-${row.status}`}
+                        title={`${formatClipLabel(row.gesture)}: ${(row.f1 * 100).toFixed(1)}% (${row.count} clips)${confTag}`}
+                      >
+                        {formatClipLabel(row.gesture)} {Math.round(row.f1 * 100)}%{confTag}
                       </span>
-                    ))}
-                  </div>
-                )}
+                    );
+                  })}
+                </div>
+                <div className="studio-controls-row">
+                  <button
+                    type="button"
+                    className="studio-btn"
+                    onClick={() => {
+                      setSessionMode('weak');
+                      setSessionRunning(true);
+                    }}
+                    disabled={
+                      sessionRunning ||
+                      activeReadiness.perClass.every((r) => r.f1 >= 0.85)
+                    }
+                  >
+                    Top Up Weak (&lt;85%)
+                  </button>
+                  {perTierFprEntries.map(([t, fpr]) => (
+                    <span key={`fpr-${t}`} className="studio-meta-chip">
+                      {formatTierName(t)} FPR: {fpr.toFixed(1)}%
+                    </span>
+                  ))}
+                </div>
               </>
             ) : (
               <div className="studio-muted">

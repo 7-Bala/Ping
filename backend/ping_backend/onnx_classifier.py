@@ -24,7 +24,7 @@ from .classifier import (
     _softmax,
 )
 from .config import ENVIRONMENT_PROFILES, EnvironmentProfile
-from .features import WINDOW_FRAMES, build_5ch_tensor
+from .features import WINDOW_FRAMES, build_5ch_tensor, center_burst_on_peak
 from .rocket_dtw import (
     DTWTemplateBank,
     MiniROCKETExtractor,
@@ -32,6 +32,7 @@ from .rocket_dtw import (
     extract_6ch_dtw_trajectory,
     extract_12ch_trajectory,
     extract_room_signature,
+    extract_v2_physics_features,
 )
 from .schemas import PING_GESTURES, PingGesture
 from .sonar_engine import SonarFrame
@@ -98,17 +99,27 @@ class PingNetONNXClassifier(BaseGestureClassifier):
         self._ridge_intercept: np.ndarray | None = None
         self._has_bundle = False
 
-        # Phase 6 MiniROCKET + DTW hybrid components
+        # Phase 6 / 8 MiniROCKET + DTW + v2 Physics + Stage-1 Active gate hybrid components
         self._rocket = MiniROCKETExtractor()
         self._rocket_mean: np.ndarray | None = None
         self._rocket_std: np.ndarray | None = None
         self._rocket_coef: np.ndarray | None = None
         self._rocket_intercept: np.ndarray | None = None
+        self._phys_mean: np.ndarray | None = None
+        self._phys_std: np.ndarray | None = None
+        self._phys_coef: np.ndarray | None = None
+        self._phys_intercept: np.ndarray | None = None
+        self._gate_mean: np.ndarray | None = None
+        self._gate_std: np.ndarray | None = None
+        self._gate_coef: np.ndarray | None = None
+        self._gate_intercept: float = 0.0
+        self._bundle_engine_version: str = "phase5_legacy"
         self._dtw_bank = DTWTemplateBank(band=4, temperature=0.45)
         self._hybrid_available: bool = False
-        # Fusion weights: [w_onnx, w_rocket, w_dtw, w_proto]
-        self._fusion_weights: tuple[float, float, float, float] = (0.30, 0.38, 0.14, 0.18)
+        # Fusion weights: [w_onnx, w_rocket, w_dtw, w_proto, w_phys]
+        self._fusion_weights: tuple[float, float, float, float, float] = (0.18, 0.24, 0.08, 0.10, 0.40)
         self._room_profile_loaded: bool = False
+        self._hold_phys_streak: int = 0
 
         # Rolling 40-frame buffers + calibration stats
         self._dop_l_buf: deque[np.ndarray] = deque(maxlen=WINDOW_FRAMES)
@@ -136,6 +147,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
         self._cal_idle_kins: list[np.ndarray] = []
         self._last_kin_72: np.ndarray | None = None
         self._last_shot_peak_ratio: float = 0.0
+        self._live_domain_shift: float = 0.0
         self._gate_status: str = "Ready"
         self._last_motion_active: bool = False
 
@@ -242,6 +254,8 @@ class PingNetONNXClassifier(BaseGestureClassifier):
                 if "rocket_seed" in hb.files:
                     r_seed = int(np.asarray(hb["rocket_seed"]).reshape(-1)[0])
                     self._rocket = MiniROCKETExtractor(seed=r_seed)
+                if "engine_version" in hb.files:
+                    self._bundle_engine_version = str(np.asarray(hb["engine_version"]).reshape(-1)[0])
                 if all(k in hb.files for k in ("rocket_mean", "rocket_std", "rocket_coef", "rocket_intercept")):
                     self._rocket_mean = np.asarray(hb["rocket_mean"], dtype=np.float32).reshape(-1)
                     self._rocket_std = np.maximum(
@@ -249,18 +263,40 @@ class PingNetONNXClassifier(BaseGestureClassifier):
                     )
                     self._rocket_coef = np.asarray(hb["rocket_coef"], dtype=np.float32)
                     self._rocket_intercept = np.asarray(hb["rocket_intercept"], dtype=np.float32).reshape(-1)
+                if all(k in hb.files for k in ("phys_mean", "phys_std", "phys_coef", "phys_intercept")):
+                    self._phys_mean = np.asarray(hb["phys_mean"], dtype=np.float32).reshape(-1)
+                    self._phys_std = np.maximum(
+                        np.asarray(hb["phys_std"], dtype=np.float32).reshape(-1), 1e-4
+                    )
+                    self._phys_coef = np.asarray(hb["phys_coef"], dtype=np.float32)
+                    self._phys_intercept = np.asarray(hb["phys_intercept"], dtype=np.float32).reshape(-1)
+                if all(k in hb.files for k in ("gate_mean", "gate_std", "gate_coef", "gate_intercept")):
+                    self._gate_mean = np.asarray(hb["gate_mean"], dtype=np.float32).reshape(-1)
+                    self._gate_std = np.maximum(
+                        np.asarray(hb["gate_std"], dtype=np.float32).reshape(-1), 1e-4
+                    )
+                    self._gate_coef = np.asarray(hb["gate_coef"], dtype=np.float32).reshape(-1)
+                    self._gate_intercept = float(np.asarray(hb["gate_intercept"]).reshape(-1)[0])
                 self._dtw_bank.load_arrays(hb, prefix="dtw", load_base=True, load_live=False)
                 if "fusion_weights" in hb.files:
                     fw = np.asarray(hb["fusion_weights"], dtype=np.float32).reshape(-1)
-                    if fw.size == 4:
-                        self._fusion_weights = (float(fw[0]), float(fw[1]), float(fw[2]), float(fw[3]))
+                    if fw.size == 5:
+                        self._fusion_weights = tuple(float(v) for v in fw)  # type: ignore[assignment]
+                    elif fw.size == 4:
+                        self._fusion_weights = (float(fw[0]), float(fw[1]), float(fw[2]), float(fw[3]), 0.0)
                 if "temperature" in hb.files:
                     self._temperature = max(0.35, min(10.0, float(np.asarray(hb["temperature"]).reshape(-1)[0])))
-                self._hybrid_available = self._rocket_coef is not None or self._dtw_bank.has_templates
+                self._hybrid_available = (
+                    self._rocket_coef is not None
+                    or self._phys_coef is not None
+                    or self._dtw_bank.has_templates
+                )
                 logger.info(
-                    "Loaded Phase 6 hybrid bundle (%s) | rocket=%s | dtw=%s | weights=%s",
+                    "Loaded Phase 6/8 hybrid bundle (%s) | eng=%s | rocket=%s | phys=%s | dtw=%s | weights=%s",
                     self.hybrid_bundle_path,
+                    self._bundle_engine_version,
                     self._rocket_coef is not None,
+                    self._phys_coef is not None,
                     self._dtw_bank.has_templates,
                     self._fusion_weights,
                 )
@@ -283,6 +319,10 @@ class PingNetONNXClassifier(BaseGestureClassifier):
     @property
     def room_profile_loaded(self) -> bool:
         return self._room_profile_loaded
+
+    @property
+    def bundle_engine_version(self) -> str:
+        return self._bundle_engine_version
 
     @property
     def burst_state(self) -> str:
@@ -340,6 +380,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             "adapted_counts": np.asarray(
                 [self._adapted_shots[g] for g in PING_GESTURES], dtype=np.int32
             ),
+            "domain_shift": np.asarray([self._live_domain_shift], dtype=np.float32),
         }
         if self._idle_kin_baseline is not None:
             payload["idle_kin_baseline"] = self._idle_kin_baseline.astype(np.float32)
@@ -370,6 +411,8 @@ class PingNetONNXClassifier(BaseGestureClassifier):
                 ac = np.asarray(data["adapted_counts"], dtype=np.int32).reshape(-1)
                 if ac.size == len(PING_GESTURES):
                     self._adapted_shots = {g: int(ac[i]) for i, g in enumerate(PING_GESTURES)}
+            if "domain_shift" in data.files:
+                self._live_domain_shift = float(np.asarray(data["domain_shift"]).reshape(-1)[0])
             if "idle_kin_baseline" in data.files:
                 ik = np.asarray(data["idle_kin_baseline"], dtype=np.float32).reshape(-1)
                 if ik.size in (18, 72, 168):
@@ -402,6 +445,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
         self._burst_state = "idle_watch"
         self._burst_quiet_since = None
         self._hold_since = None
+        self._hold_phys_streak = 0
         self._fused_probs = self._idle_vec()
         self._last_probs = _softmax({g: (3.8 if g == "idle" else 0.0) for g in PING_GESTURES})
 
@@ -438,6 +482,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
         self._cal_idle_embeddings.clear()
         self._cal_idle_kins.clear()
         self._last_shot_peak_ratio = 0.0
+        self._live_domain_shift = 0.0
         self._room_profile_loaded = False
         if self.live_room_profile_path is not None and self.live_room_profile_path.is_file():
             try:
@@ -488,15 +533,19 @@ class PingNetONNXClassifier(BaseGestureClassifier):
         dop_l, dop_r, z_fast, guard_arr = arrays
 
         t0 = time.perf_counter()
+        # Unified peak-centering framing matching offline training (`phase6_eval.py`) & `sync-room-lock`
+        dl_al, dr_al, zf_al, _ = center_burst_on_peak(
+            dop_l, dop_r, z_fast, self._doppler_l_mu, self._doppler_r_mu
+        )
         tensor = build_5ch_tensor(
-            doppler_l=dop_l,
-            doppler_r=dop_r,
-            complex_fast=z_fast,
+            doppler_l=dl_al,
+            doppler_r=dr_al,
+            complex_fast=zf_al,
             room_mu=self._room_mu,
             room_sigma=self._room_sigma,
             doppler_l_mu=self._doppler_l_mu,
             doppler_r_mu=self._doppler_r_mu,
-            align_motion=True,
+            align_motion=False,
         )
         batch = tensor[None, :, :, :].astype(np.float32, copy=False)
         outputs = self._session.run(self._output_names, {self._input_name: batch})  # type: ignore[attr-defined]
@@ -504,17 +553,17 @@ class PingNetONNXClassifier(BaseGestureClassifier):
         emb = _l2_normalize(np.asarray(outputs[1], dtype=np.float32).reshape(-1))
         depth_cm = float(np.clip(np.asarray(outputs[2], dtype=np.float32).reshape(-1)[0], 10.0, 90.0))
 
-        # MiniROCKET + DTW branch (runs in pure NumPy < 2 ms)
+        # MiniROCKET + DTW + v2 Physics branch (runs identically to `phase6_eval.py` in pure NumPy)
         traj_12 = extract_12ch_trajectory(
-            doppler_l=dop_l,
-            doppler_r=dop_r,
-            complex_fast=z_fast,
+            doppler_l=dl_al,
+            doppler_r=dr_al,
+            complex_fast=zf_al,
             room_mu=self._room_mu,
             room_sigma=self._room_sigma,
             doppler_l_mu=self._doppler_l_mu,
             doppler_r_mu=self._doppler_r_mu,
             guard_ratio=guard_arr,
-            align_motion=True,
+            align_motion=False,
         )
         traj_6 = extract_6ch_dtw_trajectory(traj_12)
         kin_sig = extract_room_signature(traj_12)
@@ -524,8 +573,12 @@ class PingNetONNXClassifier(BaseGestureClassifier):
         proto_logits = (emb @ self._prototypes.T) * self.proto_scale if self._has_bundle else scaled_onnx
 
         if self._hybrid_available:
-            w_o, w_r, w_d, w_p = self._fusion_weights
-            base_blended = w_o * scaled_onnx + w_p * proto_logits
+            w_o, w_r, w_d, w_p, w_ph = self._fusion_weights
+
+            def _unit_scale(z: np.ndarray) -> np.ndarray:
+                return (z / (float(np.std(z)) + 1e-6)).astype(np.float32)
+
+            base_blended = w_o * _unit_scale(scaled_onnx) + w_p * _unit_scale(proto_logits)
             if (
                 self._rocket_coef is not None
                 and self._rocket_intercept is not None
@@ -536,21 +589,52 @@ class PingNetONNXClassifier(BaseGestureClassifier):
                 if rf.size == self._rocket_mean.size:
                     rf_n = (rf - self._rocket_mean) / self._rocket_std
                     r_logits = (rf_n @ self._rocket_coef.T + self._rocket_intercept).astype(np.float32)
-                    base_blended = base_blended + w_r * r_logits
+                    base_blended = base_blended + w_r * _unit_scale(r_logits)
+
+            p_active_gate = 1.0
+            if (
+                w_ph > 0.0
+                and self._phys_coef is not None
+                and self._phys_intercept is not None
+                and self._phys_mean is not None
+                and self._phys_std is not None
+            ):
+                pv = extract_v2_physics_features(
+                    dl_al, dr_al, zf_al, self._doppler_l_mu, self._doppler_r_mu,
+                    guard_ratio=guard_arr, align_motion=False,
+                )
+                if pv.size == self._phys_mean.size:
+                    pv_n = (pv - self._phys_mean) / self._phys_std
+                    ph_logits = (pv_n @ self._phys_coef.T + self._phys_intercept).astype(np.float32)
+                    base_blended = base_blended + w_ph * _unit_scale(ph_logits)
+                if (
+                    self._gate_coef is not None
+                    and self._gate_mean is not None
+                    and self._gate_std is not None
+                    and pv.size == self._gate_mean.size
+                ):
+                    gv_n = (pv - self._gate_mean) / self._gate_std
+                    g_logit = float(np.dot(gv_n, self._gate_coef) + self._gate_intercept)
+                    g_logit = max(-18.0, min(18.0, g_logit))
+                    p_active_gate = 1.0 / (1.0 + float(np.exp(-g_logit)))
+
             if include_dtw and self._dtw_bank.has_templates:
                 d_logits = self._dtw_bank.predict_logits(traj_6)
-                base_blended = base_blended + w_d * d_logits
+                base_blended = base_blended + w_d * _unit_scale(d_logits)
             elif not include_dtw and self._dtw_bank.has_templates:
-                rem = max(1e-6, w_o + w_r + w_p)
+                rem = max(1e-6, w_o + w_r + w_p + w_ph)
                 base_blended = base_blended / rem
 
-            # Phase 6.5 ROOM-FIRST FUSION: when live Phase 6 shots exist in `live_room_profile.npz`,
-            # give the sharp room-local DTW + 72-d kinematic matcher dominant weight (up to 0.80)
-            # instead of letting mismatched Phase 5 PingNet embeddings dilute scores to ~0.36.
-            has_live_room = (
+            # Scale fused logits cleanly to calibrated probability sharpness
+            base_scaled = (base_blended * 2.4).astype(np.float32)
+
+            # Phase 8 balanced room-lock weighting:
+            # When the base bundle is already a trained `phase6_100hz` model, cap live room-lock
+            # fusion at 0.35 so 2-shot room profiles refine (never clobber!) the trained ensemble.
+            has_live_shots = (
                 self._dtw_bank.live_count > 0 or any(self._live_kin_templates.values())
             )
-            if has_live_room and include_dtw:
+            if has_live_shots and include_dtw:
                 room_logits, locked_n = compute_room_match_logits(
                     traj_6=traj_6,
                     kin_vec=kin_sig,
@@ -559,13 +643,27 @@ class PingNetONNXClassifier(BaseGestureClassifier):
                     idle_kin_baseline=self._idle_kin_baseline,
                     motion_active=self._last_motion_active,
                 )
-                room_w = min(0.90, 0.35 + 0.55 * (float(locked_n) / 7.0))
-                base_std = float(np.std(base_blended)) + 1e-6
-                base_scaled = (base_blended / base_std) * 1.4
+                if self._bundle_engine_version == "phase6_100hz" and self._live_domain_shift <= 2.2:
+                    room_w = min(0.35, 0.12 + 0.23 * (float(locked_n) / 7.0))
+                else:
+                    room_w = min(0.88, 0.35 + 0.53 * (float(locked_n) / 7.0))
                 blended = room_w * room_logits + (1.0 - room_w) * base_scaled
             else:
-                blended = base_blended
-            probs = _np_softmax(blended.astype(np.float32))
+                blended = base_scaled
+
+            # Stage-1 Active-vs-Idle/Hard-Neg gate boost (suppresses chatter/idle false flips)
+            if self._gate_coef is not None and not has_live_shots:
+                probs_raw = _np_softmax(blended.astype(np.float32))
+                act_sum = float(np.sum(probs_raw[1:]))
+                if act_sum > 1e-6:
+                    # Clean Stage-1 posterior: P(idle)=1-P(act), P(g|act)=P_raw(g)/act_sum
+                    probs = np.empty_like(probs_raw)
+                    probs[_IDLE_IDX] = 1.0 - p_active_gate
+                    probs[1:] = p_active_gate * (probs_raw[1:] / act_sum)
+                else:
+                    probs = probs_raw
+            else:
+                probs = _np_softmax(blended.astype(np.float32))
         else:
             if not self._has_bundle:
                 probs = _np_softmax(scaled_onnx)
@@ -730,6 +828,17 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             )
             traj6 = extract_6ch_dtw_trajectory(traj12)
             kin72 = extract_room_signature(traj12)
+            if self._phys_mean is not None and self._phys_std is not None:
+                pv = extract_v2_physics_features(
+                    dl_w, dr_w, zf_w, self._doppler_l_mu, self._doppler_r_mu,
+                    guard_ratio=gr_w, align_motion=(g != "hold"),
+                )
+                if pv.size == self._phys_mean.size:
+                    z_rms = float(np.sqrt(np.mean(((pv - self._phys_mean) / self._phys_std) ** 2)))
+                    prev_n = self.adapted_shot_count
+                    self._live_domain_shift = (
+                        z_rms if prev_n == 0 else ((self._live_domain_shift * prev_n + z_rms) / (prev_n + 1))
+                    )
 
         if emb is None:
             return False
@@ -894,11 +1003,15 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             )
 
         # 2. Transient gesture latch ended -> refractory cooldown back to idle
+        # Directional gestures (`push`/`pull`/`swipe`) get extra refractory guard (0.78s)
+        # so the user's arm-return stroke never double-triggers or morphs into `wave`.
         if self._active_gesture in TRANSIENT_GESTURES and now >= self._latch_until:
+            prev_g = self._active_gesture
             self._active_gesture = "idle"
             self._pending_gesture = "idle"
             self._pending_count = 0
-            self._cooldown_until = now + (prof.cooldown_ms / 1000.0)
+            cd_s = max(prof.cooldown_ms / 1000.0, 0.78 if prev_g in ("push", "pull", "swipe") else 0.0)
+            self._cooldown_until = now + cd_s
             self._fused_probs = 0.70 * self._idle_vec() + 0.30 * self._fused_probs
             self._gate_status = "Ready"
             return ClassificationResult("idle", float(probs["idle"]), probs)
@@ -937,7 +1050,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             self._gate_status = "Cooldown"
             return ClassificationResult("idle", float(probs["idle"]), probs)
 
-        # 5. Static HOLD path (ALS shadow >= 450 ms OR calm FMCW hand prominence >= 500 ms)
+        # 5. Static HOLD path (ALS shadow >= 450 ms, calm FMCW >= 700 ms, OR sustained calm hold head)
         if not motion_active:
             if als_hold_assist:
                 self._active_gesture = "hold"
@@ -951,7 +1064,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             if sample.fmcw_locked and sample.hand_cm is not None and 15.0 <= sample.hand_cm <= 55.0:
                 if self._hold_since is None:
                     self._hold_since = now
-                elif now - self._hold_since >= self.static_hold_sec:
+                elif now - self._hold_since >= max(0.70, self.static_hold_sec):
                     self._active_gesture = "hold"
                     self._latch_until = now + (prof.latch_ms / 1000.0)
                     self._hold_since = None
@@ -959,8 +1072,25 @@ class PingNetONNXClassifier(BaseGestureClassifier):
                     return ClassificationResult("hold", max(best_conf, 0.78), probs)
             else:
                 self._hold_since = None
+            if (
+                self._burst_state == "idle_watch"
+                and self._bundle_engine_version == "phase6_100hz"
+                and probs["hold"] >= 0.58
+                and probs["hold"] > probs["idle"] * 1.35
+                and (self._frame_tick % max(8, self.infer_every_n * 4) == 0)
+            ):
+                self._hold_phys_streak += 1
+                if self._hold_phys_streak >= 2:
+                    self._active_gesture = "hold"
+                    self._latch_until = now + (prof.latch_ms / 1000.0)
+                    self._hold_phys_streak = 0
+                    self._gate_status = f"Matched: Hold ({int(round(probs['hold'] * 100))}%)"
+                    return ClassificationResult("hold", float(probs["hold"]), probs)
+            elif probs["hold"] < 0.45:
+                self._hold_phys_streak = 0
         else:
             self._hold_since = None
+            self._hold_phys_streak = 0
 
         # 6. Burst-gated hybrid gesture trigger (fires on complete burst `classify_now`!)
         energy_ok = classify_now or sample.hand_locked or motion_active or sample.doppler_ratio >= prof.doppler_ratio_thresh * 0.75

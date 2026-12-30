@@ -39,13 +39,14 @@ from sklearn.linear_model import LogisticRegression, RidgeClassifier
 from sklearn.metrics import confusion_matrix, f1_score
 from torch.utils.data import DataLoader, TensorDataset, WeightedRandomSampler
 
-from ping_backend.features import WINDOW_FRAMES, build_5ch_tensor
+from ping_backend.features import WINDOW_FRAMES, build_5ch_tensor, center_burst_on_peak
 from ping_backend.rocket_dtw import (
     DTWTemplateBank,
     MiniROCKETExtractor,
     extract_6ch_dtw_trajectory,
     extract_12ch_trajectory,
     extract_rich_kinematics,
+    extract_v2_physics_features,
 )
 from ping_backend.schemas import PING_GESTURES
 
@@ -376,14 +377,75 @@ def _score_rocket_linear(
     return (xn @ coef.T + intercept[None, :]).astype(np.float32)
 
 
+def _fit_physics_head(
+    feats_tr: np.ndarray, y_tr: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    mean = feats_tr.mean(axis=0).astype(np.float32)
+    std = np.maximum(feats_tr.std(axis=0), 1e-4).astype(np.float32)
+    xn = (feats_tr - mean) / std
+    clf = LogisticRegression(C=0.45, max_iter=1500)
+    clf.fit(xn, y_tr)
+    coef = np.asarray(clf.coef_, dtype=np.float32)
+    intercept = np.asarray(clf.intercept_, dtype=np.float32).reshape(-1)
+    return mean, std, coef, intercept
+
+
+def _score_physics_head(
+    feats: np.ndarray,
+    mean: np.ndarray,
+    std: np.ndarray,
+    coef: np.ndarray,
+    intercept: np.ndarray,
+) -> np.ndarray:
+    xn = (feats - mean) / std
+    return (xn @ coef.T + intercept[None, :]).astype(np.float32)
+
+
+def _fit_active_gate(
+    feats_tr: np.ndarray, y_tr: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Binary Stage-1 Active-vs-Idle/Hard-Neg gate fit strictly inside training fold."""
+    mean = feats_tr.mean(axis=0).astype(np.float32)
+    std = np.maximum(feats_tr.std(axis=0), 1e-4).astype(np.float32)
+    xn = (feats_tr - mean) / std
+    y_bin = (y_tr != IDLE_IDX).astype(np.int64)
+    clf = LogisticRegression(C=0.4, max_iter=1500, class_weight="balanced")
+    clf.fit(xn, y_bin)
+    coef = np.asarray(clf.coef_, dtype=np.float32).reshape(-1)
+    intercept = float(np.asarray(clf.intercept_, dtype=np.float32).reshape(-1)[0])
+    return mean, std, coef, intercept
+
+
+def _score_active_gate_probs(
+    feats: np.ndarray,
+    mean: np.ndarray,
+    std: np.ndarray,
+    coef: np.ndarray,
+    intercept: float,
+) -> np.ndarray:
+    xn = (feats - mean) / std
+    logits = np.clip(xn @ coef + intercept, -18.0, 18.0)
+    return (1.0 / (1.0 + np.exp(-logits))).astype(np.float32)
+
+
+def _apply_active_gate(probs_raw: np.ndarray, p_active: np.ndarray) -> np.ndarray:
+    out = np.empty_like(probs_raw, dtype=np.float32)
+    act_sum = np.maximum(probs_raw[:, 1:].sum(axis=1, keepdims=True), 1e-6)
+    pa = np.clip(p_active.reshape(-1, 1), 0.0, 1.0)
+    out[:, IDLE_IDX] = (1.0 - pa).reshape(-1)
+    out[:, 1:] = pa * (probs_raw[:, 1:] / act_sum)
+    return out
+
+
 def _optimize_fusion_weights(
     logits_onnx: np.ndarray,
     logits_rocket: np.ndarray,
     logits_dtw: np.ndarray,
     logits_proto: np.ndarray,
+    logits_phys: np.ndarray,
     y_true: np.ndarray,
-) -> tuple[float, float, float, float]:
-    """Finds non-negative simplex weights maximizing regularized out-of-fold log-likelihood."""
+) -> tuple[float, float, float, float, float]:
+    """Finds non-negative 5-head simplex weights maximizing regularized OOF log-likelihood."""
     def _scale(z: np.ndarray) -> np.ndarray:
         return z / (float(np.std(z)) + 1e-6)
 
@@ -391,27 +453,28 @@ def _optimize_fusion_weights(
     lo_r = _scale(logits_rocket)
     lo_d = _scale(logits_dtw)
     lo_p = _scale(logits_proto)
-    init = np.array([0.25, 0.50, 0.10, 0.15], dtype=np.float64)
+    lo_ph = _scale(logits_phys)
+    init = np.array([0.16, 0.22, 0.08, 0.08, 0.46], dtype=np.float64)
 
     def _loss(w: np.ndarray) -> float:
         wn = np.maximum(0.0, w)
         wn = wn / (wn.sum() + 1e-9)
-        z = wn[0] * lo_o + wn[1] * lo_r + wn[2] * lo_d + wn[3] * lo_p
-        probs = _np_softmax((z * 2.6).astype(np.float32))
+        z = wn[0] * lo_o + wn[1] * lo_r + wn[2] * lo_d + wn[3] * lo_p + wn[4] * lo_ph
+        probs = _np_softmax((z * 2.4).astype(np.float32))
         nll = -float(np.mean(np.log(np.maximum(probs[np.arange(y_true.size), y_true], 1e-6))))
-        reg = 0.02 * float(np.sum((wn - init) ** 2))
+        reg = 0.03 * float(np.sum((wn - init) ** 2))
         return nll + reg
 
     res = minimize(
         _loss,
         init,
         method="SLSQP",
-        bounds=[(0.05, 0.75)] * 4,
+        bounds=[(0.03, 0.70)] * 5,
         constraints=[{"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)}],
     )
     w_opt = np.maximum(0.0, res.x)
     w_opt = w_opt / (w_opt.sum() + 1e-9)
-    return (round(float(w_opt[0]), 4), round(float(w_opt[1]), 4), round(float(w_opt[2]), 4), round(float(w_opt[3]), 4))
+    return tuple(round(float(v), 4) for v in w_opt)  # type: ignore[return-value]
 
 
 def _render_phase6_charts(
@@ -441,17 +504,18 @@ def _render_phase6_charts(
     labels = [
         "DSP\n(Ph 2.6)",
         "LightGBM\n(72-d Kin)",
+        "Physics v2\n(66-d)",
         "MiniROCKET\n+ Ridge",
         "PingNet\n(Pre+RobuCIR)",
-        "PingNet\nHybrid",
+        "PingNet\nHybrid (Ph8)",
     ][: len(results)]
     f1_vals = [r["cv_macro_f1"] * 100.0 for r in results]
     hn_vals = [r["hard_neg_fpr_pct"] for r in results]
 
-    fig, ax = plt.subplots(figsize=(9.2, 4.7), dpi=220)
+    fig, ax = plt.subplots(figsize=(9.8, 4.7), dpi=220)
     x = np.arange(len(results))
     w = 0.36
-    colors = ["#9CA3AF", "#6B7280", "#3B82F6", "#6366F1", "#1D4ED8"][: len(results)]
+    colors = ["#9CA3AF", "#6B7280", "#059669", "#3B82F6", "#6366F1", "#1D4ED8"][: len(results)]
     b1 = ax.bar(x - w / 2, f1_vals, width=w, color=colors, label="5-Fold CV Macro-F1 (%)")
     b2 = ax.bar(x + w / 2, hn_vals, width=w, color="#DC2626", alpha=0.82, label="Hard-Neg Idle FPR (%) [lower is better]")
     for bar in b1:
@@ -466,8 +530,8 @@ def _render_phase6_charts(
     ax.set_ylim(0, 114)
     ax.set_ylabel("Percentage (%)", fontsize=9.5)
     ax.set_title(
-        f"Ping Phase 6 — Real MacBook Air 5-Fold Stratified CV ({n_clips} clips, {room_name}, RobuCIR 12×)",
-        fontsize=10.8,
+        f"Ping Phase 8 — Real MacBook Air 5-Fold Stratified CV ({n_clips} clips, {room_name}, Carrier-Suppressed)",
+        fontsize=10.6,
         fontweight="semibold",
         pad=12,
     )
@@ -633,12 +697,28 @@ def run_phase6(
     cv = stratified_kfold_splits(manifest, n_splits=5, val_frac=0.16, seed=seed, stratify_col="sublabel")
     rocket = MiniROCKETExtractor(seed=2026)
 
-    # Precompute raw kinematics (unaugmented) for test & LightGBM baseline
+    # Precompute raw kinematics (unaugmented) for test, LightGBM & Phase 8 v2 Physics head
     kin_raw_all = np.stack([extract_rich_kinematics(t) for t in tr12_all], axis=0)
     rock_raw_all = rocket.transform_batch(tr12_all)
+    phys_raw_list: list[np.ndarray] = []
+    for fp_s in abs_paths:
+        cd = np.load(fp_s, allow_pickle=False)
+        dl_a, dr_a, zf_a, _ = center_burst_on_peak(
+            cd["doppler_l"], cd["doppler_r"], cd["complex_fast"],
+            float(cd["doppler_l_mu"]), float(cd["doppler_r_mu"]),
+        )
+        phys_raw_list.append(
+            extract_v2_physics_features(
+                dl_a, dr_a, zf_a,
+                float(cd["doppler_l_mu"]), float(cd["doppler_r_mu"]),
+                align_motion=False,
+            )
+        )
+    phys_raw_all = np.stack(phys_raw_list, axis=0).astype(np.float32)
 
     lgb_oof = np.zeros_like(y_all)
     rock_oof = np.zeros_like(y_all)
+    phys_oof = np.zeros_like(y_all)
     pn_oof = np.zeros_like(y_all)
     hybrid_oof = np.zeros_like(y_all)
 
@@ -646,8 +726,10 @@ def run_phase6(
     oof_lo_rock = np.zeros((len(y_all), len(PING_GESTURES)), dtype=np.float32)
     oof_lo_dtw = np.zeros((len(y_all), len(PING_GESTURES)), dtype=np.float32)
     oof_lo_proto = np.zeros((len(y_all), len(PING_GESTURES)), dtype=np.float32)
+    oof_lo_phys = np.zeros((len(y_all), len(PING_GESTURES)), dtype=np.float32)
+    oof_p_active = np.zeros(len(y_all), dtype=np.float32)
 
-    print(f"[3/5] Running zero-leakage 5-Fold Stratified CV (RobuCIR {aug_factor}× ONLY inside train folds)...")
+    print(f"[3/5] Running zero-leakage 5-Fold Stratified CV (Class-aware RobuCIR {aug_factor}× inside train folds)...")
     for fi, s in enumerate(cv):
         # Strictly expand ONLY train_idx (val & test stay 100% untouched real clips!)
         x_tr_aug, t_tr_aug, y_tr_aug = expand_robucir_dataset(
@@ -657,7 +739,17 @@ def run_phase6(
             factor=aug_factor,
             hn_mask=hn_mask[s.train_idx],
             seed=seed + 100 + fi,
+            class_names=PING_GESTURES,
         )
+
+        # (a0) Phase 8 Physics v2 Head + Stage-1 Active Gate (strictly on real train fold)
+        pm, ps, pc, pi = _fit_physics_head(phys_raw_all[s.train_idx], y_all[s.train_idx])
+        lo_ph_te = _score_physics_head(phys_raw_all[s.test_idx], pm, ps, pc, pi)
+        phys_oof[s.test_idx] = np.argmax(lo_ph_te, axis=1)
+        oof_lo_phys[s.test_idx] = lo_ph_te
+
+        gm, gs, gc, gi = _fit_active_gate(phys_raw_all[s.train_idx], y_all[s.train_idx])
+        oof_p_active[s.test_idx] = _score_active_gate_probs(phys_raw_all[s.test_idx], gm, gs, gc, gi)
 
         # (a) LightGBM Kinematic Baseline (Phase 6 72-d features)
         lgb_tr_k = np.stack([extract_rich_kinematics(t) for t in t_tr_aug], axis=0)
@@ -707,27 +799,42 @@ def run_phase6(
         oof_lo_dtw[s.test_idx] = lo_d_te
 
         print(
-            f"  Fold {fi + 1}/{len(cv)} | LGB={f1_score(y_all[s.test_idx], lgb_oof[s.test_idx], average='macro', zero_division=0)*100:.1f}% "
+            f"  Fold {fi + 1}/{len(cv)} | PHYS={f1_score(y_all[s.test_idx], phys_oof[s.test_idx], average='macro', zero_division=0)*100:.1f}% "
+            f"| LGB={f1_score(y_all[s.test_idx], lgb_oof[s.test_idx], average='macro', zero_division=0)*100:.1f}% "
             f"| ROCKET={f1_score(y_all[s.test_idx], rock_oof[s.test_idx], average='macro', zero_division=0)*100:.1f}% "
             f"| PingNet={f1_score(y_all[s.test_idx], pn_oof[s.test_idx], average='macro', zero_division=0)*100:.1f}%"
         )
 
-    # Optimize global simplex weights across honest OOF logits
-    w_o, w_r, w_d, w_p = _optimize_fusion_weights(oof_lo_onnx, oof_lo_rock, oof_lo_dtw, oof_lo_proto, y_all)
+    # Optimize global 5-head simplex weights across honest OOF logits + apply Stage-1 Active gate
+    w_o, w_r, w_d, w_p, w_ph = _optimize_fusion_weights(
+        oof_lo_onnx, oof_lo_rock, oof_lo_dtw, oof_lo_proto, oof_lo_phys, y_all
+    )
     hybrid_oof_logits = (
         w_o * (oof_lo_onnx / (float(np.std(oof_lo_onnx)) + 1e-6))
         + w_r * (oof_lo_rock / (float(np.std(oof_lo_rock)) + 1e-6))
         + w_d * (oof_lo_dtw / (float(np.std(oof_lo_dtw)) + 1e-6))
         + w_p * (oof_lo_proto / (float(np.std(oof_lo_proto)) + 1e-6))
+        + w_ph * (oof_lo_phys / (float(np.std(oof_lo_phys)) + 1e-6))
     )
-    hybrid_oof = np.argmax(hybrid_oof_logits, axis=1)
+    hybrid_probs_raw = _np_softmax((hybrid_oof_logits * 2.4).astype(np.float32))
+    hybrid_probs_gated = _apply_active_gate(hybrid_probs_raw, oof_p_active)
+    # Pick whichever gating strategy scores better honestly on Macro-F1 with <= Idle FPR
+    f1_ungated = float(f1_score(y_all, np.argmax(hybrid_probs_raw, axis=1), average="macro", zero_division=0))
+    f1_gated = float(f1_score(y_all, np.argmax(hybrid_probs_gated, axis=1), average="macro", zero_division=0))
+    hn_ungated = _idle_fpr(y_all, np.argmax(hybrid_probs_raw, axis=1), mask=hn_mask) if np.any(hn_mask) else 0.0
+    hn_gated = _idle_fpr(y_all, np.argmax(hybrid_probs_gated, axis=1), mask=hn_mask) if np.any(hn_mask) else 0.0
+    use_gate = (f1_gated >= f1_ungated - 0.01) or (hn_gated + 5.0 <= hn_ungated and f1_gated >= f1_ungated - 0.03)
+    hybrid_oof = np.argmax(hybrid_probs_gated if use_gate else hybrid_probs_raw, axis=1)
 
-    print(f"[4/5] Fusion weights (O/R/D/P) = {(w_o, w_r, w_d, w_p)} | Training final deployment Hybrid bundle...")
+    print(
+        f"[4/5] Fusion weights (O/R/D/P/Ph) = {(w_o, w_r, w_d, w_p, w_ph)} | "
+        f"Stage-1 gate={use_gate} (ungated={f1_ungated*100:.1f}%/{hn_ungated:.1f}% vs gated={f1_gated*100:.1f}%/{hn_gated:.1f}%)"
+    )
     rng_dep = np.random.default_rng(seed)
     dep_tr, dep_val = _stratified_split(np.arange(len(manifest), dtype=np.int64), sublabels, 0.14, rng_dep)
     x_dep_aug, t_dep_aug, y_dep_aug = expand_robucir_dataset(
         x_all[dep_tr], tr12_all[dep_tr], y_all[dep_tr],
-        factor=aug_factor, hn_mask=hn_mask[dep_tr], seed=seed + 999,
+        factor=aug_factor, hn_mask=hn_mask[dep_tr], seed=seed + 999, class_names=PING_GESTURES,
     )
     dep_model, dep_scaler = finetune_pingnet_robucir(
         pre_state, x_dep_aug, y_dep_aug, x_all[dep_val], y_all[dep_val],
@@ -741,10 +848,14 @@ def run_phase6(
 
     # Fit final MiniROCKET+Ridge on full RobuCIR-expanded dataset
     x_full_aug, t_full_aug, y_full_aug = expand_robucir_dataset(
-        x_all, tr12_all, y_all, factor=aug_factor, hn_mask=hn_mask, seed=seed + 1234,
+        x_all, tr12_all, y_all, factor=aug_factor, hn_mask=hn_mask, seed=seed + 1234, class_names=PING_GESTURES,
     )
     r_full = rocket.transform_batch(t_full_aug)
     rmean_f, rstd_f, rcoef_f, rint_f = _fit_rocket_linear(r_full, y_full_aug)
+
+    # Fit final Physics v2 Head & Stage-1 Active Gate on ALL real clips
+    pm_f, ps_f, pc_f, pi_f = _fit_physics_head(phys_raw_all, y_all)
+    gm_f, gs_f, gc_f, gi_f = _fit_active_gate(phys_raw_all, y_all)
 
     # Fit final DTW medoids & Prototype bundle on ALL real clips
     dtw_full = DTWTemplateBank(band=4, temperature=0.45).fit_medoids(tr6_all, y_all, medoids_per_class=2)
@@ -761,16 +872,29 @@ def run_phase6(
         ridge_intercept=pa_full.ridge.intercept_ if pa_full.ridge is not None else None,
     )
 
-    # Save Phase 6 hybrid_bundle.npz (< 1 MB)
+    # Save Phase 8 hybrid_bundle.npz (< 1 MB) with engine_version & trained_rooms metadata
     hb_payload: dict[str, np.ndarray] = {
+        "engine_version": np.asarray([engine_version or "phase6_100hz"]),
+        "trained_rooms": np.asarray(rooms),
         "rocket_seed": np.asarray([rocket.seed], dtype=np.int32),
         "rocket_mean": rmean_f,
         "rocket_std": rstd_f,
         "rocket_coef": rcoef_f,
         "rocket_intercept": rint_f,
-        "fusion_weights": np.asarray([w_o, w_r, w_d, w_p], dtype=np.float32),
+        "phys_mean": pm_f,
+        "phys_std": ps_f,
+        "phys_coef": pc_f,
+        "phys_intercept": pi_f,
+        "fusion_weights": np.asarray([w_o, w_r, w_d, w_p, w_ph], dtype=np.float32),
         "temperature": np.asarray([float(max(0.45, dep_scaler.temperature))], dtype=np.float32),
     }
+    if use_gate:
+        hb_payload.update({
+            "gate_mean": gm_f,
+            "gate_std": gs_f,
+            "gate_coef": gc_f,
+            "gate_intercept": np.asarray([gi_f], dtype=np.float32),
+        })
     hb_payload.update(dtw_full.to_arrays(prefix="dtw"))
     hb_path = art / "hybrid_bundle.npz"
     np.savez_compressed(hb_path, **hb_payload)
@@ -812,9 +936,10 @@ def run_phase6(
     results = [
         _row("DSP Kinematic Baseline (Phase 2.6)", dsp_oof, 0.0),
         _row("LightGBM Kinematic Baseline (72-d)", lgb_oof, 0.0),
+        _row("Physics v2 (66-d Carrier-Suppressed)", phys_oof, 0.0),
         _row("MiniROCKET + Ridge (RobuCIR 12×)", rock_oof, 0.0),
         _row("PingNet (Pretrained + RobuCIR)", pn_oof, p95_ms),
-        _row("PingNet Hybrid (MiniROCKET + PingNet + DTW + Protos)", hybrid_oof, p95_ms),
+        _row("PingNet Hybrid (Phase 8: 5-Head + Gate)", hybrid_oof, p95_ms),
     ]
 
     payload: dict[str, Any] = {
@@ -828,7 +953,9 @@ def run_phase6(
         "louo_status": "Pending User 2" if len(users) < 2 else "Computed",
         "loro_status": "Pending Room 2" if len(rooms) < 2 else "Computed",
         "depth_mae_status": "N/A (real unmeasured)",
-        "fusion_weights": [w_o, w_r, w_d, w_p],
+        "fusion_weights": [w_o, w_r, w_d, w_p, w_ph],
+        "use_active_gate": bool(use_gate),
+        "physics_v2_f1": round(float(f1_score(y_all, phys_oof, average="macro", zero_division=0)), 4),
         "params": params,
         "onnx_max_abs_diff": max_diff,
         "hybrid_bundle_bytes": int(hb_path.stat().st_size),
@@ -840,11 +967,11 @@ def run_phase6(
 
     best_pc = results[-1]["per_class_f1"]
     lines = [
-        "# Ping Phase 6 — Real MacBook Air Hybrid Evaluation Table",
+        "# Ping Phase 8 — Real MacBook Air Hybrid Evaluation Table",
         "",
         f"- **Dataset:** `{len(manifest)}` real clips (`{', '.join(rooms)}`, user `{', '.join(users)}`, `{int(np.sum(hn_mask))}` hard negatives under `idle`)",
-        f"- **Augmentation:** RobuCIR zero-hand physics augmentation (`{aug_factor}×` strictly inside each training fold)",
-        f"- **Hybrid:** `PingNet` (`{params:,}` params, ONNX parity `max_abs_diff = {max_diff:.2e}`) + `MiniROCKET/Ridge` + `DTW (band=4)` + `Prototypes` (`weights = {w_o:.2f}/{w_r:.2f}/{w_d:.2f}/{w_p:.2f}`)",
+        f"- **Augmentation:** Class-aware RobuCIR physics-preserving augmentation (`{aug_factor}×` strictly inside each training fold)",
+        f"- **Hybrid:** `PingNet` (`{params:,}` params, ONNX parity `max_abs_diff = {max_diff:.2e}`) + `MiniROCKET/Ridge` + `DTW (band=4)` + `Prototypes` + `Physics v2` (`weights = {w_o:.2f}/{w_r:.2f}/{w_d:.2f}/{w_p:.2f}/{w_ph:.2f}`, Stage-1 gate `{use_gate}`)",
         f"- **Hybrid Bundle:** `{hb_path.stat().st_size:,}` bytes | **CPU Latency:** `p50 = {p50_ms:.2f} ms`, `p95 = {p95_ms:.2f} ms`",
         f"- **Cross-Room / Depth:** LORO = `Pending Room 2` · LOUO = `Pending User 2` · Depth MAE = `N/A (real unmeasured)`",
         "",

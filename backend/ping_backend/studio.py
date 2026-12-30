@@ -176,6 +176,8 @@ class StudioManager:
         self._retrain_logs: deque[str] = deque(maxlen=40)
         self._retrain_error: str | None = None
         self._retrain_thread: threading.Thread | None = None
+        self.artifacts_dir = self.readiness_path.resolve().parent.parent / "artifacts"
+        self.reports_dir = self.readiness_path.resolve().parent
 
     @property
     def ring_len(self) -> int:
@@ -765,7 +767,11 @@ class StudioManager:
                 "-m",
                 "ping_ml.phase6_eval",
                 "--data-dir",
-                str(self.recordings_dir),
+                str(self.recordings_dir.resolve()),
+                "--artifacts-dir",
+                str(self.artifacts_dir.resolve()),
+                "--reports-dir",
+                str(self.reports_dir.resolve()),
                 "--engine-version",
                 req.engineVersion,
                 "--aug-factor",

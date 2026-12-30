@@ -1,7 +1,12 @@
-"""Pure-NumPy multi-scale MiniROCKET, 72-d kinematics, and Sakoe-Chiba banded DTW matcher.
+"""Pure-NumPy multi-scale MiniROCKET, carrier-suppressed physics & Sakoe-Chiba banded DTW.
 
 Runs strictly on CPU in pure `numpy` (< 2.5 ms total per burst/window on MacBook Air M4).
 Shared identically between `ml/` training/evaluation and `backend/` live hybrid inference.
+
+Phase 8 fix: eliminates static Hann CW carrier sidelobe leakage from bins 13..18
+in `extract_12ch_trajectory` while preserving subtle low-speed motion in bins 13..14
+and 17..18 via baseline-subtracted excess, and exposes `extract_v2_physics_features`
+(66-d un-normalized + stereo-lag + static-FMCW physics vector) identically at train and serve.
 """
 
 from __future__ import annotations
@@ -12,12 +17,43 @@ from typing import Any
 import numpy as np
 
 from .config import SPEED_OF_SOUND_CM_S
-from .features import WINDOW_FRAMES, align_motion_window, pad_or_center_crop_time
+from .features import WINDOW_FRAMES, center_burst_on_peak, pad_or_center_crop_time
 from .schemas import PING_GESTURES, PingGesture
 
 TRAJ_CHANNELS = 12
 DTW_CHANNELS = 6
+PHYSICS_V2_DIM = 66
 _GESTURE_TO_IDX: dict[PingGesture, int] = {g: i for i, g in enumerate(PING_GESTURES)}
+
+
+def _safe_band_masks(f_bins: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Returns `(neg_out, pos_out, neg_in, pos_in, outer_band)` masks excluding carrier center."""
+    idx = np.arange(f_bins)
+    mid = f_bins // 2
+    if f_bins == 32:
+        neg_out = idx <= 12
+        pos_out = idx >= 19
+        neg_in = (idx == 13) | (idx == 14)
+        pos_in = (idx == 17) | (idx == 18)
+    else:
+        neg_out = idx < max(0, mid - 3)
+        pos_out = idx > min(f_bins - 1, mid + 2)
+        neg_in = (idx >= max(0, mid - 3)) & (idx < max(0, mid - 1))
+        pos_in = (idx > mid) & (idx <= min(f_bins - 1, mid + 2))
+    return neg_out, pos_out, neg_in, pos_in, (neg_out | pos_out)
+
+
+def _count_sign_reversals(x: np.ndarray, deadband: float = 0.15) -> float:
+    revs = 0
+    last_s = 0
+    for v in x:
+        if abs(float(v)) < deadband:
+            continue
+        s = 1 if v > 0 else -1
+        if last_s != 0 and s != last_s:
+            revs += 1
+        last_s = s
+    return float(revs)
 
 
 def extract_12ch_trajectory(
@@ -29,70 +65,80 @@ def extract_12ch_trajectory(
     doppler_l_mu: float,
     doppler_r_mu: float,
     guard_ratio: np.ndarray | float | None = None,
-    f_left: float = 17_600.0,
-    f_right: float = 18_400.0,
+    f_left: float = 17_100.0,
+    f_right: float = 18_500.0,
     cw_spec_max_hz: float = 160.0,
     align_motion: bool = True,
     target_t: int = WINDOW_FRAMES,
 ) -> np.ndarray:
-    """Builds the `(12, 40)` float32 trajectory tensor for MiniROCKET + DTW + kinematics."""
+    """Builds the carrier-suppressed `(12, 40)` float32 trajectory for MiniROCKET + DTW."""
     dl = pad_or_center_crop_time(np.asarray(doppler_l, dtype=np.float32), target_t)
     dr = pad_or_center_crop_time(np.asarray(doppler_r, dtype=np.float32), target_t)
     zf = pad_or_center_crop_time(np.asarray(complex_fast, dtype=np.complex64), target_t)
 
     if align_motion:
-        dl, dr, zf, _ = align_motion_window(dl, dr, zf, doppler_l_mu, doppler_r_mu)
+        dl, dr, zf, _ = center_burst_on_peak(dl, dr, zf, doppler_l_mu, doppler_r_mu)
 
     dl = np.maximum(0.0, dl).astype(np.float64)
     dr = np.maximum(0.0, dr).astype(np.float64)
     f_bins = dl.shape[1]
     freqs = np.linspace(-cw_spec_max_hz, cw_spec_max_hz, f_bins, dtype=np.float64)
-    pos_m = freqs >= 18.0
-    neg_m = freqs <= -18.0
-    band_m = pos_m | neg_m
+    neg_out, pos_out, neg_in, pos_in, band_out = _safe_band_masks(f_bins)
 
     mu_l = max(float(doppler_l_mu), 1e-6)
     mu_r = max(float(doppler_r_mu), 1e-6)
 
-    el_pos = np.sum(dl[:, pos_m], axis=1)
-    el_neg = np.sum(dl[:, neg_m], axis=1)
-    er_pos = np.sum(dr[:, pos_m], axis=1)
-    er_neg = np.sum(dr[:, neg_m], axis=1)
-    el_tot = el_pos + el_neg
-    er_tot = er_pos + er_neg
+    # Outer carrier-free sidebands (calibrated SNR vs floor)
+    el_pos_out = np.sum(dl[:, pos_out], axis=1) / mu_l
+    el_neg_out = np.sum(dl[:, neg_out], axis=1) / mu_l
+    er_pos_out = np.sum(dr[:, pos_out], axis=1) / mu_r
+    er_neg_out = np.sum(dr[:, neg_out], axis=1) / mu_r
 
-    # Log-normalized directional Doppler energies
-    ch_el_pos = np.log1p(el_pos / mu_l)
-    ch_el_neg = np.log1p(el_neg / mu_l)
-    ch_er_pos = np.log1p(er_pos / mu_r)
-    ch_er_neg = np.log1p(er_neg / mu_r)
+    # Carrier-shoulder excess (baseline-subtracted so static Hann lobe vanishes!)
+    dl_base = np.percentile(dl, 20, axis=0, keepdims=True)
+    dr_base = np.percentile(dr, 20, axis=0, keepdims=True)
+    dl_ex = np.maximum(0.0, dl - dl_base)
+    dr_ex = np.maximum(0.0, dr - dr_base)
 
-    f_band = freqs[band_m]
-    bl = dl[:, band_m]
-    br = dr[:, band_m]
+    el_pos_sh = 12.0 * np.sum(dl_ex[:, pos_in], axis=1) / (float(np.sum(dl_base[:, pos_in])) + 1e-4)
+    el_neg_sh = 12.0 * np.sum(dl_ex[:, neg_in], axis=1) / (float(np.sum(dl_base[:, neg_in])) + 1e-4)
+    er_pos_sh = 12.0 * np.sum(dr_ex[:, pos_in], axis=1) / (float(np.sum(dr_base[:, pos_in])) + 1e-4)
+    er_neg_sh = 12.0 * np.sum(dr_ex[:, neg_in], axis=1) / (float(np.sum(dr_base[:, neg_in])) + 1e-4)
+
+    ch_el_pos = np.log1p(el_pos_out + el_pos_sh)
+    ch_el_neg = np.log1p(el_neg_out + el_neg_sh)
+    ch_er_pos = np.log1p(er_pos_out + er_pos_sh)
+    ch_er_neg = np.log1p(er_neg_out + er_neg_sh)
+
+    el_tot = el_pos_out + el_neg_out + el_pos_sh + el_neg_sh
+    er_tot = er_pos_out + er_neg_out + er_pos_sh + er_neg_sh
+
+    # Carrier-free signed radial velocity in cm/s
+    f_band = freqs[band_out]
+    bl = dl[:, band_out]
+    br = dr[:, band_out]
     sl = np.sum(bl, axis=1)
     sr = np.sum(br, axis=1)
     vel_l = np.where(sl > 1e-12, (bl @ f_band) / (sl + 1e-12), 0.0) * (SPEED_OF_SOUND_CM_S / (2.0 * f_left))
     vel_r = np.where(sr > 1e-12, (br @ f_band) / (sr + 1e-12), 0.0) * (SPEED_OF_SOUND_CM_S / (2.0 * f_right))
     vel_mean = (el_tot * vel_l + er_tot * vel_r) / (el_tot + er_tot + 1e-12)
 
-    # Normalized stereo lateral balance using calibrated ratios (fair across L/R speaker skew)
-    rl = el_tot / mu_l
-    rr = er_tot / mu_r
-    lr_bal = (rr - rl) / (rr + rl + 1e-6)
-    tot_dop_ratio = np.log1p(np.maximum(rl, rr))
+    lr_bal = (er_tot - el_tot) / (er_tot + el_tot + 1e-6)
+    tot_dop_ratio = np.log1p(np.maximum(el_tot, er_tot))
 
-    # FMCW prominence per frame
+    # FMCW prominence / log-energy (handles raw hardware MTI scale gracefully)
+    mag = np.abs(zf).astype(np.float64)
     rmu = np.asarray(room_mu, dtype=np.float64).reshape(1, -1)
     rsig = np.maximum(np.asarray(room_sigma, dtype=np.float64).reshape(1, -1), 1e-3)
-    mag = np.abs(zf).astype(np.float64)
-    if rmu.shape[1] == mag.shape[1]:
+    if float(np.median(mag)) < 0.25 * max(float(np.median(rmu)), 1e-4):
+        fmcw_prom = np.log1p(np.max(mag, axis=1) / 1e-3) / 2.0
+    elif rmu.shape[1] == mag.shape[1]:
         z_f = np.maximum(0.0, (mag - rmu) / rsig)
+        fmcw_prom = np.log1p(np.max(z_f, axis=1))
     else:
         z_f = np.maximum(0.0, mag / (np.median(mag, axis=1, keepdims=True) + 1e-3))
-    fmcw_prom = np.log1p(np.max(z_f, axis=1))
+        fmcw_prom = np.log1p(np.max(z_f, axis=1))
 
-    # Ultrasonic-to-broadband guard ratio (if scalar/array provided; fallback = calibrated Doppler envelope)
     if guard_ratio is None:
         ch_guard = tot_dop_ratio.copy()
     elif np.ndim(guard_ratio) == 0:
@@ -101,7 +147,6 @@ def extract_12ch_trajectory(
         g_arr = pad_or_center_crop_time(np.asarray(guard_ratio, dtype=np.float64), target_t)
         ch_guard = np.log1p(np.maximum(0.0, g_arr))
 
-    # Spectral crest factor across Doppler sidebands (high for crisp hand, flat for broadband noise)
     b_comb = (bl / mu_l) + (br / mu_r)
     b_peak = np.max(b_comb, axis=1)
     b_mean = np.mean(b_comb, axis=1) + 1e-6
@@ -127,6 +172,200 @@ def extract_12ch_trajectory(
     return np.nan_to_num(traj, nan=0.0, posinf=0.0, neginf=0.0)
 
 
+def extract_v2_physics_features(
+    doppler_l: np.ndarray,
+    doppler_r: np.ndarray,
+    complex_fast: np.ndarray,
+    doppler_l_mu: float,
+    doppler_r_mu: float,
+    guard_ratio: np.ndarray | float | None = None,
+    f_left: float = 17_100.0,
+    f_right: float = 18_500.0,
+    align_motion: bool = True,
+    target_t: int = WINDOW_FRAMES,
+) -> np.ndarray:
+    """Shared 66-d un-normalized + stereo-lag + carrier-shoulder + static-FMCW physics vector.
+
+    Separates `idle`/`hard_negative`, `hold`, `wave`, `push`, `pull`, `double_tap`, `orbit`,
+    and `swipe` identically in offline CV (`phase6_eval.py`) and live inference (`onnx_classifier.py`).
+    """
+    dl = pad_or_center_crop_time(np.asarray(doppler_l, dtype=np.float32), target_t)
+    dr = pad_or_center_crop_time(np.asarray(doppler_r, dtype=np.float32), target_t)
+    zf = pad_or_center_crop_time(np.asarray(complex_fast, dtype=np.complex64), target_t)
+
+    if align_motion:
+        dl, dr, zf, _ = center_burst_on_peak(dl, dr, zf, doppler_l_mu, doppler_r_mu)
+
+    dl = np.maximum(0.0, dl).astype(np.float64)
+    dr = np.maximum(0.0, dr).astype(np.float64)
+    zm = np.abs(zf).astype(np.float64)
+    mu_l = max(float(doppler_l_mu), 1e-6)
+    mu_r = max(float(doppler_r_mu), 1e-6)
+    t_len, f_bins = dl.shape
+    half = max(1, t_len // 2)
+
+    neg_out, pos_out, neg_in, pos_in, band_out = _safe_band_masks(f_bins)
+    freqs = np.linspace(-160.0, 160.0, f_bins, dtype=np.float64)
+    fb_out = freqs[band_out]
+
+    # Per-bin baseline-subtracted excess kills static Hann carrier lobe cleanly
+    dl_base = np.percentile(dl, 20, axis=0, keepdims=True)
+    dr_base = np.percentile(dr, 20, axis=0, keepdims=True)
+    dl_ex = np.maximum(0.0, dl - dl_base)
+    dr_ex = np.maximum(0.0, dr - dr_base)
+
+    # 1. Outer carrier-free energies
+    lp_out = dl[:, pos_out].sum(1) / mu_l
+    ln_out = dl[:, neg_out].sum(1) / mu_l
+    rp_out = dr[:, pos_out].sum(1) / mu_r
+    rn_out = dr[:, neg_out].sum(1) / mu_r
+    lt_out = lp_out + ln_out
+    rt_out = rp_out + rn_out
+
+    # 2. Inner carrier-shoulder modulation (volume-invariant)
+    l_sh_neg = dl_ex[:, neg_in].sum(1) / (float(dl_base[:, neg_in].sum()) + 1e-4)
+    l_sh_pos = dl_ex[:, pos_in].sum(1) / (float(dl_base[:, pos_in].sum()) + 1e-4)
+    r_sh_neg = dr_ex[:, neg_in].sum(1) / (float(dr_base[:, neg_in].sum()) + 1e-4)
+    r_sh_pos = dr_ex[:, pos_in].sum(1) / (float(dr_base[:, pos_in].sum()) + 1e-4)
+    l_sh_tot = l_sh_neg + l_sh_pos
+    r_sh_tot = r_sh_neg + r_sh_pos
+
+    ll_out = np.log1p(lt_out)
+    lr_out = np.log1p(rt_out)
+    ll_sh = np.log1p(l_sh_tot * 10.0)
+    lr_sh = np.log1p(r_sh_tot * 10.0)
+    lp_l = np.log1p(lp_out)
+    ln_l = np.log1p(ln_out)
+    rp_l = np.log1p(rp_out)
+    rn_l = np.log1p(rn_out)
+
+    # 3. Signed velocity & asymmetry
+    bl = dl[:, band_out]
+    br = dr[:, band_out]
+    vl = (bl @ fb_out) / (bl.sum(1) + 1e-12) * (SPEED_OF_SOUND_CM_S / (2.0 * f_left))
+    vr = (br @ fb_out) / (br.sum(1) + 1e-12) * (SPEED_OF_SOUND_CM_S / (2.0 * f_right))
+    sh_diff_l = l_sh_pos - l_sh_neg
+    sh_diff_r = r_sh_pos - r_sh_neg
+    out_diff_l = lp_out - ln_out
+
+    sp_l, sn_l = float(lp_out.sum()), float(ln_out.sum())
+    sp_r, sn_r = float(rp_out.sum()), float(rn_out.sum())
+    asym_out_l = (sp_l - sn_l) / (sp_l + sn_l + 1e-6)
+    asym_out_r = (sp_r - sn_r) / (sp_r + sn_r + 1e-6)
+    ssp_l, ssn_l = float(l_sh_pos.sum()), float(l_sh_neg.sum())
+    asym_sh_l = (ssp_l - ssn_l) / (ssp_l + ssn_l + 1e-6)
+    ssp_r, ssn_r = float(r_sh_pos.sum()), float(r_sh_neg.sum())
+    asym_sh_r = (ssp_r - ssn_r) / (ssp_r + ssn_r + 1e-6)
+    alt_out = min(sp_l, sn_l) / (max(sp_l, sn_l) + 1e-6)
+    alt_sh = min(ssp_l, ssn_l) / (max(ssp_l, ssn_l) + 1e-6)
+
+    # 4. Burst segmentation (double_tap valley & count)
+    env = lt_out + l_sh_tot * 40.0
+    th = max(float(np.median(env) + 0.35 * (env.max() - np.median(env))), 4.0)
+    above = (env >= th).astype(np.int32)
+    starts = float(np.sum((above[1:] == 1) & (above[:-1] == 0)) + above[0])
+    th2 = max(float(np.median(lt_out) + 0.35 * (lt_out.max() - np.median(lt_out))), 5.0)
+    ab2 = (lt_out >= th2).astype(np.int32)
+    starts_out = float(np.sum((ab2[1:] == 1) & (ab2[:-1] == 0)) + ab2[0])
+    mid_lo, mid_hi = max(0, t_len // 3), min(t_len, (2 * t_len) // 3 + 1)
+    mid_dip = float(np.min(env[mid_lo:mid_hi]) / (float(np.max(env)) + 1e-5))
+
+    # 5. Stereo lateral balance, linear slope, lag, velocity correlation & Lissajous area
+    lrb_out = (rt_out - lt_out) / (rt_out + lt_out + 1e-6)
+    lrb_sh = (r_sh_tot - l_sh_tot) / (r_sh_tot + l_sh_tot + 1e-6)
+    t_grid = np.linspace(-1.0, 1.0, t_len)
+    lrb_slope = float(np.dot(t_grid, lrb_sh - lrb_sh.mean()) / (np.dot(t_grid, t_grid) + 1e-6))
+    lrb_delta = float(lrb_sh[half:].mean() - lrb_sh[:half].mean())
+    lr_lag_sh = float(int(np.argmax(r_sh_tot)) - int(np.argmax(l_sh_tot))) / float(t_len)
+    lc = ll_sh - ll_sh.mean()
+    rc = lr_sh - lr_sh.mean()
+    best_lag, best_corr = 0, -1.0
+    for lag in range(-8, 9):
+        a = lc[: t_len - lag] if lag >= 0 else lc[-lag:]
+        b = rc[lag:] if lag >= 0 else rc[: t_len + lag]
+        dn = float(np.linalg.norm(a) * np.linalg.norm(b))
+        cc = float(np.dot(a, b) / dn) if dn > 1e-8 else 0.0
+        if cc > best_corr:
+            best_corr = cc
+            best_lag = lag
+    vc_l = vl - vl.mean()
+    vc_r = vr - vr.mean()
+    v_corr = float(np.dot(vc_l, vc_r) / (float(np.linalg.norm(vc_l) * np.linalg.norm(vc_r)) + 1e-6))
+    q_a = lrb_sh - lrb_sh.mean()
+    q_b = sh_diff_l - sh_diff_l.mean()
+    q_corr = abs(float(np.dot(q_a, q_b) / (float(np.linalg.norm(q_a) * np.linalg.norm(q_b)) + 1e-6)))
+    # Lissajous loop area between lateral balance and radial shoulder motion (isolates `orbit` vs `swipe`)
+    liss_area = float(np.mean(lrb_sh[:-1] * sh_diff_l[1:] - lrb_sh[1:] * sh_diff_l[:-1])) if t_len >= 2 else 0.0
+
+    # 6. Carrier-shoulder bin stds (exact indices when f_bins==32)
+    def _col_std(arr: np.ndarray, b_idx: int, scale: float) -> float:
+        return float(arr[:, b_idx].std() * scale) if b_idx < arr.shape[1] else 0.0
+
+    b13s = _col_std(dl, 13, 100.0)
+    b14s = _col_std(dl, 14, 100.0)
+    b17s = _col_std(dl, 17, 100.0)
+    b18s = _col_std(dl, 18, 100.0)
+    r12s = _col_std(dr, 12, 400.0)
+    r14s = _col_std(dr, 14, 200.0)
+    r17s = _col_std(dr, 17, 200.0)
+    r19s = _col_std(dr, 19, 400.0)
+
+    rl_sh_ratio = float((r_sh_tot.std() + 1e-5) / (l_sh_tot.std() + 1e-5))
+    rl_out_ratio = float((rt_out.max() + 1e-5) / (lt_out.max() + 1e-5))
+
+    # 7. Static FMCW energy & stillness ratio (isolates `hold` vs `idle`)
+    zf_log = np.log1p(zm.max(1) / 1e-3)
+    zf_med = float(np.median(zf_log))
+    zf_ratio = float(zf_log.mean() / (ll_sh.mean() + 0.3))
+    b_comb = (bl / mu_l) + (br / mu_r)
+    crest = float(np.mean(np.log1p(b_comb.max(1) / (b_comb.mean(1) + 1e-6))))
+    act_sh = float(np.mean(l_sh_tot >= 0.08))
+    act_out = float(np.mean(lt_out >= 5.0))
+    f_l_max_bin = float(np.argmax(dl_ex[:, band_out].sum(0))) / max(1.0, float(band_out.sum()))
+
+    # 8. Guard ratio stats (mean, max, p90) for idle/hard_neg vs active rejection
+    if guard_ratio is None:
+        gr_mean = float(np.mean(ll_out))
+        gr_max = float(np.max(ll_out))
+        gr_p90 = float(np.percentile(ll_out, 90))
+    elif np.ndim(guard_ratio) == 0:
+        gv = float(np.log1p(max(0.0, float(guard_ratio))))
+        gr_mean = gr_max = gr_p90 = gv
+    else:
+        g_arr = np.log1p(np.maximum(0.0, pad_or_center_crop_time(np.asarray(guard_ratio, dtype=np.float64), target_t)))
+        gr_mean = float(np.mean(g_arr))
+        gr_max = float(np.max(g_arr))
+        gr_p90 = float(np.percentile(g_arr, 90))
+
+    feats = np.asarray(
+        [
+            float(ll_out.max()), float(ll_out.mean()), float(ll_out.std()), float(np.percentile(ll_out, 90)),
+            float(lr_out.max()), float(lr_out.mean()), float(lr_out.std()),
+            float(ll_sh.max()), float(ll_sh.mean()), float(ll_sh.std()), float(np.percentile(ll_sh, 90)),
+            float(lr_sh.max()), float(lr_sh.mean()), float(lr_sh.std()),
+            float(lp_l.max()), float(ln_l.max()), float(rp_l.max()), float(rn_l.max()),
+            asym_out_l, asym_out_r, asym_sh_l, asym_sh_r,
+            alt_out, alt_sh,
+            float(vl.max()) / 40.0, float(vl.min()) / 40.0, float(vl.std()) / 40.0,
+            float(vr.std()) / 40.0, v_corr,
+            _count_sign_reversals(sh_diff_l, 0.025),
+            _count_sign_reversals(sh_diff_l, 0.06),
+            _count_sign_reversals(out_diff_l, 2.0),
+            _count_sign_reversals(sh_diff_r, 0.015),
+            starts, starts_out, mid_dip, act_sh, act_out,
+            float(lrb_out.mean()), float(lrb_out.std()), float(lrb_sh.mean()), float(lrb_sh.std()),
+            lrb_slope, lrb_delta, lr_lag_sh, float(best_lag) / 8.0, best_corr, q_corr, liss_area,
+            rl_sh_ratio, rl_out_ratio,
+            b13s, b14s, b17s, b18s, r12s, r14s, r17s, r19s,
+            float(zf_log.mean()), zf_med, zf_ratio, crest, f_l_max_bin,
+            gr_mean, gr_p90,
+        ],
+        dtype=np.float32,
+    )
+    assert feats.size == PHYSICS_V2_DIM, f"Expected {PHYSICS_V2_DIM} physics v2 features, got {feats.size}"
+    return np.nan_to_num(feats, nan=0.0, posinf=0.0, neginf=0.0)
+
+
 def extract_6ch_dtw_trajectory(traj_12: np.ndarray) -> np.ndarray:
     """Projects `(12, T)` trajectory into z-normalized `(6, T)` DTW template space."""
     t = np.asarray(traj_12, dtype=np.float32)
@@ -138,26 +377,12 @@ def extract_6ch_dtw_trajectory(traj_12: np.ndarray) -> np.ndarray:
     return ((raw - mu) / sd).astype(np.float32)
 
 
-def _count_sign_reversals(x: np.ndarray, deadband: float = 0.15) -> float:
-    revs = 0
-    last_s = 0
-    for v in x:
-        if abs(float(v)) < deadband:
-            continue
-        s = 1 if v > 0 else -1
-        if last_s != 0 and s != last_s:
-            revs += 1
-        last_s = s
-    return float(revs)
-
-
 def extract_rich_kinematics(traj_12: np.ndarray) -> np.ndarray:
     """Extracts 72 physics-grounded kinematic features from `(12, 40)` trajectory."""
     t = np.asarray(traj_12, dtype=np.float32)
     c_len, t_len = t.shape
     half = t_len // 2
 
-    # 1. Per-channel summary quantiles (12 * 4 = 48)
     feats: list[float] = []
     for ci in range(c_len):
         col = t[ci]
@@ -172,7 +397,6 @@ def extract_rich_kinematics(traj_12: np.ndarray) -> np.ndarray:
     er_tot = t[2] + t[3]
     vel_l, vel_r, vel_m, lr_b, dop_r, fmcw_p = t[4], t[5], t[6], t[7], t[8], t[9]
 
-    # 2. Early vs late L/R energy handoff (4)
     feats.extend([
         float(np.mean(el_tot[:half])),
         float(np.mean(el_tot[half:])),
@@ -180,7 +404,6 @@ def extract_rich_kinematics(traj_12: np.ndarray) -> np.ndarray:
         float(np.mean(er_tot[half:])),
     ])
 
-    # 3. Signed velocity dominance pos / (pos + neg) (3)
     pos_l, neg_l = float(np.sum(t[0])), float(np.sum(t[1]))
     pos_r, neg_r = float(np.sum(t[2])), float(np.sum(t[3]))
     feats.extend([
@@ -189,7 +412,6 @@ def extract_rich_kinematics(traj_12: np.ndarray) -> np.ndarray:
         (pos_l + pos_r) / (pos_l + pos_r + neg_l + neg_r + 1e-6),
     ])
 
-    # 4. Sign reversal counts (4)
     feats.extend([
         _count_sign_reversals(vel_m, 0.18),
         _count_sign_reversals(vel_l, 0.18),
@@ -197,7 +419,6 @@ def extract_rich_kinematics(traj_12: np.ndarray) -> np.ndarray:
         _count_sign_reversals(lr_b, 0.12),
     ])
 
-    # 5. Burst count, inter-burst gap, burst width, active fraction (4)
     b_th = max(float(np.mean(dop_r) + 0.55 * np.std(dop_r)), 0.8)
     above = (dop_r >= b_th).astype(np.int32)
     starts = np.where((above[1:] == 1) & (above[:-1] == 0))[0] + 1
@@ -219,7 +440,6 @@ def extract_rich_kinematics(traj_12: np.ndarray) -> np.ndarray:
     active_frac = float(np.mean(above))
     feats.extend([burst_count, gap, width, active_frac])
 
-    # 6. L<->R cross-correlation lag peak (2)
     lc = el_tot - float(np.mean(el_tot))
     rc = er_tot - float(np.mean(er_tot))
     denom = float(np.linalg.norm(lc) * np.linalg.norm(rc)) + 1e-6
@@ -239,7 +459,6 @@ def extract_rich_kinematics(traj_12: np.ndarray) -> np.ndarray:
             best_lag = lag
     feats.extend([float(best_lag) / 6.0, float(best_corr if best_corr > -0.9 else 0.0)])
 
-    # 7. Lateral balance vs velocity quadrature (orbit!), span, delta (3)
     lrb_c = lr_b - float(np.mean(lr_b))
     vm_c = vel_m - float(np.mean(vel_m))
     quad_corr = float(np.dot(lrb_c, vm_c) / (float(np.linalg.norm(lrb_c) * np.linalg.norm(vm_c)) + 1e-6))
@@ -247,7 +466,6 @@ def extract_rich_kinematics(traj_12: np.ndarray) -> np.ndarray:
     lr_delta = float(np.mean(lr_b[half:]) - np.mean(lr_b[:half]))
     feats.extend([abs(quad_corr), lr_span, lr_delta])
 
-    # 8. Energy centroid time, velocity dynamic range, FMCW stillness ratio, L/R corr (4)
     w_e = np.maximum(0.0, dop_r - float(np.min(dop_r)))
     t_grid = np.linspace(0.0, 1.0, t_len, dtype=np.float32)
     centroid_t = float(np.sum(t_grid * w_e) / (np.sum(w_e) + 1e-6))
@@ -261,11 +479,7 @@ def extract_rich_kinematics(traj_12: np.ndarray) -> np.ndarray:
 
 
 class MiniROCKETExtractor:
-    """Deterministic pure-NumPy multi-scale MiniROCKET + 72-d kinematics (`576` features total).
-
-    Uses the canonical 84 ternary `{-1, +2}` kernels of length 9 across dilations `{1, 2, 4}`,
-    extracting PPV (Proportion of Positive Values) and Max per kernel (`84 * 3 * 2 = 504` features).
-    """
+    """Deterministic pure-NumPy multi-scale MiniROCKET + 72-d kinematics (`576` features total)."""
 
     def __init__(
         self,
@@ -277,10 +491,8 @@ class MiniROCKETExtractor:
         self.dilations = tuple(int(d) for d in dilations)
         self.seed = int(seed)
 
-        # Canonical C(9, 3) = 84 MiniROCKET binary/ternary kernels
         combos = list(itertools.combinations(range(9), 3))
         rng = np.random.default_rng(self.seed)
-        # Randomly assign each kernel to a channel mix (2-3 active channels) for fast multivariate mixing
         self.kernels = np.zeros((len(combos), self.in_channels, 9), dtype=np.float32)
         for ki, pos_idx in enumerate(combos):
             k_vec = np.full(9, -1.0, dtype=np.float32)
@@ -291,7 +503,6 @@ class MiniROCKETExtractor:
             weights /= float(np.sum(weights)) + 1e-6
             for c_i, w_i in zip(ch_sel.tolist(), weights.tolist()):
                 self.kernels[ki, c_i] = k_vec * w_i
-        # Fixed zero-centered biases spread across quantiles [-0.45, +0.45]
         self.biases = np.linspace(-0.45, 0.45, len(combos), dtype=np.float32)
         rng.shuffle(self.biases)
 
@@ -300,16 +511,14 @@ class MiniROCKETExtractor:
         return len(self.biases) * len(self.dilations) * 2 + 72
 
     def transform_one(self, traj_12: np.ndarray) -> np.ndarray:
-        """Transforms a single `(12, T)` trajectory into a `(576,)` float32 feature vector."""
         x = np.asarray(traj_12, dtype=np.float32)
-        # Per-channel z-norm stabilizes cross-room scale shifts before convolutions
         mu = x.mean(axis=1, keepdims=True)
         sd = np.maximum(x.std(axis=1, keepdims=True), 1e-3)
         xn = (x - mu) / sd
         c_len, t_len = xn.shape
 
         rocket_parts: list[np.ndarray] = []
-        k_flat = self.kernels.reshape(self.kernels.shape[0], -1)  # (84, C*9)
+        k_flat = self.kernels.reshape(self.kernels.shape[0], -1)
         for d in self.dilations:
             eff_len = 8 * d + 1
             if eff_len > t_len:
@@ -318,13 +527,10 @@ class MiniROCKETExtractor:
             else:
                 pad_half = (eff_len - 1) // 2
                 xp = np.pad(xn, ((0, 0), (pad_half, pad_half)), mode="edge")
-            # Build strided `(N_win, C*9)` matrix cleanly via indexing
             n_win = xp.shape[1] - eff_len + 1
             idx = np.arange(n_win)[:, None] + (np.arange(9) * d)[None, :]
-            # Gather: (C, N_win, 9) -> (N_win, C*9)
             patches = xp[:, idx].transpose(1, 0, 2).reshape(n_win, c_len * 9)
-            # Single BLAS matmul for all 84 kernels simultaneously!
-            resp = patches @ k_flat.T - self.biases[None, :]  # (N_win, 84)
+            resp = patches @ k_flat.T - self.biases[None, :]
             ppv = (resp > 0.0).mean(axis=0).astype(np.float32)
             mx = resp.max(axis=0).astype(np.float32)
             rocket_parts.append(ppv)
@@ -340,16 +546,15 @@ class MiniROCKETExtractor:
 
 PHYSICS_DIM = 18
 
-# Projection fallback for legacy 72-d / 168-d live shots loaded from older room profiles
 _LEGACY_IDX_18: tuple[int, ...] = (
-    4 * 4 + 1, 4 * 4 + 2,  # vel_l std, max
-    5 * 4 + 1, 5 * 4 + 2,  # vel_r std, max
-    6 * 4 + 0, 6 * 4 + 1, 6 * 4 + 2,  # vel_m mean, std, max
-    7 * 4 + 1, 7 * 4 + 2,  # lr_b std, max
-    8 * 4 + 1, 8 * 4 + 2,  # dop_r std, max
-    9 * 4 + 1, 9 * 4 + 2,  # fmcw_p std, max
-    55, 57, 58,  # rev_vm, rev_vr, rev_lr
-    59, 60,  # burst_cnt, burst_gap
+    4 * 4 + 1, 4 * 4 + 2,
+    5 * 4 + 1, 5 * 4 + 2,
+    6 * 4 + 0, 6 * 4 + 1, 6 * 4 + 2,
+    7 * 4 + 1, 7 * 4 + 2,
+    8 * 4 + 1, 8 * 4 + 2,
+    9 * 4 + 1, 9 * 4 + 2,
+    55, 57, 58,
+    59, 60,
 )
 
 
@@ -369,28 +574,7 @@ def downsample_dtw_20(traj_6: np.ndarray) -> np.ndarray:
 
 
 def extract_compact_physics_signature(traj_12: np.ndarray) -> np.ndarray:
-    """Extracts 18 orthogonal physical gesture cues separating all 7 gestures from 2–3 shots/class.
-
-    Dims:
-      0: signed velocity integral (`mean(vel_m)`)
-      1: pos vs neg Doppler asymmetry `(E_pos - E_neg) / (E_pos + E_neg + eps)`
-      2: peak positive velocity (`max(vel_m)`)
-      3: peak negative velocity (`min(vel_m)`)
-      4: Left velocity std
-      5: Right velocity std
-      6: Mean velocity std
-      7: velocity sign-reversal count (oscillation: `wave` / `orbit`)
-      8: alternating energy balance `min(E_pos, E_neg) / max(E_pos, E_neg, eps)`
-      9: temporal burst count (`double_tap`)
-     10: mid-window dip ratio (`double_tap` valley depth)
-     11: L-R lateral balance swing (`max(lr) - min(lr)` for `swipe` / `orbit`)
-     12: L-R lateral balance std
-     13: L-R peak arrival lag `(argmax(E_R) - argmax(E_L)) / T` (`swipe`)
-     14: L-R quadrature circularity `1 - |corr(lr, vel_m)|` (`orbit`)
-     15: static hold score `mean(fmcw_prom) / (mean(|vel_m|) + 0.15)` (`hold`)
-     16: active burst duration fraction
-     17: mean spectral crest factor
-    """
+    """Extracts 18 orthogonal physical gesture cues separating all 7 gestures from 2–3 shots/class."""
     t = np.asarray(traj_12, dtype=np.float32)
     t_len = max(1, t.shape[1])
 
@@ -416,7 +600,6 @@ def extract_compact_physics_signature(traj_12: np.ndarray) -> np.ndarray:
     vel_revs = _count_sign_reversals(vel_m, deadband=0.14)
     alt_energy = min(e_pos, e_neg) / (max(e_pos, e_neg) + 1e-6)
 
-    # Burst count & mid-window valley dip ratio (isolates `double_tap`)
     b_th = max(float(np.mean(dop_r) + 0.50 * np.std(dop_r)), 0.75)
     above = (dop_r >= b_th).astype(np.int32)
     starts = np.where((above[1:] == 1) & (above[:-1] == 0))[0] + 1
@@ -443,24 +626,12 @@ def extract_compact_physics_signature(traj_12: np.ndarray) -> np.ndarray:
 
     vec = np.asarray(
         [
-            vel_int,
-            asym,
-            peak_pos,
-            peak_neg,
-            vel_l_std,
-            vel_r_std,
-            vel_m_std,
-            vel_revs,
-            alt_energy,
-            burst_count,
-            mid_dip,
-            lr_swing,
-            lr_std,
-            lr_lag,
-            quad,
-            hold_score,
-            dur_frac,
-            crest_m,
+            vel_int, asym, peak_pos, peak_neg,
+            vel_l_std, vel_r_std, vel_m_std,
+            vel_revs, alt_energy,
+            burst_count, mid_dip,
+            lr_swing, lr_std, lr_lag, quad,
+            hold_score, dur_frac, crest_m,
         ],
         dtype=np.float32,
     )
@@ -480,7 +651,6 @@ def _to_physics_18(vec: np.ndarray) -> np.ndarray:
 
 
 def extract_room_signature(traj_12: np.ndarray) -> np.ndarray:
-    """Alias returning the compact 18-d orthogonal physical gesture vector."""
     return extract_compact_physics_signature(traj_12)
 
 
@@ -494,12 +664,7 @@ def compute_room_match_logits(
     kin_scale: float = 5.5,
     motion_active: bool = True,
 ) -> tuple[np.ndarray, int]:
-    """Sharp room-first logits blending compact 18-d orthogonal physics + 20-frame banded DTW.
-
-    Auto-calibrates softmax scale from locked shots' own within-vs-between distance gap so
-    true matches reach 0.68–0.95 confidence cleanly while ambiguous noise stays low.
-    Returns `(logits_8, num_locked_non_idle_gestures)`.
-    """
+    """Sharp room-first logits blending compact 18-d orthogonal physics + 20-frame banded DTW."""
     q_dtw = downsample_dtw_20(traj_6)
     q_raw = _to_physics_18(kin_vec)
 
@@ -516,7 +681,6 @@ def compute_room_match_logits(
     if len(all_vecs) >= 2:
         mat = np.stack(all_vecs, axis=0)
         mu_room = mat.mean(axis=0)
-        # Variance floor 0.25 prevents tiny noise dimensions from dominating distance!
         sd_room = np.maximum(mat.std(axis=0), 0.25)
     elif idle_kin_baseline is not None:
         mu_room = _to_physics_18(idle_kin_baseline)
@@ -528,7 +692,6 @@ def compute_room_match_logits(
     q_c = (q_raw - mu_room) / sd_room
     q_norm = float(np.linalg.norm(q_c)) + 1e-6
 
-    # Auto-calibrate logit sharpness from locked shots' own within-vs-between cosine gap
     eff_scale = float(kin_scale)
     if len(per_class) >= 2:
         cens = {
@@ -587,7 +750,6 @@ def compute_room_match_logits(
             c_norm = float(np.linalg.norm(cen)) + 1e-6
             cos_c = float(np.dot(q_c, cen) / (q_norm * c_norm))
             dist_c = float(np.linalg.norm(q_c - cen)) / np.sqrt(float(PHYSICS_DIM))
-            # Blend centroid cosine with nearest-shot cosine for robustness to speed variation
             cos_nn = max(
                 float(np.dot(q_c, sv) / (q_norm * (float(np.linalg.norm(sv)) + 1e-6)))
                 for sv in std_vs
@@ -609,8 +771,6 @@ def banded_dtw_distance(a: np.ndarray, b: np.ndarray, band: int = 4) -> float:
     _, t_a = a.shape
     _, t_b = b.shape
     eff_band = max(int(band), abs(t_a - t_b))
-    # Precompute pairwise squared Euclidean cost matrix (T_a, T_b)
-    # ||a - b||^2 = ||a||^2 + ||b||^2 - 2 a^T b
     a2 = np.sum(a * a, axis=0)[:, None]
     b2 = np.sum(b * b, axis=0)[None, :]
     cost = np.maximum(0.0, a2 + b2 - 2.0 * (a.T @ b))
@@ -666,7 +826,6 @@ class DTWTemplateBank:
         labels: np.ndarray,
         medoids_per_class: int = 2,
     ) -> DTWTemplateBank:
-        """Selects up to `medoids_per_class` representative real trajectories per class."""
         for cls_i, g in enumerate(PING_GESTURES):
             idx = np.where(labels == cls_i)[0]
             if idx.size == 0:
@@ -677,13 +836,11 @@ class DTWTemplateBank:
             if n <= medoids_per_class:
                 self.base_templates[g] = [subset[k].copy() for k in range(n)]
                 continue
-            # Compute mean vector distances quickly to pick diverse medoids (no O(n^2) DTW stall)
             flat = subset.reshape(n, -1)
             dist_mat = np.linalg.norm(flat[:, None, :] - flat[None, :, :], axis=2)
             med1 = int(np.argmin(dist_mat.sum(axis=1)))
             chosen = [med1]
             while len(chosen) < medoids_per_class:
-                # Pick farthest-from-chosen central candidate for coverage of fast/slow reps
                 min_to_chosen = np.min(dist_mat[:, chosen], axis=1)
                 scores = min_to_chosen - 0.35 * (dist_mat.mean(axis=1))
                 scores[chosen] = -1e9
@@ -702,18 +859,16 @@ class DTWTemplateBank:
         self.live_templates = {g: [] for g in PING_GESTURES}
 
     def predict_logits(self, traj_6: np.ndarray, live_boost: float = 0.85) -> np.ndarray:
-        """Returns 8-class similarity logits (`-min_dtw_dist / temperature`)."""
-        q = np.asarray(traj_6, dtype=np.float32)
+        q = downsample_dtw_20(np.asarray(traj_6, dtype=np.float32))
         logits = np.full(len(PING_GESTURES), -4.0, dtype=np.float32)
         for ci, g in enumerate(PING_GESTURES):
             best = 1e9
             for tmpl in self.base_templates[g]:
-                d = banded_dtw_distance(q, tmpl, band=self.band)
+                d = banded_dtw_distance(q, downsample_dtw_20(tmpl), band=self.band)
                 if d < best:
                     best = d
             for tmpl in self.live_templates[g]:
-                # Slight bonus for room-matched live templates captured during Viva Room Lock
-                d = banded_dtw_distance(q, tmpl, band=self.band) * live_boost
+                d = banded_dtw_distance(q, downsample_dtw_20(tmpl), band=self.band) * live_boost
                 if d < best:
                     best = d
             if best < 1e8:

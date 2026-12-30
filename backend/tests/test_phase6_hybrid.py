@@ -408,3 +408,133 @@ def test_phase66_balanced_velocity_31cms_at_33x_triggers_burst_and_exits_idle(tm
     assert sig.shape == (18,)
     assert np.all(np.isfinite(sig))
 
+
+def test_phase8_carrier_suppression_and_peak_centering_parity() -> None:
+    from ping_backend.features import center_burst_on_peak
+    from ping_backend.rocket_dtw import PHYSICS_V2_DIM, extract_v2_physics_features
+
+    # Synthetic idle spectrogram with massive static Hann carrier leakage in bins 13..18
+    dl = np.full((40, 32), 0.0001, dtype=np.float32)
+    dr = np.full((40, 32), 0.00005, dtype=np.float32)
+    for b, v in ((13, 0.064), (14, 0.185), (15, 0.50), (16, 0.50), (17, 0.185), (18, 0.064)):
+        dl[:, b] = v
+        dr[:, b] = v
+    zf = np.full((40, 64), 0.0003, dtype=np.complex64)
+
+    # Idle with huge carrier leakage should stay near 0 outer energy & not trigger bogus shift
+    _, _, _, shift_idle = center_burst_on_peak(dl, dr, zf, 0.003, 0.001)
+    assert shift_idle == 0
+    pv_idle = extract_v2_physics_features(dl, dr, zf, 0.003, 0.001, align_motion=False)
+    assert pv_idle.shape == (PHYSICS_V2_DIM,)
+    assert np.all(np.isfinite(pv_idle))
+
+    # Add an asymmetric off-center push burst at frame 10 -> centers toward frame ~20 & shows positive asym!
+    dl_push = dl.copy()
+    dl_push[8:13, 20:24] += 0.08
+    dl_al, _, _, shift_push = center_burst_on_peak(dl_push, dr, zf, 0.003, 0.001)
+    assert shift_push > 4
+    pv_push = extract_v2_physics_features(dl_al, dr, zf, 0.003, 0.001, align_motion=False)
+    assert pv_push[0] > pv_idle[0] + 1.0  # outer peak log energy jumps clearly above idle
+    assert pv_push[18] > 0.5  # outer positive asymmetry (push)
+
+
+def test_phase8_no_wave_collapse_bundle_metadata_and_sync_room_lock(tmp_path: Path) -> None:
+    import csv
+    from ping_backend.classifier import KinematicSample
+    from ping_backend.sonar_engine import SonarFrame
+
+    root = Path("ml/recordings")
+    manifest = root / "manifest.csv"
+    if not manifest.is_file():
+        return
+    rows = [r for r in csv.DictReader(manifest.open()) if r.get("engine_version") == "phase6_100hz"]
+    if len(rows) < 60:
+        return
+
+    prof_path = tmp_path / "live_room_profile.npz"
+    clf = PingNetONNXClassifier(
+        model_path="ml/artifacts/pingnet.onnx",
+        proto_path="ml/artifacts/prototypes.npz",
+        hybrid_bundle_path="ml/artifacts/hybrid_bundle.npz",
+        live_room_profile_path=prof_path,
+    )
+    assert clf.bundle_engine_version == "phase6_100hz"
+    clf.save_live_room_profile(prof_path)
+
+    env_prof = ENVIRONMENT_PROFILES["balanced"]
+    neg_out = np.arange(32) <= 12
+    pos_out = np.arange(32) >= 19
+    band_out = neg_out | pos_out
+    freqs = np.linspace(-160.0, 160.0, 32)
+    fb = freqs[band_out]
+
+    fired_counts: dict[str, int] = {}
+    distinct_correct: set[str] = set()
+    idle_fp = 0
+    idle_tot = 0
+    for r in rows:
+        d = np.load(root / r["path"], allow_pickle=False)
+        dl, dr, zf = d["doppler_l"], d["doppler_r"], d["complex_fast"]
+        rmu, rsig = d["room_mu"], d["room_sigma"]
+        dl_mu, dr_mu = float(d["doppler_l_mu"]), float(d["doppler_r_mu"])
+        clf.reset()
+        dl_pad = np.repeat(np.percentile(dl, 15, axis=0, keepdims=True), 40, axis=0)
+        dr_pad = np.repeat(np.percentile(dr, 15, axis=0, keepdims=True), 40, axis=0)
+        zf_pad = np.repeat(zf[:1] * 0.1, 40, axis=0)
+        seq_dl = np.concatenate([dl_pad, dl, dl_pad[:25]], axis=0)
+        seq_dr = np.concatenate([dr_pad, dr, dr_pad[:25]], axis=0)
+        seq_zf = np.concatenate([zf_pad, zf, zf_pad[:25]], axis=0)
+
+        pred = "idle"
+        for fi in range(len(seq_dl)):
+            lp = float(np.sum(seq_dl[fi, pos_out]))
+            ln = float(np.sum(seq_dl[fi, neg_out]))
+            rp = float(np.sum(seq_dr[fi, pos_out]))
+            rn = float(np.sum(seq_dr[fi, neg_out]))
+            d_rat = max((lp + ln) / (dl_mu + 1e-6), (rp + rn) / (dr_mu + 1e-6))
+            bl = seq_dl[fi, band_out]
+            br = seq_dr[fi, band_out]
+            vl = float((bl @ fb) / (bl.sum() + 1e-12)) * (34300.0 / (2.0 * 17100.0))
+            vr = float((br @ fb) / (br.sum() + 1e-12)) * (34300.0 / (2.0 * 18500.0))
+            fr = SonarFrame(
+                timestamp=fi * 0.04, frame_index=fi, locked=True, direct_bin=0,
+                raw_mag=np.abs(seq_zf[fi]), z_fast=seq_zf[fi], z_slow=seq_zf[fi],
+                fast_mag=np.abs(seq_zf[fi]), fast_energy_z=np.zeros(64), sonar_row=[0.0] * 64,
+                calibrating=False, calibration_progress=1.0, calibrated=True, gross_motion_z=0.0,
+                environment_mode="auto", active_environment="balanced", profile=env_prof,
+                guard_rms=0.001, ambient_noise_db=-55.0, noise_gated=False,
+                e_l_pos=lp, e_l_neg=ln, e_r_pos=rp, e_r_neg=rn,
+                vel_l_cms=vl, vel_r_cms=vr, lr_balance=0.0,
+                doppler_ratio_l=(lp + ln) / (dl_mu + 1e-6), doppler_ratio_r=(rp + rn) / (dr_mu + 1e-6),
+                doppler_ratio=d_rat, doppler_spec_l=seq_dl[fi], doppler_spec_r=seq_dr[fi],
+                cw_r_slow=0j, left_snr_db=55.0, right_snr_db=55.0, stereo_mode=True,
+                subframe_kinematics=np.zeros((4, 8), dtype=np.float32), ultrasonic_guard_ratio=2.5,
+            )
+            clf.push_frame(fr, rmu, rsig, dl_mu, dr_mu)
+            res = clf.update(
+                KinematicSample(
+                    timestamp=fi * 0.04, hand_cm=30.0, hand_vel_cms=0.5 * (vl + vr),
+                    energy_z=4.0, spectral_spread=0.2, present=True, calibrating=False,
+                    hand_locked=False, noise_gated=False, doppler_ratio=d_rat, fmcw_locked=False,
+                ),
+                profile=env_prof,
+            )
+            if fi >= 40 and res.gesture != "idle":
+                pred = res.gesture
+                break
+        if r["label"] == "idle":
+            idle_tot += 1
+            if pred != "idle":
+                idle_fp += 1
+        elif pred != "idle":
+            fired_counts[pred] = fired_counts.get(pred, 0) + 1
+            if pred == r["label"]:
+                distinct_correct.add(pred)
+
+    total_fired = max(1, sum(fired_counts.values()))
+    max_share = max(v / total_fired for v in fired_counts.values())
+    assert max_share <= 0.35, f"Wave/class collapse detected: {fired_counts}"
+    assert len(distinct_correct) >= 5, f"Expected >=5/7 distinct gestures firing correctly: {distinct_correct} ({fired_counts})"
+    assert (idle_fp / max(1, idle_tot)) <= 0.15, f"Idle/HN FP too high: {idle_fp}/{idle_tot}"
+
+

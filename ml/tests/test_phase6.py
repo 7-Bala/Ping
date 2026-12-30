@@ -131,3 +131,28 @@ def test_load_real_phase6_arrays_env_tier_filter(tmp_path) -> None:
 
     mf_all, _, _, _, _, _ = load_real_phase6_arrays(tmp_path, engine_version="phase6_100hz", env_tier_filter="all")
     assert len(mf_all) == 2
+
+
+def test_class_aware_robucir_preserves_idle_hold_and_stereo_balance() -> None:
+    rng = np.random.default_rng(123)
+    # Idle tensor: zero Doppler, with a strong outlier hard-negative spike passed as bg_pool
+    idle_x = np.zeros((5, 40, 32), dtype=np.float32)
+    spike_bg = np.full((1, 5, 40, 32), 5.0, dtype=np.float32)
+    aug_idle = augment_robucir_tensor(idle_x, rng, hn_bg_pool=spike_bg, label_name="idle")
+    assert float(aug_idle[:2].max()) < 0.08, "idle must not receive injected Doppler spikes"
+
+    # Hold tensor: static FMCW channel 4 must be preserved
+    hold_x = np.zeros((5, 40, 32), dtype=np.float32)
+    hold_x[4] = 2.5
+    aug_hold = augment_robucir_tensor(hold_x, rng, hn_bg_pool=spike_bg, label_name="hold")
+    assert float(aug_hold[4].mean()) > 2.2, "hold static FMCW must be preserved"
+
+    # Swipe tensor: L/R energy ratio must stay tightly preserved
+    swipe_x = np.zeros((5, 40, 32), dtype=np.float32)
+    swipe_x[0] = 2.0
+    swipe_x[1] = 0.5
+    swipe_x[2] = swipe_x[1] - swipe_x[0]
+    aug_swipe = augment_robucir_tensor(swipe_x, rng, hn_bg_pool=None, label_name="swipe")
+    orig_ratio = 2.0 / 0.5
+    new_ratio = float(aug_swipe[0].mean()) / max(0.05, float(aug_swipe[1].mean()))
+    assert 3.0 <= new_ratio <= 5.2, f"swipe L/R ratio distorted: {new_ratio:.2f} vs {orig_ratio:.2f}"

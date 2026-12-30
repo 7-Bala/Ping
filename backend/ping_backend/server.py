@@ -93,13 +93,17 @@ class PingPipelineRuntime:
         return True
 
     def sync_medoids_to_room_lock(self) -> dict[str, object]:
-        """Copies freshly trained DTW medoids from hybrid_bundle into live_room_profile."""
+        """Copies freshly trained DTW medoids from hybrid_bundle into live_room_profile cleanly."""
         if self.onnx_classifier is None or not self.onnx_classifier.available:
             return {"synced": False, "error": "ONNX classifier unavailable"}
         clf = self.onnx_classifier
         clf.reset_adaptation()
         clf.save_live_room_profile()
-        return {"synced": True, "roomProfileLoaded": clf.room_profile_loaded}
+        return {
+            "synced": True,
+            "roomProfileLoaded": clf.room_profile_loaded,
+            "bundleEngineVersion": clf.bundle_engine_version,
+        }
 
     @property
     def classifier_mode(self) -> ClassifierMode:
