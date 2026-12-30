@@ -382,6 +382,8 @@ class PingPipelineRuntime:
             lastShotPeakRatio=(
                 self.onnx_classifier.last_shot_peak_ratio if self.onnx_classifier is not None else 0.0
             ),
+            calibratedEnvTier=self.studio.calibrated_env_tier,
+            calibratedNoiseDb=self.studio.calibrated_noise_db,
         )
 
     async def _broadcast(self, text: str) -> None:
@@ -488,7 +490,23 @@ def create_app(
             spuMode=spu_snap.spu_mode,
             leftFreqs=list(config.f_left_tones),
             rightFreqs=list(config.f_right_tones),
+            calibratedEnvTier=runtime.studio.calibrated_env_tier,
+            calibratedNoiseDb=runtime.studio.calibrated_noise_db,
         )
+
+    @app.get("/api/studio/room-noise-status")
+    async def studio_room_noise_status() -> dict[str, object]:
+        return runtime.studio.get_room_noise_status()
+
+    @app.post("/api/studio/simulate-disturbance")
+    async def studio_simulate_disturbance() -> JSONResponse:
+        if not config.mock_audio:
+            return JSONResponse(status_code=403, content={"ok": False, "error": "Mock mode only"})
+        runtime.studio.mark_disturbance(delta_db=14.0)
+        if runtime.engine.mock_source is not None:
+            for _ in range(10):
+                runtime.engine.mock_source.inject_clap(1.2)
+        return JSONResponse(status_code=200, content={"ok": True})
 
     @app.post("/api/studio/save-clip")
     async def studio_save_clip(req: SaveClipRequest) -> JSONResponse:
@@ -496,16 +514,20 @@ def create_app(
         return JSONResponse(status_code=code, content=payload)
 
     @app.delete("/api/studio/last-clip")
-    async def studio_delete_last_clip(room: str | None = None) -> JSONResponse:
-        code, payload = runtime.studio.delete_last_clip(room=room)
+    async def studio_delete_last_clip(
+        room: str | None = None,
+        user: str | None = None,
+    ) -> JSONResponse:
+        code, payload = runtime.studio.delete_last_clip(room=room, user=user)
         return JSONResponse(status_code=code, content=payload)
 
     @app.get("/api/studio/dataset-stats")
     async def studio_dataset_stats(
         room: str | None = None,
+        user: str | None = None,
         engine: str = ENGINE_VERSION,
     ) -> dict[str, object]:
-        return runtime.studio.get_dataset_stats(room=room, engine=engine)
+        return runtime.studio.get_dataset_stats(room=room, user=user, engine=engine)
 
     @app.post("/api/studio/retrain")
     async def studio_retrain(req: RetrainRequest) -> JSONResponse:

@@ -75,6 +75,10 @@ class PingTelemetry(BaseModel):
     gateStatus: str = "Ready"
     lastShotPeakRatio: float = 0.0
 
+    # Phase 7.5 calibrated room acoustic tier & noise baseline
+    calibratedEnvTier: EnvironmentName = "balanced"
+    calibratedNoiseDb: float = -60.0
+
     @model_validator(mode="after")
     def _validate_probabilities(self) -> PingTelemetry:
         for g in PING_GESTURES:
@@ -112,3 +116,5 @@ class HealthResponse(BaseModel):
     spuMode: str = "acoustic_only"
     leftFreqs: list[float] = Field(default_factory=list)
     rightFreqs: list[float] = Field(default_factory=list)
+    calibratedEnvTier: EnvironmentName = "balanced"
+    calibratedNoiseDb: float = -60.0

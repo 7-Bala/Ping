@@ -183,6 +183,13 @@ function parseIncomingTelemetry(raw: string, fallback: PingTelemetry): PingTelem
       typeof parsed.lastShotPeakRatio === 'number' && Number.isFinite(parsed.lastShotPeakRatio)
         ? Math.max(0, parsed.lastShotPeakRatio)
         : fallback.lastShotPeakRatio ?? 0,
+    calibratedEnvTier: isEnvironmentName(parsed.calibratedEnvTier)
+      ? parsed.calibratedEnvTier
+      : fallback.calibratedEnvTier,
+    calibratedNoiseDb:
+      typeof parsed.calibratedNoiseDb === 'number' && Number.isFinite(parsed.calibratedNoiseDb)
+        ? parsed.calibratedNoiseDb
+        : fallback.calibratedNoiseDb,
   };
 }
 

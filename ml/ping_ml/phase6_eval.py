@@ -82,6 +82,7 @@ def load_real_phase6_arrays(
     data_dir: str | Path,
     engine_version: str | None = None,
     room_filter: str | None = None,
+    env_tier_filter: str | None = None,
 ) -> tuple[pd.DataFrame, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Loads real `.npz` clips into aligned Doppler-first `(5, 40, 32)` tensors + `(12, 40)` trajectories."""
     root = Path(data_dir)
@@ -97,9 +98,22 @@ def load_real_phase6_arrays(
         allowed = {r.strip() for r in room_filter.split(",") if r.strip()}
         if allowed:
             manifest = manifest[manifest["room"].astype(str).isin(allowed)].reset_index(drop=True)
+    if env_tier_filter and env_tier_filter != "all":
+        allowed_tiers = {t.strip().lower() for t in env_tier_filter.split(",") if t.strip()}
+        if allowed_tiers:
+            if "env_tier" in manifest.columns:
+                tier_col = manifest["env_tier"].fillna(
+                    manifest["active_environment"] if "active_environment" in manifest.columns else "balanced"
+                ).astype(str).str.lower()
+            elif "active_environment" in manifest.columns:
+                tier_col = manifest["active_environment"].fillna("balanced").astype(str).str.lower()
+            else:
+                tier_col = pd.Series(["balanced"] * len(manifest), index=manifest.index)
+            manifest = manifest[tier_col.isin(allowed_tiers)].reset_index(drop=True)
     if len(manifest) == 0:
         raise ValueError(
-            f"No clips found in {root} matching engine_version={engine_version!r}, room_filter={room_filter!r}"
+            f"No clips found in {root} matching engine_version={engine_version!r}, "
+            f"room_filter={room_filter!r}, env_tier_filter={env_tier_filter!r}"
         )
 
     xs: list[np.ndarray] = []
@@ -519,8 +533,11 @@ def write_studio_readiness(
     rooms: list[str],
     engine_version: str | None,
     loro_macro_f1: float | None = None,
+    env_tier_counts: dict[str, int] | None = None,
+    user_counts: dict[str, int] | None = None,
+    per_tier_idle_fpr: dict[str, float] | None = None,
 ) -> dict[str, Any]:
-    """Exports `studio_readiness.json` consumed by the Phase 7 Training Studio scorecard."""
+    """Exports `studio_readiness.json` consumed by the Phase 7 / 7.5 Training Studio scorecard."""
     overall_f1 = float(f1_score(y_true, y_pred, average="macro", zero_division=0))
     hn_fpr = _idle_fpr(y_true, y_pred, mask=hn_mask) if np.any(hn_mask) else _idle_fpr(y_true, y_pred)
     pc_vals = f1_score(y_true, y_pred, labels=list(range(len(PING_GESTURES))), average=None, zero_division=0)
@@ -552,6 +569,9 @@ def write_studio_readiness(
         "rooms": rooms,
         "engineVersion": engine_version or "all",
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "envTierCounts": dict(env_tier_counts) if env_tier_counts is not None else {},
+        "userCounts": dict(user_counts) if user_counts is not None else {},
+        "perTierIdleFpr": dict(per_tier_idle_fpr) if per_tier_idle_fpr is not None else {},
         "perClass": per_class,
     }
     reports_dir.mkdir(parents=True, exist_ok=True)
@@ -571,6 +591,7 @@ def run_phase6(
     seed: int = 42,
     engine_version: str | None = None,
     room_filter: str | None = None,
+    env_tier_filter: str | None = None,
 ) -> dict[str, Any]:
     art = Path(artifacts_dir)
     rep = Path(reports_dir)
@@ -579,12 +600,26 @@ def run_phase6(
     dev = select_device(device_pref)
 
     manifest, x_all, tr12_all, tr6_all, y_all, abs_paths = load_real_phase6_arrays(
-        data_dir, engine_version=engine_version, room_filter=room_filter
+        data_dir,
+        engine_version=engine_version,
+        room_filter=room_filter,
+        env_tier_filter=env_tier_filter,
     )
     sublabels = manifest["sublabel"].astype(str).to_numpy() if "sublabel" in manifest.columns else manifest["label"].astype(str).to_numpy()
-    hn_mask = sublabels == "hard_negative"
+    hn_mask = np.isin(sublabels, ["hard_negative", "hostel_ambient_auto"])
     rooms = sorted(manifest["room"].astype(str).unique().tolist())
     users = sorted(manifest["user"].astype(str).unique().tolist())
+    if "env_tier" in manifest.columns:
+        tier_series = manifest["env_tier"].fillna(
+            manifest["active_environment"] if "active_environment" in manifest.columns else "balanced"
+        ).astype(str).str.lower()
+    elif "active_environment" in manifest.columns:
+        tier_series = manifest["active_environment"].fillna("balanced").astype(str).str.lower()
+    else:
+        tier_series = pd.Series(["balanced"] * len(manifest), index=manifest.index)
+    env_tiers = tier_series.to_numpy()
+    env_tier_counts = {t: int(np.sum(env_tiers == t)) for t in ("quiet", "balanced", "loud")}
+    user_counts = {u: int(np.sum(manifest["user"].astype(str).to_numpy() == u)) for u in users}
 
     print(f"[0/5] Loaded {len(manifest)} real clips ({int(np.sum(hn_mask))} hard negatives) | device={dev}")
     print(f"[1/5] Pretraining PingNet on {pretrain_samples} physics-varied Doppler-first synthetic clips...")
@@ -847,6 +882,12 @@ def run_phase6(
             loro_pred[te_mask] = np.argmax(lo_te, axis=1)
         loro_f1 = float(f1_score(y_all, loro_pred, average="macro", zero_division=0))
 
+    per_tier_idle_fpr: dict[str, float] = {}
+    for tier_name in ("quiet", "balanced", "loud"):
+        t_idle_mask = (env_tiers == tier_name) & (y_all == IDLE_IDX)
+        if np.any(t_idle_mask):
+            per_tier_idle_fpr[tier_name] = round(_idle_fpr(y_all, hybrid_oof, mask=(env_tiers == tier_name)), 2)
+
     readiness = write_studio_readiness(
         reports_dir=rep,
         y_true=y_all,
@@ -855,6 +896,9 @@ def run_phase6(
         rooms=rooms,
         engine_version=engine_version,
         loro_macro_f1=loro_f1,
+        env_tier_counts=env_tier_counts,
+        user_counts=user_counts,
+        per_tier_idle_fpr=per_tier_idle_fpr,
     )
 
     _render_phase6_charts(results, y_all, hybrid_oof, lats_ms, rep, len(manifest), rooms[0])
@@ -876,6 +920,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--engine-version", default=None)
     parser.add_argument("--room-filter", default=None)
+    parser.add_argument("--env-tier-filter", default="all", choices=["all", "quiet", "balanced", "loud"])
     args = parser.parse_args()
     run_phase6(
         data_dir=args.data_dir,
@@ -889,6 +934,7 @@ def main() -> None:
         seed=args.seed,
         engine_version=args.engine_version,
         room_filter=args.room_filter,
+        env_tier_filter=args.env_tier_filter,
     )
 
 

@@ -78,11 +78,56 @@ def test_write_studio_readiness_schema(tmp_path) -> None:
         rooms=["room_qa", "room_2"],
         engine_version="phase6_100hz",
         loro_macro_f1=0.84,
+        env_tier_counts={"quiet": 6, "balanced": 6, "loud": 4},
+        user_counts={"bala": 10, "friend": 6},
+        per_tier_idle_fpr={"quiet": 0.0, "balanced": 0.0},
     )
     saved = json.loads((tmp_path / "studio_readiness.json").read_text(encoding="utf-8"))
     assert saved["engineVersion"] == "phase6_100hz"
     assert saved["loroMacroF1"] == 0.84
     assert saved["clipCount"] == 16
+    assert saved["envTierCounts"] == {"quiet": 6, "balanced": 6, "loud": 4}
+    assert saved["userCounts"] == {"bala": 10, "friend": 6}
+    assert saved["perTierIdleFpr"] == {"quiet": 0.0, "balanced": 0.0}
     assert len(saved["perClass"]) == 8
     assert all(r["status"] in ("ready", "amber", "needs_more") for r in saved["perClass"])
     assert doc["overallMacroF1"] > 0.80
+
+
+def test_load_real_phase6_arrays_env_tier_filter(tmp_path) -> None:
+    import csv
+    from ping_ml.phase6_eval import load_real_phase6_arrays
+
+    for idx, (tier, user) in enumerate((("quiet", "bala"), ("loud", "friend"))):
+        rel = f"r1/wave/w{idx}.npz"
+        fp = tmp_path / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            fp,
+            doppler_l=np.full((40, 32), 0.1 + idx * 0.2, dtype=np.float32),
+            doppler_r=np.full((40, 32), 0.1 + idx * 0.2, dtype=np.float32),
+            complex_fast=np.ones((40, 64), dtype=np.complex64),
+            room_mu=np.zeros((64,), dtype=np.float32),
+            room_sigma=np.ones((64,), dtype=np.float32),
+            doppler_l_mu=np.float32(0.01),
+            doppler_r_mu=np.float32(0.01),
+        )
+    with (tmp_path / "manifest.csv").open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow([
+            "path", "label", "sublabel", "room", "user",
+            "active_environment", "ambient_noise_db", "hand_cm",
+            "rep", "left_snr_db", "right_snr_db",
+            "engine_version", "vision_verified", "vision_score",
+            "env_tier", "disturbance_auto",
+        ])
+        w.writerow(["r1/wave/w0.npz", "wave", "wave", "r1", "bala", "quiet", "-60.0", "-1", "0", "48.0", "47.0", "phase6_100hz", "1", "0.95", "quiet", "0"])
+        w.writerow(["r1/wave/w1.npz", "wave", "wave", "r1", "friend", "loud", "-32.0", "-1", "0", "45.0", "44.0", "phase6_100hz", "1", "0.92", "loud", "0"])
+
+    mf_q, x_q, _, _, _, _ = load_real_phase6_arrays(tmp_path, engine_version="phase6_100hz", env_tier_filter="quiet")
+    assert len(mf_q) == 1
+    assert mf_q.iloc[0]["user"] == "bala"
+    assert x_q.shape == (1, 5, 40, 32)
+
+    mf_all, _, _, _, _, _ = load_real_phase6_arrays(tmp_path, engine_version="phase6_100hz", env_tier_filter="all")
+    assert len(mf_all) == 2

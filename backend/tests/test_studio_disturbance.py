@@ -1,0 +1,250 @@
+"""Phase 7.5 tests: hostel disturbance guard, env-tier tagging, settle timer, legacy manifest & per-user resume."""
+
+from __future__ import annotations
+
+import csv
+from pathlib import Path
+
+import numpy as np
+from fastapi.testclient import TestClient
+
+from ping_backend.config import SonarConfig
+from ping_backend.server import create_app
+from ping_backend.sonar_engine import MockSonarSource, SonarEngine
+from ping_backend.studio import ENGINE_VERSION, StudioManager, classify_env_tier
+
+
+def _make_manager(tmp_path: Path, mock_audio: bool = True) -> StudioManager:
+    return StudioManager(
+        recordings_dir=tmp_path / "recordings",
+        readiness_path=tmp_path / "readiness.json",
+        ml_python_path=tmp_path / "missing_python",
+        mock_audio=mock_audio,
+    )
+
+
+def _push_synthetic_frames(
+    mgr: StudioManager,
+    count: int = 45,
+    ambient_db: float = -58.0,
+    noise_gated_idxs: set[int] | None = None,
+    active_env: str = "quiet",
+    t0_ms: float = 1_000_000.0,
+) -> None:
+    cfg = SonarConfig(
+        warmup_frames=4,
+        lock_frames=4,
+        startup_calibration_sec=0.0,
+        mock_audio=True,
+    )
+    eng = SonarEngine(cfg)
+    src = MockSonarSource(cfg, scripted=False, noise_profile="quiet", seed=13)
+    src.set_target(None)
+    for _ in range(10):
+        fr = eng.process_frame(src.next_frame())
+        assert fr is not None
+    src.set_target(28.0, gain=0.55)
+    gated = noise_gated_idxs or set()
+    for i in range(count):
+        fr = eng.process_frame(src.next_frame(), timestamp=i * 0.04)
+        fr.ambient_noise_db = ambient_db
+        fr.active_environment = active_env  # type: ignore[assignment]
+        fr.noise_gated = i in gated
+        fr.ultrasonic_guard_ratio = 2.5
+        mgr.push_frame(
+            fr,
+            eng.room_mu,
+            eng.room_sigma,
+            eng.doppler_l_mu,
+            eng.doppler_r_mu,
+            wall_time_ms=t0_ms + i * 40.0,
+        )
+
+
+def test_classify_env_tier_thresholds() -> None:
+    assert classify_env_tier(-72.0) == "quiet"
+    assert classify_env_tier(-53.2) == "quiet"
+    assert classify_env_tier(-48.0) == "balanced"
+    assert classify_env_tier(-38.4) == "loud"
+    assert classify_env_tier(-28.0) == "loud"
+
+
+def test_disturbance_guard_delta_db_across_all_tiers_and_zero_loss(tmp_path: Path) -> None:
+    for tier, baseline, spike_delta in (
+        ("quiet", -60.0, 6.5),
+        ("balanced", -46.0, 8.5),
+        ("loud", -34.0, 10.5),
+    ):
+        tier_dir = tmp_path / tier
+        mgr = _make_manager(tier_dir)
+        mgr.set_calibration_baseline(baseline, env_tier=tier)  # type: ignore[arg-type]
+
+        # 1. Save one valid clip cleanly first
+        _push_synthetic_frames(mgr, count=42, ambient_db=baseline, active_env=tier, t0_ms=1000.0)
+        from ping_backend.studio import SaveClipRequest
+
+        c1, d1 = mgr.save_clip(SaveClipRequest(room="r1", user="bala", label="wave"))
+        assert c1 == 200 and d1["saved"] is True
+        assert d1["envTier"] == tier
+        assert d1["counts"]["wave"] == 1
+
+        # 2. Inject a spike exceeding tier threshold (+6/+8/+10 dB)
+        _push_synthetic_frames(
+            mgr,
+            count=42,
+            ambient_db=baseline + spike_delta,
+            active_env=tier,
+            t0_ms=5000.0,
+        )
+        c2, d2 = mgr.save_clip(SaveClipRequest(room="r1", user="bala", label="wave"))
+        assert c2 == 200
+        assert d2["saved"] is False
+        assert d2["reason"] == "disturbance"
+        assert d2["envTier"] == tier
+        assert d2["noiseDeltaDb"] >= spike_delta - 0.1
+
+        # Prior saved clip is untouched (zero loss)
+        st = mgr.get_dataset_stats(room="r1", user="bala", engine=ENGINE_VERSION)
+        assert st["counts"]["wave"] == 1
+        assert st["totalClips"] == 1
+
+
+def test_disturbance_guard_noise_gated_ratio_and_auto_salvage(tmp_path: Path) -> None:
+    mgr = _make_manager(tmp_path)
+    mgr.set_calibration_baseline(-48.0, env_tier="balanced")
+    # 8 out of 40 frames noise-gated => 20% > 15%
+    _push_synthetic_frames(
+        mgr,
+        count=40,
+        ambient_db=-47.0,
+        noise_gated_idxs=set(range(32, 40)),
+        active_env="balanced",
+        t0_ms=10_000.0,
+    )
+    from ping_backend.studio import SaveClipRequest
+
+    code, rej = mgr.save_clip(SaveClipRequest(room="hostel", user="bala", label="push"))
+    assert code == 200
+    assert rej["saved"] is False
+    assert rej["reason"] == "disturbance"
+    assert rej["noiseGatedRatio"] == 0.2
+
+    # Auto-salvage hostel noise into hard_negative bypasses guard cleanly
+    s_code, s_data = mgr.save_clip(
+        SaveClipRequest(
+            room="hostel",
+            user="bala",
+            label="hard_negative",
+            sublabel="hard_negative",
+            isAutoHardNeg=True,
+        )
+    )
+    assert s_code == 200
+    assert s_data["saved"] is True
+    assert s_data["disturbanceAuto"] == 1
+    assert s_data["counts"]["hard_negative"] == 1
+
+    with (mgr.recordings_dir / "manifest.csv").open("r", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 1
+    assert rows[0]["label"] == "idle"
+    assert rows[0]["sublabel"] == "hostel_ambient_auto"
+    assert rows[0]["disturbance_auto"] == "1"
+    assert rows[0]["env_tier"] == "balanced"
+
+
+def test_room_noise_status_settle_timer_and_api_endpoints(tmp_path: Path) -> None:
+    rec_dir = tmp_path / "recordings"
+    cfg = SonarConfig(
+        warmup_frames=4,
+        lock_frames=4,
+        startup_calibration_sec=0.0,
+        mock_audio=True,
+        recordings_dir=str(rec_dir),
+        readiness_path=str(tmp_path / "readiness.json"),
+        live_room_profile_path=str(tmp_path / "live_room_profile.npz"),
+    )
+    app = create_app(cfg)
+    rt = app.state.runtime
+    rt.studio.set_calibration_baseline(-50.0, env_tier="balanced")
+    _push_synthetic_frames(rt.studio, count=42, ambient_db=-50.0, active_env="balanced", t0_ms=20_000.0)
+
+    # Simulate disturbance at t=21_640 ms and verify 1.5s settle timer
+    rt.studio.mark_disturbance(delta_db=14.0, wall_time_ms=21_640.0)
+    assert rt.studio.get_room_noise_status(now_ms=22_000.0)["settled"] is False
+
+    # Push calm frames before 1.5s elapses => still unsettled
+    _push_synthetic_frames(rt.studio, count=10, ambient_db=-50.0, active_env="balanced", t0_ms=22_000.0)
+    assert rt.studio.get_room_noise_status(now_ms=22_500.0)["settled"] is False
+    # After >= 1500 ms calm air => settled!
+    assert rt.studio.get_room_noise_status(now_ms=23_200.0)["settled"] is True
+
+    with TestClient(app) as client:
+        ns = client.get("/api/studio/room-noise-status")
+        assert ns.status_code == 200
+        ns_json = ns.json()
+        assert ns_json["envTier"] == "balanced"
+        assert "settled" in ns_json and "thresholdDb" in ns_json
+
+        # Multi-user isolation & undo scoping
+        r_bala = client.post(
+            "/api/studio/save-clip",
+            json={"room": "r_shared", "user": "bala", "label": "wave"},
+        )
+        r_friend = client.post(
+            "/api/studio/save-clip",
+            json={"room": "r_shared", "user": "friend", "label": "push"},
+        )
+        assert r_bala.status_code == 200 and r_bala.json()["saved"] is True
+        assert r_friend.status_code == 200 and r_friend.json()["saved"] is True
+
+        st_bala = client.get("/api/studio/dataset-stats", params={"room": "r_shared", "user": "bala"}).json()
+        st_friend = client.get("/api/studio/dataset-stats", params={"room": "r_shared", "user": "friend"}).json()
+        assert st_bala["counts"]["wave"] == 1 and st_bala["counts"]["push"] == 0
+        assert st_friend["counts"]["push"] == 1 and st_friend["counts"]["wave"] == 0
+        assert st_bala["userCounts"] == {"bala": 1, "friend": 1}
+        assert st_bala["envTierCounts"]["balanced"] == 1
+
+        # Undo strictly for friend does not remove bala's clip
+        u = client.delete("/api/studio/last-clip", params={"room": "r_shared", "user": "friend"})
+        assert u.status_code == 200
+        st_bala_after = client.get("/api/studio/dataset-stats", params={"room": "r_shared", "user": "bala"}).json()
+        st_friend_after = client.get("/api/studio/dataset-stats", params={"room": "r_shared", "user": "friend"}).json()
+        assert st_bala_after["counts"]["wave"] == 1
+        assert st_friend_after["counts"]["push"] == 0
+
+
+def test_legacy_11_column_manifest_backward_compatible(tmp_path: Path) -> None:
+    mgr = _make_manager(tmp_path)
+    mgr.recordings_dir.mkdir(parents=True, exist_ok=True)
+    m_path = mgr.recordings_dir / "manifest.csv"
+    with m_path.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow([
+            "path", "label", "sublabel", "room", "user",
+            "active_environment", "ambient_noise_db", "hand_cm",
+            "rep", "left_snr_db", "right_snr_db",
+        ])
+        w.writerow([
+            "old_room/wave/w0.npz", "wave", "wave", "old_room", "bala",
+            "loud", "-33.2", "30.0", "0", "48.0", "46.0",
+        ])
+    rows = mgr._read_manifest_rows()
+    assert len(rows) == 1
+    assert rows[0]["env_tier"] == "loud"
+    assert rows[0]["disturbance_auto"] == "0"
+
+    # Appending a new Phase 7.5 row auto-migrates header cleanly
+    mgr.set_calibration_baseline(-60.0, env_tier="quiet")
+    _push_synthetic_frames(mgr, count=42, ambient_db=-60.0, active_env="quiet", t0_ms=30_000.0)
+    from ping_backend.studio import SaveClipRequest
+
+    code, data = mgr.save_clip(SaveClipRequest(room="new_room", user="bala", label="wave"))
+    assert code == 200 and data["saved"] is True
+
+    with m_path.open("r", encoding="utf-8") as fh:
+        all_rows = list(csv.DictReader(fh))
+    assert len(all_rows) == 2
+    assert all_rows[0]["env_tier"] == "loud" and all_rows[0]["disturbance_auto"] == "0"
+    assert all_rows[1]["env_tier"] == "quiet" and all_rows[1]["disturbance_auto"] == "0"
+    assert all_rows[1]["engine_version"] == ENGINE_VERSION

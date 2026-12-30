@@ -1,11 +1,11 @@
-"""Phase 7 Cross-Modal Teacher-Student Studio: 4.0s sonar ring buffer, peak slicing & async retrain."""
+"""Phase 7 / 7.5 Teacher-Student Studio: 4.0s ring buffer, disturbance guard, env-tier & auto-retrain."""
 
 from __future__ import annotations
 
-import asyncio
 import csv
 import json
 import logging
+import os
 import subprocess
 import threading
 import time
@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 from pydantic import BaseModel, Field
 
+from .config import EnvironmentName
 from .features import WINDOW_FRAMES
 from .schemas import PING_GESTURES
 from .sonar_engine import SonarFrame
@@ -24,6 +25,14 @@ from .sonar_engine import SonarFrame
 logger = logging.getLogger(__name__)
 
 ENGINE_VERSION = "phase6_100hz"
+
+DISTURBANCE_DELTA_DB: dict[str, float] = {
+    "quiet": 6.0,
+    "balanced": 8.0,
+    "loud": 10.0,
+}
+NOISE_GATED_RATIO_MAX = 0.15
+SETTLE_CALM_MS = 1500.0
 
 MANIFEST_FIELDS: tuple[str, ...] = (
     "path",
@@ -40,6 +49,8 @@ MANIFEST_FIELDS: tuple[str, ...] = (
     "engine_version",
     "vision_verified",
     "vision_score",
+    "env_tier",
+    "disturbance_auto",
 )
 
 ALL_STUDIO_KEYS: tuple[str, ...] = (
@@ -53,6 +64,17 @@ ALL_STUDIO_KEYS: tuple[str, ...] = (
     "orbit",
     "swipe",
 )
+
+HARD_NEG_SUBLABELS: frozenset[str] = frozenset({"hard_negative", "hostel_ambient_auto"})
+
+
+def classify_env_tier(ambient_db: float) -> EnvironmentName:
+    """Maps guard-band RMS dB (`15.0–16.3 kHz`) to `quiet` / `balanced` / `loud`."""
+    if ambient_db <= -53.2:
+        return "quiet"
+    if ambient_db >= -38.4:
+        return "loud"
+    return "balanced"
 
 
 @dataclass(slots=True)
@@ -71,6 +93,7 @@ class BufferedSonarFrame:
     ambient_noise_db: float
     doppler_ratio: float
     active_environment: str
+    noise_gated: bool
     room_mu: np.ndarray
     room_sigma: np.ndarray
     doppler_l_mu: float
@@ -87,12 +110,14 @@ class SaveClipRequest(BaseModel):
     visionScore: float = Field(default=1.0, ge=0.0, le=1.0)
     visionHandScale: float = Field(default=0.0, ge=0.0, le=2.0)
     visionVerified: bool = True
+    isAutoHardNeg: bool = False
     dryRun: bool = False
 
 
 class RetrainRequest(BaseModel):
     engineVersion: str = ENGINE_VERSION
     roomFilter: str | None = None
+    envTierFilter: str | None = None
     augFactor: int = Field(default=12, ge=1, le=24)
     ftEpochs: int = Field(default=26, ge=4, le=80)
 
@@ -102,8 +127,15 @@ def _sanitize_token(raw: str) -> str:
     return cleaned.strip("_") or "default"
 
 
+def _row_env_tier(row: dict[str, str]) -> str:
+    raw = (row.get("env_tier") or row.get("active_environment") or "balanced").strip().lower()
+    if raw in ("quiet", "balanced", "loud"):
+        return raw
+    return "balanced"
+
+
 class StudioManager:
-    """Owns the 4.0s acoustic ring buffer, manifest persistence, undo stack & async M4 retraining."""
+    """Owns the 4.0s acoustic ring buffer, disturbance guard, env-tier, undo stack & async retrain."""
 
     def __init__(
         self,
@@ -121,7 +153,18 @@ class StudioManager:
 
         self._ring: deque[BufferedSonarFrame] = deque(maxlen=100)  # 4.0 s @ 25 Hz
         self._lock = threading.Lock()
-        self._saved_stack: list[tuple[Path, str]] = []  # (abs_path, rel_path)
+        self._saved_stack: list[tuple[Path, str, str, str]] = []  # (abs, rel, room, user)
+
+        # Phase 7.5 calibrated room acoustic baseline & disturbance settle tracking
+        self._was_calibrating: bool = False
+        self._cal_db_samples: list[float] = []
+        self._has_baseline: bool = False
+        self._calibrated_noise_db: float = -60.0
+        self._calibrated_env_tier: EnvironmentName = "balanced"
+        self._current_noise_db: float = -60.0
+        self._current_noise_gated: bool = False
+        self._last_disturbed_ms: float | None = None
+        self._last_wall_ms: float = time.time() * 1000.0
 
         # Async retrain subprocess state
         self._retrain_lock = threading.Lock()
@@ -138,6 +181,38 @@ class StudioManager:
         with self._lock:
             return len(self._ring)
 
+    @property
+    def calibrated_env_tier(self) -> EnvironmentName:
+        with self._lock:
+            return self._calibrated_env_tier
+
+    @property
+    def calibrated_noise_db(self) -> float:
+        with self._lock:
+            return round(self._calibrated_noise_db, 1)
+
+    def set_calibration_baseline(
+        self,
+        baseline_db: float,
+        env_tier: EnvironmentName | None = None,
+    ) -> None:
+        """Explicitly locks room noise baseline & tier (used on calibration completion and tests)."""
+        tier = env_tier if env_tier in ("quiet", "balanced", "loud") else classify_env_tier(baseline_db)
+        with self._lock:
+            self._calibrated_noise_db = float(baseline_db)
+            self._calibrated_env_tier = tier  # type: ignore[assignment]
+            self._has_baseline = True
+            self._last_disturbed_ms = None
+
+    def mark_disturbance(self, delta_db: float = 14.0, wall_time_ms: float | None = None) -> None:
+        """Flags an active noise spike immediately (used by mock disturbance QA endpoint & tests)."""
+        ts_ms = time.time() * 1000.0 if wall_time_ms is None else float(wall_time_ms)
+        with self._lock:
+            self._last_disturbed_ms = ts_ms
+            self._current_noise_gated = True
+            self._current_noise_db = self._calibrated_noise_db + max(0.0, float(delta_db))
+            self._last_wall_ms = ts_ms
+
     def push_frame(
         self,
         frame: SonarFrame,
@@ -150,6 +225,7 @@ class StudioManager:
         if not frame.locked:
             return
         ts_ms = time.time() * 1000.0 if wall_time_ms is None else float(wall_time_ms)
+        amb_db = float(frame.ambient_noise_db)
         snap = BufferedSonarFrame(
             wall_time_ms=ts_ms,
             doppler_l=np.asarray(frame.doppler_spec_l, dtype=np.float32).copy(),
@@ -160,9 +236,10 @@ class StudioManager:
             ultrasonic_guard_ratio=float(frame.ultrasonic_guard_ratio),
             left_snr_db=float(frame.left_snr_db),
             right_snr_db=float(frame.right_snr_db),
-            ambient_noise_db=float(frame.ambient_noise_db),
+            ambient_noise_db=amb_db,
             doppler_ratio=float(frame.doppler_ratio),
             active_environment=str(frame.active_environment),
+            noise_gated=bool(frame.noise_gated),
             room_mu=np.asarray(room_mu, dtype=np.float32).copy(),
             room_sigma=np.asarray(room_sigma, dtype=np.float32).copy(),
             doppler_l_mu=float(doppler_l_mu),
@@ -170,6 +247,57 @@ class StudioManager:
         )
         with self._lock:
             self._ring.append(snap)
+            self._current_noise_db = amb_db
+            self._current_noise_gated = bool(frame.noise_gated)
+            self._last_wall_ms = ts_ms
+
+            if frame.calibrating:
+                self._was_calibrating = True
+                if not frame.noise_gated:
+                    self._cal_db_samples.append(amb_db)
+            elif self._was_calibrating:
+                self._was_calibrating = False
+                if self._cal_db_samples:
+                    med_db = float(np.median(self._cal_db_samples))
+                    self._calibrated_noise_db = med_db
+                    self._cal_db_samples.clear()
+                else:
+                    self._calibrated_noise_db = amb_db
+                self._calibrated_env_tier = classify_env_tier(self._calibrated_noise_db)
+                self._has_baseline = True
+                self._last_disturbed_ms = None
+            elif not self._has_baseline and len(self._ring) >= WINDOW_FRAMES:
+                clean_dbs = [f.ambient_noise_db for f in self._ring if not f.noise_gated]
+                if clean_dbs:
+                    self._calibrated_noise_db = float(np.median(clean_dbs))
+                    self._calibrated_env_tier = classify_env_tier(self._calibrated_noise_db)
+                    self._has_baseline = True
+
+            if self._has_baseline:
+                thresh_db = DISTURBANCE_DELTA_DB.get(self._calibrated_env_tier, 8.0)
+                if frame.noise_gated or (amb_db - self._calibrated_noise_db) > thresh_db:
+                    self._last_disturbed_ms = ts_ms
+
+    def get_room_noise_status(self, now_ms: float | None = None) -> dict[str, Any]:
+        with self._lock:
+            eff_now = self._last_wall_ms if now_ms is None else float(now_ms)
+            if now_ms is None:
+                eff_now = max(eff_now, time.time() * 1000.0)
+            delta_db = self._current_noise_db - self._calibrated_noise_db
+            thresh_db = DISTURBANCE_DELTA_DB.get(self._calibrated_env_tier, 8.0)
+            settled = (
+                self._last_disturbed_ms is None
+                or (eff_now - self._last_disturbed_ms) >= SETTLE_CALM_MS
+            ) and (delta_db <= thresh_db) and (not self._current_noise_gated)
+            return {
+                "envTier": self._calibrated_env_tier,
+                "baselineDb": round(self._calibrated_noise_db, 1),
+                "currentDb": round(self._current_noise_db, 1),
+                "deltaDb": round(delta_db, 1),
+                "thresholdDb": thresh_db,
+                "settled": bool(settled),
+                "noiseGated": bool(self._current_noise_gated),
+            }
 
     def _slice_window(
         self,
@@ -196,7 +324,15 @@ class StudioManager:
             return []
         with m_path.open("r", newline="", encoding="utf-8") as fh:
             reader = csv.DictReader(fh)
-            return [dict(r) for r in reader]
+            rows: list[dict[str, str]] = []
+            for raw in reader:
+                row = dict(raw)
+                if not row.get("env_tier"):
+                    row["env_tier"] = _row_env_tier(row)
+                if not row.get("disturbance_auto"):
+                    row["disturbance_auto"] = "0"
+                rows.append(row)
+            return rows
 
     def _write_manifest_rows(self, rows: list[dict[str, Any]]) -> None:
         self.recordings_dir.mkdir(parents=True, exist_ok=True)
@@ -228,24 +364,40 @@ class StudioManager:
     def get_dataset_stats(
         self,
         room: str | None = None,
+        user: str | None = None,
         engine: str | None = ENGINE_VERSION,
     ) -> dict[str, Any]:
         rows = self._read_manifest_rows()
         counts: dict[str, int] = {k: 0 for k in ALL_STUDIO_KEYS}
-        total_engine = 0
+        env_tier_counts: dict[str, int] = {"quiet": 0, "balanced": 0, "loud": 0}
+        user_counts: dict[str, int] = {}
         rooms_present: set[str] = set()
+        total_engine = 0
+
+        room_f = _sanitize_token(room) if (room and room != "all") else None
+        user_f = _sanitize_token(user) if (user and user != "all") else None
+
         for r in rows:
             r_eng = (r.get("engine_version") or "phase5_legacy").strip()
             r_room = (r.get("room") or "").strip()
+            r_user = (r.get("user") or "").strip()
             if engine and engine != "all" and r_eng != engine:
                 continue
             if r_room:
                 rooms_present.add(r_room)
-            if room and room != "all" and r_room != room:
+            if room_f and r_room != room_f:
                 continue
+            if r_user:
+                user_counts[r_user] = user_counts.get(r_user, 0) + 1
+            if user_f and r_user != user_f:
+                continue
+
+            tier = _row_env_tier(r)
+            env_tier_counts[tier] = env_tier_counts.get(tier, 0) + 1
+
             lbl = (r.get("label") or "").strip()
             sub = (r.get("sublabel") or lbl).strip()
-            key = "hard_negative" if sub == "hard_negative" else lbl
+            key = "hard_negative" if sub in HARD_NEG_SUBLABELS else lbl
             if key in counts:
                 counts[key] += 1
             total_engine += 1
@@ -260,29 +412,53 @@ class StudioManager:
             except (OSError, json.JSONDecodeError):
                 readiness = None
 
+        with self._lock:
+            can_undo = any(
+                (room_f is None or rm == room_f) and (user_f is None or us == user_f)
+                for _, _, rm, us in self._saved_stack
+            )
+            cal_tier = self._calibrated_env_tier
+            cal_db = round(self._calibrated_noise_db, 1)
+
         return {
-            "room": room or "all",
+            "room": room_f or "all",
+            "user": user_f or "all",
             "engineVersion": engine or "all",
             "counts": counts,
             "totalClips": total_engine,
+            "envTierCounts": env_tier_counts,
+            "userCounts": user_counts,
+            "calibratedEnvTier": cal_tier,
+            "calibratedNoiseDb": cal_db,
             "roomsPresent": sorted(rooms_present),
             "minPerClass": min_per_class,
             "recommendedPerClass": recommended_per_class,
             "readyToTrain": ready_to_train,
-            "canUndo": bool(self._saved_stack),
+            "canUndo": can_undo,
             "readiness": readiness,
         }
 
     def save_clip(self, req: SaveClipRequest) -> tuple[int, dict[str, Any]]:
-        if req.label not in PING_GESTURES:
+        is_hard_neg_alias = req.label == "hard_negative"
+        eff_label = "idle" if is_hard_neg_alias else req.label
+        if eff_label not in PING_GESTURES:
             return 400, {"saved": False, "error": f"Invalid label '{req.label}'"}
+
         room = _sanitize_token(req.room)
         user = _sanitize_token(req.user)
-        sublabel = _sanitize_token(req.sublabel or req.label)
-        if sublabel != "hard_negative" and sublabel != req.label:
-            sublabel = req.label
+        is_auto_hn = bool(req.isAutoHardNeg and (is_hard_neg_alias or req.sublabel == "hard_negative"))
+        if is_auto_hn:
+            sublabel = "hostel_ambient_auto"
+            disturbance_auto = "1"
+        elif is_hard_neg_alias or (req.sublabel or "") == "hard_negative":
+            sublabel = "hard_negative"
+            disturbance_auto = "0"
+        else:
+            sublabel = eff_label
+            disturbance_auto = "0"
 
-        use_tail = req.label in ("hold", "idle") or sublabel == "hard_negative"
+        is_any_hn = sublabel in HARD_NEG_SUBLABELS
+        use_tail = eff_label in ("hold", "idle") or is_any_hn
         frames = self._slice_window(req.peakOffsetMs, use_latest_tail=use_tail)
         if len(frames) != WINDOW_FRAMES:
             return 409, {
@@ -314,13 +490,53 @@ class StudioManager:
         if energy_std <= 1e-8:
             return 422, {"saved": False, "error": "Silent or dead audio stream detected."}
 
+        amb_vals = np.asarray([f.ambient_noise_db for f in frames], dtype=np.float64)
+        amb_db = float(np.median(amb_vals))
+        mean_db = float(np.mean(amb_vals))
+        p90_db = float(np.percentile(amb_vals, 90))
+        noise_gated_ratio = float(np.mean([1.0 if f.noise_gated else 0.0 for f in frames]))
+        med_guard_ratio = float(np.median([f.ultrasonic_guard_ratio for f in frames]))
+
+        with self._lock:
+            env_tier = self._calibrated_env_tier if self._has_baseline else classify_env_tier(amb_db)
+            baseline_db = self._calibrated_noise_db if self._has_baseline else amb_db
+
+        delta_db = max(mean_db - baseline_db, p90_db - baseline_db)
+        delta_thresh = DISTURBANCE_DELTA_DB.get(env_tier, 8.0)
+
+        # Hostel Disturbance Guard (bypassed cleanly for hard_negative / auto-salvage)
+        if not is_any_hn:
+            swamped = (
+                eff_label not in ("idle", "hold")
+                and med_guard_ratio < 0.85
+                and delta_db > 3.0
+            )
+            if noise_gated_ratio > NOISE_GATED_RATIO_MAX or delta_db > delta_thresh or swamped:
+                reasons: list[str] = []
+                if noise_gated_ratio > NOISE_GATED_RATIO_MAX:
+                    reasons.append(f"noise-gated {int(round(noise_gated_ratio * 100))}% > 15%")
+                if delta_db > delta_thresh:
+                    reasons.append(f"noise spike +{delta_db:.1f} dB > +{delta_thresh:.0f} dB ({env_tier})")
+                if swamped:
+                    reasons.append(f"broadband swamp (guard {med_guard_ratio:.2f}×)")
+                with self._lock:
+                    self._last_disturbed_ms = time.time() * 1000.0
+                return 200, {
+                    "saved": False,
+                    "reason": "disturbance",
+                    "detail": "; ".join(reasons),
+                    "noiseDeltaDb": round(delta_db, 1),
+                    "noiseGatedRatio": round(noise_gated_ratio, 3),
+                    "envTier": env_tier,
+                }
+
         peak_ratio = round(float(max(f.doppler_ratio for f in frames)), 2)
-        amb_db = round(float(np.median([f.ambient_noise_db for f in frames])), 2)
         ts = int(time.time() * 1000)
-        stats_before = self.get_dataset_stats(room=room, engine=ENGINE_VERSION)
-        rep_idx = int(stats_before["counts"].get("hard_negative" if sublabel == "hard_negative" else req.label, 0))
+        stats_before = self.get_dataset_stats(room=room, user=user, engine=ENGINE_VERSION)
+        bucket_key = "hard_negative" if is_any_hn else eff_label
+        rep_idx = int(stats_before["counts"].get(bucket_key, 0))
         clip_id = f"{room}_{user}_{sublabel}_{rep_idx:03d}_{ts}"
-        rel_path = f"{room}/{req.label}/{clip_id}.npz"
+        rel_path = f"{room}/{eff_label}/{clip_id}.npz"
         abs_path = self.recordings_dir / rel_path
 
         if not req.dryRun:
@@ -338,7 +554,9 @@ class StudioManager:
                 doppler_r_mu=np.float32(last.doppler_r_mu),
                 hand_cm_est=np.float32(-1.0),
                 active_environment=np.asarray(last.active_environment),
-                ambient_noise_db=np.float32(amb_db),
+                env_tier=np.asarray(env_tier),
+                disturbance_auto=np.asarray(int(disturbance_auto)),
+                ambient_noise_db=np.float32(round(amb_db, 2)),
                 engine_version=np.asarray(ENGINE_VERSION),
                 vision_verified=np.asarray(bool(req.visionVerified)),
                 vision_score=np.float32(req.visionScore),
@@ -348,12 +566,12 @@ class StudioManager:
             self._append_manifest_row(
                 {
                     "path": rel_path,
-                    "label": req.label,
+                    "label": eff_label,
                     "sublabel": sublabel,
                     "room": room,
                     "user": user,
                     "active_environment": last.active_environment,
-                    "ambient_noise_db": amb_db,
+                    "ambient_noise_db": round(amb_db, 2),
                     "hand_cm": -1.0,
                     "rep": rep_idx,
                     "left_snr_db": round(last.left_snr_db, 1),
@@ -361,17 +579,21 @@ class StudioManager:
                     "engine_version": ENGINE_VERSION,
                     "vision_verified": "1" if req.visionVerified else "0",
                     "vision_score": round(float(req.visionScore), 3),
+                    "env_tier": env_tier,
+                    "disturbance_auto": disturbance_auto,
                 }
             )
             with self._lock:
-                self._saved_stack.append((abs_path, rel_path))
+                self._saved_stack.append((abs_path, rel_path, room, user))
 
-        stats_after = self.get_dataset_stats(room=room, engine=ENGINE_VERSION)
+        stats_after = self.get_dataset_stats(room=room, user=user, engine=ENGINE_VERSION)
         return 200, {
             "saved": True,
             "dryRun": req.dryRun,
             "clipId": clip_id,
             "path": rel_path,
+            "envTier": env_tier,
+            "disturbanceAuto": int(disturbance_auto),
             "peakRatio": peak_ratio,
             "leftSnrDb": round(last.left_snr_db, 1),
             "rightSnrDb": round(last.right_snr_db, 1),
@@ -379,15 +601,33 @@ class StudioManager:
             "totalClips": stats_after["totalClips"],
         }
 
-    def delete_last_clip(self, room: str | None = None) -> tuple[int, dict[str, Any]]:
+    def delete_last_clip(
+        self,
+        room: str | None = None,
+        user: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        room_f = _sanitize_token(room) if (room and room != "all") else None
+        user_f = _sanitize_token(user) if (user and user != "all") else None
+
+        target: tuple[Path, str, str, str] | None = None
         with self._lock:
-            target = self._saved_stack.pop() if self._saved_stack else None
+            for idx in range(len(self._saved_stack) - 1, -1, -1):
+                item = self._saved_stack[idx]
+                if (room_f is None or item[2] == room_f) and (user_f is None or item[3] == user_f):
+                    target = self._saved_stack.pop(idx)
+                    break
 
         rows = self._read_manifest_rows()
         if target is None:
-            if not rows:
+            match_idx = -1
+            for idx in range(len(rows) - 1, -1, -1):
+                r = rows[idx]
+                if (room_f is None or r.get("room") == room_f) and (user_f is None or r.get("user") == user_f):
+                    match_idx = idx
+                    break
+            if match_idx < 0:
                 return 404, {"deleted": False, "error": "No saved clip to undo."}
-            last_row = rows.pop()
+            last_row = rows.pop(match_idx)
             rel_path = str(last_row.get("path", ""))
             abs_path = self.recordings_dir / rel_path
             if abs_path.is_file():
@@ -397,7 +637,7 @@ class StudioManager:
                     pass
             self._write_manifest_rows(rows)
         else:
-            abs_path, rel_path = target
+            abs_path, rel_path, _, _ = target
             if abs_path.is_file():
                 try:
                     abs_path.unlink()
@@ -406,13 +646,13 @@ class StudioManager:
             new_rows = [r for r in rows if r.get("path") != rel_path]
             self._write_manifest_rows(new_rows)
 
-        stats = self.get_dataset_stats(room=room, engine=ENGINE_VERSION)
+        stats = self.get_dataset_stats(room=room_f, user=user_f, engine=ENGINE_VERSION)
         return 200, {
             "deleted": True,
             "path": rel_path,
             "counts": stats["counts"],
             "totalClips": stats["totalClips"],
-            "canUndo": bool(self._saved_stack),
+            "canUndo": stats["canUndo"],
         }
 
     def get_retrain_status(self) -> dict[str, Any]:
@@ -470,7 +710,9 @@ class StudioManager:
             ]
             if req.roomFilter:
                 cmd.extend(["--room-filter", req.roomFilter])
-            env_map = dict(__import__("os").environ)
+            if req.envTierFilter and req.envTierFilter != "all":
+                cmd.extend(["--env-tier-filter", req.envTierFilter])
+            env_map = dict(os.environ)
             env_map.setdefault("OMP_NUM_THREADS", "1")
             env_map.setdefault("OPENBLAS_NUM_THREADS", "1")
             env_map.setdefault("MKL_NUM_THREADS", "1")

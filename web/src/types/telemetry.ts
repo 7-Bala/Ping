@@ -106,6 +106,10 @@ export interface PingTelemetry {
   // Phase 6.5 live gate & shot capture diagnostics
   gateStatus?: string;
   lastShotPeakRatio?: number;
+
+  // Phase 7.5 calibrated room acoustic tier & noise baseline
+  calibratedEnvTier?: EnvironmentName;
+  calibratedNoiseDb?: number;
 }
 
 export type PingCommand =
