@@ -344,7 +344,7 @@ class DSPKinematicClassifier(BaseGestureClassifier):
             # 5. PUSH: Coherent positive Doppler across both L & R, sustained >= 160 ms, 0 reversals
             if (
                 dur_m >= 0.16
-                and vel_mean > 16.0
+                and vel_mean > 14.0
                 and e_pos > 2.2 * e_neg
                 and reversals == 0
                 and len(clusters) != 2
@@ -353,12 +353,12 @@ class DSPKinematicClassifier(BaseGestureClassifier):
                 and lr_span < 0.35
                 and not lr_flip
             ):
-                scores["push"] = 4.0 + min(1.4, (vel_mean - 16.0) * 0.04)
+                scores["push"] = 4.0 + min(1.4, (vel_mean - 14.0) * 0.04)
 
             # 6. PULL: Coherent negative Doppler across both L & R, sustained >= 160 ms, 0 reversals
             if (
                 dur_m >= 0.16
-                and vel_mean < -16.0
+                and vel_mean < -14.0
                 and e_neg > 2.2 * e_pos
                 and reversals == 0
                 and len(clusters) != 2

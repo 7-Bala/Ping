@@ -1155,8 +1155,9 @@ class SonarEngine:
                     dr_med = float(np.median(dr))
                     dl_p95 = float(np.percentile(dl, 95))
                     dr_p95 = float(np.percentile(dr, 95))
-                    self._doppler_l_mu = max(dl_med, dl_p95 * 0.85, 1e-4)
-                    self._doppler_r_mu = max(dr_med, dr_p95 * 0.85, 1e-4)
+                    # Guard floor against p95 room flutter so calm idle air never spikes > 2x
+                    self._doppler_l_mu = max(dl_med, dl_p95 * 1.15, 1e-3)
+                    self._doppler_r_mu = max(dr_med, dr_p95 * 1.15, 1e-3)
                     self._doppler_l_sigma = max(1.4826 * float(np.median(np.abs(dl - dl_med))), 1e-4)
                     self._doppler_r_sigma = max(1.4826 * float(np.median(np.abs(dr - dr_med))), 1e-4)
 

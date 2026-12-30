@@ -366,6 +366,8 @@ export function SonarProofDrawer({
               className="viva-lock-btn"
               disabled={telemetry.connected && (telemetry.classifierMode !== 'onnx' || !telemetry.onnxAvailable)}
               onClick={() => {
+                // Auto-reset prior shots so Viva Room Lock always captures a clean 14-shot profile
+                onResetAdaptation();
                 setVivaDone(false);
                 setVivaPhase('ready');
                 setVivaStep(0);
@@ -376,8 +378,10 @@ export function SonarProofDrawer({
           ) : (
             <div className="viva-active-row tabular-nums">
               <span className={`viva-prompt ${vivaPhase === 'capture' ? 'is-live' : ''}`}>
-                {vivaPhase === 'ready' ? 'Ready' : 'Perform now'}:{' '}
-                {GESTURE_LABELS[vivaQueue[vivaStep]!.gesture]} ({vivaQueue[vivaStep]!.shot}/{VIVA_SHOTS_PER_GESTURE})
+                Step {vivaStep + 1}/{vivaQueue.length} ·{' '}
+                {vivaPhase === 'ready' ? 'Ready' : 'Perform'}{' '}
+                {GESTURE_LABELS[vivaQueue[vivaStep]!.gesture].toUpperCase()}
+                {vivaPhase === 'capture' ? ' now' : ''}
               </span>
               <button
                 type="button"
@@ -388,6 +392,19 @@ export function SonarProofDrawer({
               </button>
             </div>
           )}
+        </div>
+        <div className="sensor-status-line tabular-nums" aria-label="Live classifier gate status">
+          <span>Gate: {telemetry.gateStatus || 'Ready'}</span>
+          <span className="sep">·</span>
+          <span>
+            Doppler: {telemetry.peakProminence.toFixed(1)}× /{' '}
+            {telemetry.activeEnvironment === 'quiet'
+              ? '1.8'
+              : telemetry.activeEnvironment === 'loud'
+                ? '2.9'
+                : '2.1'}
+            ×
+          </span>
         </div>
       </section>
 
@@ -500,15 +517,6 @@ export function SonarProofDrawer({
         <span className={telemetry.chassisVeto ? 'sensor-veto' : telemetry.imuActive ? 'sensor-on' : ''}>
           IMU Veto: {telemetry.chassisVeto ? 'Hold' : telemetry.imuActive ? 'On' : 'Off'}
         </span>
-      </div>
-      <div className="sensor-status-line tabular-nums" aria-label="Live classifier gate status">
-        <span>Gate: {telemetry.gateStatus || 'Ready'}</span>
-        {(telemetry.lastShotPeakRatio ?? 0) > 0 && (
-          <>
-            <span className="sep">·</span>
-            <span>Last Shot: {(telemetry.lastShotPeakRatio ?? 0).toFixed(1)}×</span>
-          </>
-        )}
       </div>
 
       {wsUrl && !telemetry.connected && (

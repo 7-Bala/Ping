@@ -144,9 +144,9 @@ class PingNetONNXClassifier(BaseGestureClassifier):
         self._burst_start_ts: float = 0.0
         self._burst_quiet_since: float | None = None
         self._hold_since: float | None = None
-        self.min_burst_sec: float = 0.30
-        self.quiet_tail_sec: float = 0.14
-        self.max_burst_sec: float = 0.85
+        self.min_burst_sec: float = 0.28
+        self.quiet_tail_sec: float = 0.12
+        self.max_burst_sec: float = 0.90
         self.static_hold_sec: float = 0.50
 
         # Inference caches
@@ -372,14 +372,14 @@ class PingNetONNXClassifier(BaseGestureClassifier):
                     self._adapted_shots = {g: int(ac[i]) for i, g in enumerate(PING_GESTURES)}
             if "idle_kin_baseline" in data.files:
                 ik = np.asarray(data["idle_kin_baseline"], dtype=np.float32).reshape(-1)
-                if ik.size in (72, 168):
+                if ik.size in (18, 72, 168):
                     self._idle_kin_baseline = ik
             self._live_kin_templates = {g: [] for g in PING_GESTURES}
             for ci, g in enumerate(PING_GESTURES):
                 kk = f"kin_live_{ci}"
                 if kk in data.files:
                     arr = np.asarray(data[kk], dtype=np.float32)
-                    if arr.ndim == 2 and arr.shape[1] in (72, 168):
+                    if arr.ndim == 2 and arr.shape[1] in (18, 72, 168):
                         self._live_kin_templates[g] = [arr[r].copy() for r in range(arr.shape[0])]
             self._dtw_bank.load_arrays(data, prefix="dtw", load_base=False, load_live=True)
             self._room_profile_loaded = (
@@ -559,7 +559,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
                     idle_kin_baseline=self._idle_kin_baseline,
                     motion_active=self._last_motion_active,
                 )
-                room_w = min(0.84, 0.35 + 0.49 * (float(locked_n) / 7.0))
+                room_w = min(0.90, 0.35 + 0.55 * (float(locked_n) / 7.0))
                 base_std = float(np.std(base_blended)) + 1e-6
                 base_scaled = (base_blended / base_std) * 1.4
                 blended = room_w * room_logits + (1.0 - room_w) * base_scaled
@@ -801,8 +801,15 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             self._gate_status = "Warming up"
             return self._idle_result()
 
-        # Motion-burst event segmentation (prevents wave / double_tap from cutting off early as push)
-        motion_active = sample.doppler_ratio >= prof.doppler_ratio_thresh * 0.78
+        # Motion-burst event segmentation (triggers on Doppler ratio OR real hand velocity >= 14 cm/s!)
+        has_live_room = self._dtw_bank.live_count > 0 or any(self._live_kin_templates.values())
+        eff_dop_thresh = (
+            prof.doppler_ratio_thresh if has_live_room else prof.doppler_ratio_thresh * 1.35
+        )
+        motion_active = (
+            sample.doppler_ratio >= eff_dop_thresh
+            or (abs(sample.hand_vel_cms) >= 14.0 and sample.doppler_ratio >= eff_dop_thresh * 0.78)
+        )
         self._last_motion_active = motion_active
         classify_now = False
         if self._burst_state == "idle_watch":
@@ -868,7 +875,12 @@ class PingNetONNXClassifier(BaseGestureClassifier):
         best_gesture: PingGesture = ranked[0]
         best_conf = float(probs[best_gesture])
         runner_up_conf = float(probs[ranked[1]]) if len(ranked) > 1 else 0.0
-        margin_ok = (best_conf - runner_up_conf >= 0.06) or best_conf >= 0.65
+        # Margin + Confidence gate: fire cleanly on strong conf OR clear winner ratio >= 1.65x
+        conf_ok = (best_conf >= prof.min_confidence) or (
+            best_conf >= max(0.32, prof.min_confidence - 0.12)
+            and (best_conf / max(runner_up_conf, 1e-3)) >= 1.65
+        )
+        margin_ok = conf_ok
 
         # 1. Visual gesture latch holds active emoji smoothly without twitching
         if self._active_gesture != "idle" and now < self._latch_until:
@@ -951,15 +963,15 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             self._hold_since = None
 
         # 6. Burst-gated hybrid gesture trigger (fires on complete burst `classify_now`!)
-        energy_ok = classify_now or sample.hand_locked or motion_active or sample.doppler_ratio >= prof.doppler_ratio_thresh * 0.78
-        if best_gesture != "idle" and energy_ok and best_conf >= prof.min_confidence and margin_ok:
+        energy_ok = classify_now or sample.hand_locked or motion_active or sample.doppler_ratio >= prof.doppler_ratio_thresh * 0.75
+        if best_gesture != "idle" and energy_ok and margin_ok:
             if classify_now:
                 self._active_gesture = best_gesture
                 self._latch_until = now + (prof.latch_ms / 1000.0)
                 self._sustained_missing_since = None
                 self._pending_count = 0
                 self._pending_gesture = "idle"
-                self._gate_status = f"Matched: {best_gesture.replace('_', ' ').title()}"
+                self._gate_status = f"Matched: {best_gesture.replace('_', ' ').title()} ({int(round(best_conf * 100))}%)"
             elif not has_live_room:
                 if best_gesture == self._pending_gesture:
                     self._pending_count += 1
@@ -972,7 +984,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
                     self._sustained_missing_since = None
                     self._pending_count = 0
                     self._pending_gesture = "idle"
-                    self._gate_status = f"Matched: {best_gesture.replace('_', ' ').title()}"
+                    self._gate_status = f"Matched: {best_gesture.replace('_', ' ').title()} ({int(round(best_conf * 100))}%)"
         else:
             self._pending_gesture = "idle"
             self._pending_count = 0

@@ -338,23 +338,150 @@ class MiniROCKETExtractor:
         return np.stack([self.transform_one(t) for t in trajs], axis=0).astype(np.float32)
 
 
-def extract_room_signature(traj_12: np.ndarray) -> np.ndarray:
-    """168-d room-matching signature: 72-d kinematics + 12x8 temporal envelope summary."""
-    t = np.asarray(traj_12, dtype=np.float32)
-    k72 = extract_rich_kinematics(t)
-    c_len, t_len = t.shape
+PHYSICS_DIM = 18
+
+# Projection fallback for legacy 72-d / 168-d live shots loaded from older room profiles
+_LEGACY_IDX_18: tuple[int, ...] = (
+    4 * 4 + 1, 4 * 4 + 2,  # vel_l std, max
+    5 * 4 + 1, 5 * 4 + 2,  # vel_r std, max
+    6 * 4 + 0, 6 * 4 + 1, 6 * 4 + 2,  # vel_m mean, std, max
+    7 * 4 + 1, 7 * 4 + 2,  # lr_b std, max
+    8 * 4 + 1, 8 * 4 + 2,  # dop_r std, max
+    9 * 4 + 1, 9 * 4 + 2,  # fmcw_p std, max
+    55, 57, 58,  # rev_vm, rev_vr, rev_lr
+    59, 60,  # burst_cnt, burst_gap
+)
+
+
+def downsample_dtw_20(traj_6: np.ndarray) -> np.ndarray:
+    """Fast 20-frame downsample of a `(6, T)` DTW trajectory for < 0.5 ms CPU matching."""
+    arr = np.asarray(traj_6, dtype=np.float32)
+    t_len = arr.shape[1]
+    if t_len == 20:
+        return arr
     if t_len == 40:
-        t8 = t.reshape(c_len, 8, 5).mean(axis=2).reshape(-1)
-    else:
-        src_x = np.linspace(0.0, 1.0, t_len, dtype=np.float64)
-        dst_x = np.linspace(0.0, 1.0, 8, dtype=np.float64)
-        t8 = np.stack([np.interp(dst_x, src_x, t[c]) for c in range(c_len)], axis=0).reshape(-1)
-    return np.nan_to_num(
-        np.concatenate([k72, t8.astype(np.float32)], axis=0),
-        nan=0.0,
-        posinf=0.0,
-        neginf=0.0,
-    ).astype(np.float32)
+        return arr.reshape(arr.shape[0], 20, 2).mean(axis=2).astype(np.float32)
+    src_x = np.linspace(0.0, 1.0, t_len, dtype=np.float64)
+    dst_x = np.linspace(0.0, 1.0, 20, dtype=np.float64)
+    return np.stack([np.interp(dst_x, src_x, arr[c]) for c in range(arr.shape[0])], axis=0).astype(
+        np.float32
+    )
+
+
+def extract_compact_physics_signature(traj_12: np.ndarray) -> np.ndarray:
+    """Extracts 18 orthogonal physical gesture cues separating all 7 gestures from 2–3 shots/class.
+
+    Dims:
+      0: signed velocity integral (`mean(vel_m)`)
+      1: pos vs neg Doppler asymmetry `(E_pos - E_neg) / (E_pos + E_neg + eps)`
+      2: peak positive velocity (`max(vel_m)`)
+      3: peak negative velocity (`min(vel_m)`)
+      4: Left velocity std
+      5: Right velocity std
+      6: Mean velocity std
+      7: velocity sign-reversal count (oscillation: `wave` / `orbit`)
+      8: alternating energy balance `min(E_pos, E_neg) / max(E_pos, E_neg, eps)`
+      9: temporal burst count (`double_tap`)
+     10: mid-window dip ratio (`double_tap` valley depth)
+     11: L-R lateral balance swing (`max(lr) - min(lr)` for `swipe` / `orbit`)
+     12: L-R lateral balance std
+     13: L-R peak arrival lag `(argmax(E_R) - argmax(E_L)) / T` (`swipe`)
+     14: L-R quadrature circularity `1 - |corr(lr, vel_m)|` (`orbit`)
+     15: static hold score `mean(fmcw_prom) / (mean(|vel_m|) + 0.15)` (`hold`)
+     16: active burst duration fraction
+     17: mean spectral crest factor
+    """
+    t = np.asarray(traj_12, dtype=np.float32)
+    t_len = max(1, t.shape[1])
+
+    e_l = t[0] + t[1]
+    e_r = t[2] + t[3]
+    e_pos = float(np.sum(t[0] + t[2]))
+    e_neg = float(np.sum(t[1] + t[3]))
+    vel_l = t[4]
+    vel_r = t[5]
+    vel_m = t[6]
+    lr_b = t[7]
+    dop_r = t[8]
+    fmcw_p = t[9]
+    crest = t[11]
+
+    vel_int = float(np.mean(vel_m))
+    asym = (e_pos - e_neg) / (e_pos + e_neg + 1e-6)
+    peak_pos = float(np.max(vel_m))
+    peak_neg = float(np.min(vel_m))
+    vel_l_std = float(np.std(vel_l))
+    vel_r_std = float(np.std(vel_r))
+    vel_m_std = float(np.std(vel_m))
+    vel_revs = _count_sign_reversals(vel_m, deadband=0.14)
+    alt_energy = min(e_pos, e_neg) / (max(e_pos, e_neg) + 1e-6)
+
+    # Burst count & mid-window valley dip ratio (isolates `double_tap`)
+    b_th = max(float(np.mean(dop_r) + 0.50 * np.std(dop_r)), 0.75)
+    above = (dop_r >= b_th).astype(np.int32)
+    starts = np.where((above[1:] == 1) & (above[:-1] == 0))[0] + 1
+    if above[0] == 1:
+        starts = np.concatenate([[0], starts])
+    burst_count = float(starts.size)
+    mid_lo = max(0, t_len // 3)
+    mid_hi = min(t_len, (2 * t_len) // 3 + 1)
+    mid_dip = float(np.min(dop_r[mid_lo:mid_hi])) / (float(np.max(dop_r)) + 1e-5)
+
+    lr_swing = float(np.max(lr_b) - np.min(lr_b))
+    lr_std = float(np.std(lr_b))
+    lr_lag = float(int(np.argmax(e_r)) - int(np.argmax(e_l))) / float(t_len)
+
+    lc = lr_b - float(np.mean(lr_b))
+    vc = vel_m - float(np.mean(vel_m))
+    denom = float(np.linalg.norm(lc) * np.linalg.norm(vc))
+    corr = abs(float(np.dot(lc, vc) / denom)) if denom > 1e-6 else 0.0
+    quad = 1.0 - max(0.0, min(1.0, corr))
+
+    hold_score = float(np.mean(fmcw_p)) / (float(np.mean(np.abs(vel_m))) + 0.15)
+    dur_frac = float(np.mean(above))
+    crest_m = float(np.mean(crest))
+
+    vec = np.asarray(
+        [
+            vel_int,
+            asym,
+            peak_pos,
+            peak_neg,
+            vel_l_std,
+            vel_r_std,
+            vel_m_std,
+            vel_revs,
+            alt_energy,
+            burst_count,
+            mid_dip,
+            lr_swing,
+            lr_std,
+            lr_lag,
+            quad,
+            hold_score,
+            dur_frac,
+            crest_m,
+        ],
+        dtype=np.float32,
+    )
+    return np.nan_to_num(vec, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def _to_physics_18(vec: np.ndarray) -> np.ndarray:
+    arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+    if arr.size == PHYSICS_DIM:
+        return arr
+    if arr.size >= 72:
+        return arr[list(_LEGACY_IDX_18)].astype(np.float32)
+    out = np.zeros(PHYSICS_DIM, dtype=np.float32)
+    copy_n = min(PHYSICS_DIM, arr.size)
+    out[:copy_n] = arr[:copy_n]
+    return out
+
+
+def extract_room_signature(traj_12: np.ndarray) -> np.ndarray:
+    """Alias returning the compact 18-d orthogonal physical gesture vector."""
+    return extract_compact_physics_signature(traj_12)
 
 
 def compute_room_match_logits(
@@ -364,85 +491,112 @@ def compute_room_match_logits(
     live_kin_templates: dict[PingGesture, list[np.ndarray]],
     idle_kin_baseline: np.ndarray | None = None,
     dtw_temp: float = 0.34,
-    kin_scale: float = 6.0,
+    kin_scale: float = 5.5,
     motion_active: bool = True,
 ) -> tuple[np.ndarray, int]:
-    """Sharp room-first logits blending live DTW trajectories + room-standardized cosine similarity.
+    """Sharp room-first logits blending compact 18-d orthogonal physics + 20-frame banded DTW.
 
-    Standardizing across all locked live shots cancels the common positive-energy offset so
-    every gesture points in a distinct direction (`wave != push != pull != hold != ...`).
+    Auto-calibrates softmax scale from locked shots' own within-vs-between distance gap so
+    true matches reach 0.68–0.95 confidence cleanly while ambiguous noise stays low.
     Returns `(logits_8, num_locked_non_idle_gestures)`.
     """
-    q_dtw = np.asarray(traj_6, dtype=np.float32)
-    q_raw = np.asarray(kin_vec, dtype=np.float32)
+    q_dtw = downsample_dtw_20(traj_6)
+    q_raw = _to_physics_18(kin_vec)
 
-    # Collect matching-dimension live templates across all non-idle classes for room standardization
+    per_class: dict[PingGesture, list[np.ndarray]] = {}
     all_vecs: list[np.ndarray] = []
     for g in PING_GESTURES:
         if g == "idle":
             continue
-        for tk in live_kin_templates.get(g, []):
-            if tk.size == q_raw.size:
-                all_vecs.append(tk)
+        items = [_to_physics_18(tk) for tk in live_kin_templates.get(g, [])]
+        if items:
+            per_class[g] = items
+            all_vecs.extend(items)
 
-    use_std = len(all_vecs) >= 2
-    if use_std:
+    if len(all_vecs) >= 2:
         mat = np.stack(all_vecs, axis=0)
         mu_room = mat.mean(axis=0)
+        # Variance floor 0.25 prevents tiny noise dimensions from dominating distance!
         sd_room = np.maximum(mat.std(axis=0), 0.25)
-        q_c = (q_raw - mu_room) / sd_room
-    elif idle_kin_baseline is not None and idle_kin_baseline.size == q_raw.size:
-        mu_room = idle_kin_baseline
-        sd_room = np.ones_like(q_raw)
-        q_c = q_raw - mu_room
+    elif idle_kin_baseline is not None:
+        mu_room = _to_physics_18(idle_kin_baseline)
+        sd_room = np.ones(PHYSICS_DIM, dtype=np.float32)
     else:
-        mu_room = np.zeros_like(q_raw)
-        sd_room = np.ones_like(q_raw)
-        q_c = q_raw
+        mu_room = np.zeros(PHYSICS_DIM, dtype=np.float32)
+        sd_room = np.ones(PHYSICS_DIM, dtype=np.float32)
+
+    q_c = (q_raw - mu_room) / sd_room
     q_norm = float(np.linalg.norm(q_c)) + 1e-6
 
-    logits = np.full(len(PING_GESTURES), -4.5, dtype=np.float32)
+    # Auto-calibrate logit sharpness from locked shots' own within-vs-between cosine gap
+    eff_scale = float(kin_scale)
+    if len(per_class) >= 2:
+        cens = {
+            g: np.mean([(v - mu_room) / sd_room for v in vs], axis=0)
+            for g, vs in per_class.items()
+        }
+        within_d: list[float] = []
+        between_d: list[float] = []
+        gs_keys = list(per_class.keys())
+        for g in gs_keys:
+            c_g = cens[g]
+            for v in per_class[g]:
+                vn = (v - mu_room) / sd_room
+                within_d.append(float(np.linalg.norm(vn - c_g)))
+        for i in range(len(gs_keys)):
+            for j in range(i + 1, len(gs_keys)):
+                between_d.append(float(np.linalg.norm(cens[gs_keys[i]] - cens[gs_keys[j]])))
+        if within_d and between_d:
+            gap = max(0.25, float(np.mean(between_d)) - 0.5 * float(np.mean(within_d)))
+            eff_scale = float(max(4.5, min(9.5, 4.8 + 1.15 * gap)))
+
+    logits = np.full(len(PING_GESTURES), -5.0, dtype=np.float32)
     locked_active = 0
 
     for ci, g in enumerate(PING_GESTURES):
         if g == "idle":
-            if idle_kin_baseline is not None and idle_kin_baseline.size == q_raw.size:
-                idle_dist = float(np.linalg.norm(q_raw - idle_kin_baseline)) / (
-                    float(np.linalg.norm(idle_kin_baseline)) + 4.0
-                )
+            if idle_kin_baseline is not None:
+                ib = _to_physics_18(idle_kin_baseline)
+                idle_dist = float(np.linalg.norm(q_raw - ib)) / (float(np.linalg.norm(ib)) + 2.5)
                 logits[ci] = (
-                    float(2.8 - 2.6 * idle_dist)
+                    float(3.0 - 2.4 * idle_dist)
                     if not motion_active
-                    else float(-2.6 - 1.0 * idle_dist)
+                    else float(-3.2 - 1.0 * idle_dist)
                 )
             else:
-                logits[ci] = 2.0 if not motion_active else -2.6
+                logits[ci] = 2.2 if not motion_active else -3.2
             continue
 
         live_dtw = dtw_bank.live_templates.get(g, [])
-        live_kin = [tk for tk in live_kin_templates.get(g, []) if tk.size == q_raw.size]
-        if not live_dtw and not live_kin:
+        live_k = per_class.get(g, [])
+        if not live_dtw and not live_k:
             continue
         locked_active += 1
 
         d_score = -4.0
         if live_dtw:
-            best_d = min(banded_dtw_distance(q_dtw, tmpl, band=dtw_bank.band) for tmpl in live_dtw)
-            d_score = float((1.55 - best_d) / max(0.12, dtw_temp))
+            best_d = min(
+                banded_dtw_distance(q_dtw, downsample_dtw_20(tmpl), band=3) for tmpl in live_dtw
+            )
+            d_score = float((1.50 - best_d) / max(0.14, dtw_temp))
 
         k_score = -4.0
-        if live_kin:
-            best_cos = -1.0
-            for tk in live_kin:
-                t_c = (tk - mu_room) / sd_room
-                cos = float(np.dot(q_c, t_c) / (q_norm * (float(np.linalg.norm(t_c)) + 1e-6)))
-                if cos > best_cos:
-                    best_cos = cos
-            k_score = float(best_cos * kin_scale)
+        if live_k:
+            std_vs = [(v - mu_room) / sd_room for v in live_k]
+            cen = np.mean(std_vs, axis=0)
+            c_norm = float(np.linalg.norm(cen)) + 1e-6
+            cos_c = float(np.dot(q_c, cen) / (q_norm * c_norm))
+            dist_c = float(np.linalg.norm(q_c - cen)) / np.sqrt(float(PHYSICS_DIM))
+            # Blend centroid cosine with nearest-shot cosine for robustness to speed variation
+            cos_nn = max(
+                float(np.dot(q_c, sv) / (q_norm * (float(np.linalg.norm(sv)) + 1e-6)))
+                for sv in std_vs
+            )
+            k_score = float((0.60 * cos_c + 0.40 * cos_nn) * eff_scale - 1.2 * dist_c)
 
-        if live_dtw and live_kin:
+        if live_dtw and live_k:
             logits[ci] = 0.35 * d_score + 0.65 * k_score
-        elif live_kin:
+        elif live_k:
             logits[ci] = k_score
         else:
             logits[ci] = d_score
