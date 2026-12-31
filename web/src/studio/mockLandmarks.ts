@@ -82,8 +82,8 @@ export function generateSyntheticRep(
       y = 0.48 + 0.006 * Math.cos(u * 5);
       s = 0.21;
     } else if (target === 'double_tap') {
-      const g1 = Math.exp(-Math.pow((u - 0.30) / 0.075, 2));
-      const g2 = Math.exp(-Math.pow((u - 0.70) / 0.075, 2));
+      const g1 = Math.exp(-Math.pow((u - 0.34) / 0.068, 2));
+      const g2 = Math.exp(-Math.pow((u - 0.62) / 0.068, 2));
       s = 0.16 + 0.11 * Math.max(g1, g2);
       z = -0.1 * Math.max(g1, g2);
     } else if (target === 'orbit') {

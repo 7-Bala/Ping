@@ -94,6 +94,9 @@ interface ReadinessReport {
   loroMacroF1: number | null;
   hardNegIdleFpr: number;
   clipCount: number;
+  totalClips?: number;
+  clutterCount?: number;
+  kinematicsCount?: number;
   rooms: string[];
   engineVersion: string;
   timestamp: string;
@@ -121,6 +124,8 @@ interface DatasetStats {
   canUndo: boolean;
   readiness: ReadinessReport | null;
   clutterClips?: number;
+  clutterCount?: number;
+  kinematicsCount?: number;
   liveFeedbackCount?: number;
 }
 
@@ -141,6 +146,7 @@ interface StudioPrefs {
   repsPerClass: number;
   sessionMode: 'all' | 'single' | 'weak';
   autoSalvage: boolean;
+  deepOptimize: boolean;
 }
 
 interface SaveOutcome {
@@ -203,6 +209,7 @@ function loadStudioPrefs(): StudioPrefs {
     repsPerClass: 15,
     sessionMode: 'all',
     autoSalvage: true,
+    deepOptimize: false,
   };
   if (typeof window === 'undefined') return defaults;
   try {
@@ -221,6 +228,7 @@ function loadStudioPrefs(): StudioPrefs {
       repsPerClass: reps,
       sessionMode: mode,
       autoSalvage: typeof parsed.autoSalvage === 'boolean' ? parsed.autoSalvage : defaults.autoSalvage,
+      deepOptimize: typeof parsed.deepOptimize === 'boolean' ? parsed.deepOptimize : defaults.deepOptimize,
     };
   } catch {
     return defaults;
@@ -336,13 +344,23 @@ export default function TrainingStudio() {
   const [flashedRowKey, setFlashedRowKey] = useState<StudioTargetKey | null>(null);
   const [repLog, setRepLog] = useState<RepLogEntry[]>([]);
 
-  // Phase 9 modes: Guided Recording | Shadow Live Practice, Clutter Bank & Fast/Deep Retrain
+  // Phase 9 / 9.1 modes: Guided Recording | Shadow Live Practice, Clutter Bank, Adapt Room & Deep Optimize
   const [studioMode, setStudioMode] = useState<'guided' | 'shadow'>('guided');
-  const [deepOptimize, setDeepOptimize] = useState(false);
+  const [deepOptimize, setDeepOptimize] = useState(initialPrefs.deepOptimize);
+  const [adaptCountdown, setAdaptCountdown] = useState<number>(0);
   const [clutterBusy, setClutterBusy] = useState(false);
   const [clutterNote, setClutterNote] = useState<string | null>(null);
   const [volumeNote, setVolumeNote] = useState<string | null>(null);
+  const [shadowActive, setShadowActive] = useState(false);
+  const [shadowSaveMismatches, setShadowSaveMismatches] = useState(true);
   const [shadowSaveMatches, setShadowSaveMatches] = useState(false);
+  const [lastShadowVerdict, setLastShadowVerdict] = useState<{
+    visionGesture: StudioTargetKey;
+    visionScore: number;
+    sonarGesture: StudioTargetKey;
+    sonarConf: number;
+    matched: boolean;
+  } | null>(null);
   const [shadowSonar, setShadowSonar] = useState<SonarPredEvent>({
     tsMs: 0,
     gesture: 'idle',
@@ -354,6 +372,8 @@ export default function TrainingStudio() {
   const shadowCooldownRef = useRef(0);
   const shadowAutoMatchesSavedRef = useRef(0);
   const studioModeRef = useRef<'guided' | 'shadow'>(studioMode);
+  const shadowActiveRef = useRef(false);
+  const adaptTimerRef = useRef<number | null>(null);
   const gradeShadowTrialRef = useRef<
     ((g: StudioTargetKey, c: number, f: LandmarkFrame[]) => Promise<void>) | null
   >(null);
@@ -400,6 +420,7 @@ export default function TrainingStudio() {
       document.body.classList.remove('studio-mode');
       if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
       if (rowFlashTimerRef.current !== null) window.clearTimeout(rowFlashTimerRef.current);
+      if (adaptTimerRef.current !== null) window.clearInterval(adaptTimerRef.current);
     };
   }, []);
 
@@ -413,7 +434,17 @@ export default function TrainingStudio() {
 
   useEffect(() => {
     studioModeRef.current = studioMode;
+    if (studioMode !== 'shadow') {
+      setShadowActive(false);
+    }
   }, [studioMode]);
+
+  useEffect(() => {
+    shadowActiveRef.current = shadowActive;
+    if (!shadowActive) {
+      shadowFramesRef.current = [];
+    }
+  }, [shadowActive]);
 
   // Lightweight live sonar prediction socket strictly while Shadow Live Practice is active
   useEffect(() => {
@@ -481,12 +512,12 @@ export default function TrainingStudio() {
 
   useEffect(() => {
     try {
-      const payload: StudioPrefs = { room, user, repsPerClass, sessionMode, autoSalvage };
+      const payload: StudioPrefs = { room, user, repsPerClass, sessionMode, autoSalvage, deepOptimize };
       window.localStorage.setItem(PREFS_KEY, JSON.stringify(payload));
     } catch {
       // Ignore storage quota errors
     }
-  }, [room, user, repsPerClass, sessionMode, autoSalvage]);
+  }, [room, user, repsPerClass, sessionMode, autoSalvage, deepOptimize]);
 
   const triggerFlash = useCallback((kind: StudioFlash['kind'], text: string, sub: string) => {
     flashRef.current = {
@@ -741,7 +772,7 @@ export default function TrainingStudio() {
               );
             }
 
-            if (studioModeRef.current === 'shadow') {
+            if (studioModeRef.current === 'shadow' && shadowActiveRef.current) {
               shadowFramesRef.current.push({ tsMs: nowMs, landmarks: lm });
               if (shadowFramesRef.current.length > 42) shadowFramesRef.current.shift();
               if (
@@ -805,6 +836,8 @@ export default function TrainingStudio() {
             trail: trailRef.current,
             live: liveProgressRef.current,
             flash: flashRef.current,
+            shadowMode: studioModeRef.current === 'shadow',
+            shadowActive: shadowActiveRef.current,
           });
         }
       }
@@ -967,12 +1000,21 @@ export default function TrainingStudio() {
       const matched = sonarPick.gesture === visionGesture;
 
       if (mountedRef.current) {
+        setLastShadowVerdict({
+          visionGesture,
+          visionScore: visionConfidence,
+          sonarGesture: sonarPick.gesture,
+          sonarConf: sonarPick.confidence,
+          matched,
+        });
         setShadowHistory((prev) =>
           [{ visionGesture, sonarGesture: sonarPick.gesture, matched, tsMs: nowWall }, ...prev].slice(0, 40),
         );
       }
 
-      const shouldSave = !matched || (shadowSaveMatches && shadowAutoMatchesSavedRef.current < 15);
+      const shouldSave =
+        (!matched && shadowSaveMismatches) ||
+        (matched && shadowSaveMatches && shadowAutoMatchesSavedRef.current < 15);
       if (shouldSave) {
         if (matched) shadowAutoMatchesSavedRef.current += 1;
         const vk = extractVisionKinematics(frames, 0, 40);
@@ -991,7 +1033,7 @@ export default function TrainingStudio() {
         );
       }
     },
-    [saveVerifiedClip, shadowSaveMatches, shadowSonar],
+    [saveVerifiedClip, shadowSaveMatches, shadowSaveMismatches, shadowSonar],
   );
 
   useEffect(() => {
@@ -1243,6 +1285,40 @@ export default function TrainingStudio() {
     }
   }, [apiBase, clutterBusy, room]);
 
+  const handleAdaptRoom = useCallback(async () => {
+    if (adaptCountdown > 0) return;
+    try {
+      const res = await fetch(`${apiBase}/api/studio/calibrate?durationSec=5.0`, {
+        method: 'POST',
+      });
+      if (!res.ok) return;
+      setAdaptCountdown(5);
+      setBannerText('Adapting room noise floor & fan shield…');
+      setBannerSub('Stay still for 5 seconds so Ping locks background clutter & fan blade-pass frequency.');
+      if (adaptTimerRef.current !== null) window.clearInterval(adaptTimerRef.current);
+      adaptTimerRef.current = window.setInterval(() => {
+        setAdaptCountdown((prev) => {
+          if (prev <= 1) {
+            if (adaptTimerRef.current !== null) {
+              window.clearInterval(adaptTimerRef.current);
+              adaptTimerRef.current = null;
+            }
+            if (mountedRef.current) {
+              setBannerText('Room adapted ✓');
+              setBannerSub('Baseline noise floor & fan shield updated cleanly.');
+              void refreshHealthAndStats();
+            }
+            return 0;
+          }
+          return prev - 1;
+        });
+      }, 1000);
+    } catch {
+      setBannerText('Adapt Room failed');
+      setBannerSub('Check backend connection.');
+    }
+  }, [adaptCountdown, apiBase, refreshHealthAndStats]);
+
   const handleVolumeCheck = useCallback(async () => {
     try {
       const res = await fetch(`${apiBase}/api/studio/volume-check`, { method: 'POST' });
@@ -1281,7 +1357,8 @@ export default function TrainingStudio() {
 
   const envTier = roomNoise?.envTier ?? stats?.calibratedEnvTier ?? health?.calibratedEnvTier ?? 'balanced';
   const envDisturbed = Boolean(roomNoise && (!roomNoise.settled || roomNoise.noiseGated));
-  const envPillClass = envDisturbed ? 'is-disturbed' : `is-${envTier}`;
+  const envShifted = Boolean(roomNoise && Math.abs(roomNoise.deltaDb) >= 5.0);
+  const envPillClass = envDisturbed ? 'is-disturbed' : envShifted ? 'is-loud' : `is-${envTier}`;
   const envSummary = roomNoise
     ? `${formatTierName(roomNoise.envTier)} · ${roomNoise.currentDb.toFixed(0)} dB (Δ${formatDeltaDb(roomNoise.deltaDb)} dB)`
     : health
@@ -1298,6 +1375,17 @@ export default function TrainingStudio() {
     ? Object.entries(activeReadiness.perTierIdleFpr)
     : [];
   const txHealth = roomNoise?.txHealth;
+  const fanHz = roomNoise?.fanDetectedHz ?? null;
+  const svdDb = roomNoise?.clutterSuppressionDb ?? 0;
+  const nfRatio = roomNoise?.nearFieldRatio ?? 1.0;
+  const liveTotalClips = stats?.totalClips ?? 0;
+  const liveClutterClips = stats?.clutterCount ?? stats?.clutterClips ?? 0;
+  const liveKinClips = stats?.kinematicsCount ?? 0;
+  const trainedTotalClips = activeReadiness ? (activeReadiness.totalClips ?? activeReadiness.clipCount ?? 0) : 0;
+  const trainedClutterClips = activeReadiness?.clutterCount ?? 0;
+  const newClipsDelta = Math.max(0, liveTotalClips - trainedTotalClips);
+  const newClutterDelta = Math.max(0, liveClutterClips - trainedClutterClips);
+  const isModelStale = Boolean(activeReadiness && (newClipsDelta > 0 || newClutterDelta > 0));
   const shadowMatched = shadowHistory.filter((r) => r.matched).length;
   const shadowPerGesture = STUDIO_KEYS.filter((k) => k !== 'idle' && k !== 'hard_negative').map((g) => {
     const rows = shadowHistory.filter((r) => r.visionGesture === g);
@@ -1335,6 +1423,24 @@ export default function TrainingStudio() {
         <div className="studio-header-right">
           <button
             type="button"
+            className="studio-btn"
+            disabled={adaptCountdown > 0}
+            onClick={() => void handleAdaptRoom()}
+            data-testid="studio-adapt-btn"
+          >
+            {adaptCountdown > 0 ? `Adapting… ${adaptCountdown}s` : 'Adapt Room (5 s)'}
+          </button>
+          <div
+            className={`studio-env-pill ${fanHz ? 'is-balanced' : 'is-quiet'}`}
+            data-testid="fan-shield-pill"
+            title="Live periodic fan blade-pass notch, Rank-2 SVD clutter suppression & near-field ratio"
+          >
+            <span>
+              {fanHz ? `Fan: ${fanHz.toFixed(1)} Hz (-${svdDb.toFixed(1)} dB)` : 'Fan: Clean'} · NF {nfRatio.toFixed(1)}×
+            </span>
+          </div>
+          <button
+            type="button"
             className={`studio-env-pill studio-tx-pill ${
               txHealth?.status === 'clipping_or_limiter'
                 ? 'is-disturbed'
@@ -1345,20 +1451,25 @@ export default function TrainingStudio() {
             onClick={() => void handleVolumeCheck()}
             title={txHealth?.recommendation || 'Click to check speaker volume & clipping'}
             aria-label="Volume / Clipping Check"
+            data-testid="studio-tx-pill"
           >
             <span>
               TX:{' '}
               {txHealth?.status === 'clipping_or_limiter'
                 ? 'Clipping'
                 : txHealth?.status === 'too_quiet'
-                  ? 'Quiet'
+                  ? `Too Quiet (L ${Math.round(txHealth.lSnrDb)} / R ${Math.round(txHealth.rSnrDb)} dB)`
                   : 'Optimal'}
-              {txHealth ? ` (${txHealth.peakAbs.toFixed(2)})` : ''}
+              {txHealth && txHealth.status !== 'too_quiet' ? ` (${txHealth.peakAbs.toFixed(2)})` : ''}
             </span>
           </button>
-          <div className={`studio-env-pill ${envPillClass}`} aria-label="Room acoustic tier">
+          <div
+            className={`studio-env-pill ${envPillClass}`}
+            aria-label="Room acoustic tier"
+            title={envShifted ? 'Room shifted — click Adapt Room (5 s)' : 'Current room acoustic tier'}
+          >
             <span
-              className={`studio-dot ${envDisturbed ? 'is-err' : health ? (health.calibrated ? 'is-live' : 'is-cal') : ''}`}
+              className={`studio-dot ${envDisturbed ? 'is-err' : envShifted ? 'is-cal' : health ? (health.calibrated ? 'is-live' : 'is-cal') : ''}`}
             />
             <span>{envSummary}</span>
           </div>
@@ -1444,6 +1555,72 @@ export default function TrainingStudio() {
                 <span data-testid="shadow-agreement">
                   Live Agreement: {shadowMatched}/{shadowHistory.length}
                 </span>
+                <div className="studio-controls-row" style={{ gap: 6 }}>
+                  <button
+                    type="button"
+                    className={`studio-btn ${shadowActive ? '' : 'studio-btn-primary'}`}
+                    onClick={() => setShadowActive((a) => !a)}
+                    data-testid="shadow-toggle-btn"
+                  >
+                    {shadowActive ? 'Pause Shadow' : 'Start Shadow Practice'}
+                  </button>
+                  <button
+                    type="button"
+                    className="studio-btn"
+                    onClick={() => void handleUndo()}
+                    disabled={!stats?.canUndo && (stats?.totalClips ?? 0) === 0}
+                  >
+                    Undo Last
+                  </button>
+                </div>
+              </div>
+              <div className="shadow-compare-strip" data-testid="shadow-compare-strip">
+                <span>
+                  Vision saw:{' '}
+                  <strong>
+                    {lastShadowVerdict
+                      ? `${STUDIO_LABELS[lastShadowVerdict.visionGesture]} (${Math.round(lastShadowVerdict.visionScore * 100)}%)`
+                      : '—'}
+                  </strong>
+                </span>
+                <span className="studio-muted">|</span>
+                <span>
+                  Sonar saw:{' '}
+                  <strong>
+                    {lastShadowVerdict
+                      ? `${STUDIO_LABELS[lastShadowVerdict.sonarGesture]} (${Math.round(lastShadowVerdict.sonarConf * 100)}%)`
+                      : `${STUDIO_LABELS[shadowSonar.gesture]} (${Math.round(shadowSonar.confidence * 100)}%)`}
+                  </strong>
+                </span>
+                <span className="studio-muted">|</span>
+                <span
+                  className={
+                    lastShadowVerdict
+                      ? lastShadowVerdict.matched
+                        ? 'shadow-res-ok'
+                        : 'shadow-res-miss'
+                      : 'studio-muted'
+                  }
+                >
+                  Result:{' '}
+                  {lastShadowVerdict
+                    ? lastShadowVerdict.matched
+                      ? 'Match ✓'
+                      : 'Mismatch ✕'
+                    : shadowActive
+                      ? 'Listening…'
+                      : 'Paused'}
+                </span>
+              </div>
+              <div className="studio-controls-row" style={{ gap: 14 }}>
+                <label className="studio-toggle-label">
+                  <input
+                    type="checkbox"
+                    checked={shadowSaveMismatches}
+                    onChange={(e) => setShadowSaveMismatches(e.target.checked)}
+                  />
+                  <span>Save Mismatches Automatically</span>
+                </label>
                 <label className="studio-toggle-label">
                   <input
                     type="checkbox"
@@ -1466,7 +1643,7 @@ export default function TrainingStudio() {
                 </div>
               ) : (
                 <div className="studio-muted">
-                  Perform gestures naturally — MediaPipe auto-grades Ping&apos;s sonar prediction (±600 ms) and saves mismatches with 3D vision kinematics.
+                  Click Start Shadow Practice first — paused by default so adjusting your laptop never saves junk clips.
                 </div>
               )}
               {mockMode && (
@@ -1474,6 +1651,7 @@ export default function TrainingStudio() {
                   <button
                     type="button"
                     className="studio-btn"
+                    disabled={!shadowActive}
                     onClick={() =>
                       void gradeShadowTrial(
                         'wave',
@@ -1786,6 +1964,24 @@ export default function TrainingStudio() {
             <div className="studio-section-title">
               <span>M4 MPS Retrain · Readiness Scorecard</span>
               <span>{retrain.status === 'running' ? `${retrain.elapsedSec.toFixed(0)}s` : retrain.stage}</span>
+            </div>
+            {isModelStale && (
+              <div className="studio-stale-banner" data-testid="stale-model-banner">
+                Model stale — retrain to include new clips &amp; fan clutter (
+                {[
+                  newClipsDelta > 0 ? `+${newClipsDelta} new clips` : '',
+                  newClutterDelta > 0 ? `${newClutterDelta} clutter clips not yet trained` : '',
+                ].filter(Boolean).join(', ')}
+                )
+              </div>
+            )}
+            <div className="studio-meta-chips">
+              <span className="studio-meta-chip" data-testid="kinematics-count">
+                3D Kinematics: {liveKinClips}/{liveTotalClips}
+              </span>
+              <span className="studio-meta-chip">
+                Clutter Bank: {liveClutterClips}
+              </span>
             </div>
             <div className="studio-mode-switch" role="radiogroup" aria-label="Retrain optimization mode">
               <button

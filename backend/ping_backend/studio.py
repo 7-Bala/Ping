@@ -180,6 +180,7 @@ class StudioManager:
         self._lock = threading.Lock()
         self._saved_stack: list[tuple[Path, str, str, str]] = []  # (abs, rel, room, user)
         self._clip_meta_by_path: dict[str, dict[str, Any]] = {}
+        self._vk_flag_cache: dict[str, bool] = {}
 
         # Phase 7.5 calibrated room acoustic baseline & disturbance settle tracking
         self._was_calibrating: bool = False
@@ -488,6 +489,26 @@ class StudioManager:
 
         recent_clips = [self._build_recent_clip_summary(r) for r in reversed(matching_rows[-5:])]
         clutter_clips = self.count_clutter_clips(room=room_f)
+        kinematics_count = 0
+        for r in matching_rows:
+            rel_p = (r.get("path") or "").strip()
+            if not rel_p:
+                continue
+            if rel_p in self._vk_flag_cache:
+                has_vk = self._vk_flag_cache[rel_p]
+            else:
+                has_vk = False
+                fp = self.recordings_dir / rel_p
+                if fp.is_file():
+                    try:
+                        with np.load(fp, allow_pickle=False) as d:
+                            if "has_vision_kinematics" in d.files:
+                                has_vk = bool(np.asarray(d["has_vision_kinematics"]).reshape(-1)[0])
+                    except Exception:
+                        has_vk = False
+                self._vk_flag_cache[rel_p] = has_vk
+            if has_vk:
+                kinematics_count += 1
 
         min_per_class = 6
         recommended_per_class = 15
@@ -525,6 +546,8 @@ class StudioManager:
             "canUndo": can_undo,
             "readiness": readiness,
             "clutterClips": clutter_clips,
+            "clutterCount": clutter_clips,
+            "kinematicsCount": kinematics_count,
             "liveFeedbackCount": live_feedback_count,
         }
 
@@ -660,6 +683,7 @@ class StudioManager:
         with self._lock:
             self._saved_stack.append((abs_path, rel_path, room, user))
             self._clip_meta_by_path[rel_path] = {"peakRatio": 0.0, "timestamp": ts}
+            self._vk_flag_cache[rel_path] = False
         stats_after = self.get_dataset_stats(room=room, user=user, engine=ENGINE_VERSION)
         return 200, {
             "saved": True,
@@ -834,6 +858,7 @@ class StudioManager:
             with self._lock:
                 self._saved_stack.append((abs_path, rel_path, room, user))
                 self._clip_meta_by_path[rel_path] = {"peakRatio": peak_ratio, "timestamp": ts}
+                self._vk_flag_cache[rel_path] = has_vk
 
         saved_clip = {
             "clipId": clip_id,

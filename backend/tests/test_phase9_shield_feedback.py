@@ -92,8 +92,9 @@ def test_tx_health_detects_clipping_and_imd_vs_clean_signal() -> None:
     imd_health = eng._compute_tx_health(peak_abs=0.68, imd_db=-14.0, l_snr=52.0, r_snr=51.0)
     assert imd_health["status"] == "clipping_or_limiter"
 
-    quiet_health = eng._compute_tx_health(peak_abs=0.12, imd_db=-48.0, l_snr=14.0, r_snr=16.0)
+    quiet_health = eng._compute_tx_health(peak_abs=0.12, imd_db=-48.0, l_snr=29.0, r_snr=30.0)
     assert quiet_health["status"] == "too_quiet"
+    assert "tilt screen" in str(quiet_health["recommendation"]).lower()
 
 
 def test_feedback_clutter_volume_endpoints_and_conformal_bundle(tmp_path: Path) -> None:
@@ -167,7 +168,15 @@ def test_feedback_clutter_volume_endpoints_and_conformal_bundle(tmp_path: Path) 
         st = client.get("/api/studio/dataset-stats?room=room_qa&user=tester&engine=phase6_100hz")
         assert st.status_code == 200
         assert st.json()["clutterClips"] == 1
+        assert st.json()["clutterCount"] == 1
+        assert "kinematicsCount" in st.json()
         assert st.json()["liveFeedbackCount"] == 1
+
+        # 3b. In-Studio Adapt Room calibration trigger
+        cal = client.post("/api/studio/calibrate?durationSec=1.0")
+        assert cal.status_code == 200
+        assert cal.json()["ok"] is True
+        assert cal.json()["calibrating"] is True
 
     # 4. Conformal thresholds load cleanly in PingNetONNXClassifier
     fake_hb = tmp_path / "hb.npz"

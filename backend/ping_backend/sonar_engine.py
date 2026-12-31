@@ -697,7 +697,7 @@ class SonarEngine:
             rec = "Clipping or speaker limiter active — lower volume to ~70–80%."
         elif min(l_snr, r_snr) < self.cfg.quiet_snr_db:
             status = "too_quiet"
-            rec = "Ultrasonic carrier weak — raise volume to ~65–80% & set Mic Mode to Standard."
+            rec = "Raise volume or tilt screen toward you"
         else:
             status = "optimal"
             rec = "Signal clean — keep speaker volume near 70–80%."

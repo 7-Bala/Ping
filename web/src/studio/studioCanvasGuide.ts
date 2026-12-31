@@ -36,6 +36,8 @@ export interface StudioCanvasOverlayState {
   trail: { x: number; y: number }[];
   live: LiveProgress;
   flash: StudioFlash | null;
+  shadowMode?: boolean;
+  shadowActive?: boolean;
 }
 
 const HAND_CONNECTIONS: readonly [number, number][] = [
@@ -370,9 +372,11 @@ export function drawStudioCanvasOverlay(
   ctx.setLineDash([]);
   ctx.restore();
 
-  // 2. Animated Ghost Gesture Guide (prominent during ready/idle, ~30% opacity during capture)
-  const guideAlpha = state.phase === 'capture' ? 0.30 : state.phase === 'ready' ? 0.90 : 0.62;
-  drawGhostGuide(ctx, spec.guideArchetype, w, h, state.nowMs, guideAlpha, state.live.progress);
+  // 2. Animated Ghost Gesture Guide (hidden cleanly in Shadow Live Practice!)
+  if (!state.shadowMode) {
+    const guideAlpha = state.phase === 'capture' ? 0.30 : state.phase === 'ready' ? 0.90 : 0.62;
+    drawGhostGuide(ctx, spec.guideArchetype, w, h, state.nowMs, guideAlpha, state.live.progress);
+  }
 
   // 3. Fading palm motion trail colored by severity
   if (state.trail.length > 1) {
@@ -441,11 +445,15 @@ export function drawStudioCanvasOverlay(
             : state.phase === 'rejected'
               ? 'Flagged'
               : 'Guide';
-  const hudText = `${state.targetLabel.toUpperCase()} · Rep ${state.repIndex}/${state.repsTotal} · ${phaseLabel}`;
+  const hudText = state.shadowMode
+    ? `SHADOW PRACTICE · ${state.shadowActive ? 'Active' : 'Paused'}`
+    : `${state.targetLabel.toUpperCase()} · Rep ${state.repIndex}/${state.repsTotal} · ${phaseLabel}`;
   ctx.save();
   ctx.font = '600 11.5px -apple-system, BlinkMacSystemFont, sans-serif';
   const hudW = ctx.measureText(hudText).width + 20;
-  ctx.fillStyle = 'rgba(17, 19, 24, 0.78)';
+  ctx.fillStyle = state.shadowMode && state.shadowActive
+    ? 'rgba(22, 101, 52, 0.85)'
+    : 'rgba(17, 19, 24, 0.78)';
   roundedRect(ctx, 12, 42, hudW, 24, 999);
   ctx.fill();
   ctx.fillStyle = '#f5f5f7';
@@ -497,7 +505,10 @@ export function drawStudioCanvasOverlay(
     ctx.restore();
   }
 
-  // 7. Bottom-center compact coaching strip + live progress bar + checklist pills
+  // 7. Bottom-center compact coaching strip + live progress bar + checklist pills (Guided mode only!)
+  if (state.shadowMode) {
+    return;
+  }
   const stripW = Math.min(w - 28, 470);
   const stripH = 66;
   const sx = (w - stripW) / 2;

@@ -142,4 +142,45 @@ describe('gestureCoach (Phase 7 / 7.6 Teacher-Student verifier & live coach)', (
     }
     expect(classifyVisionGesture(generateSyntheticRep('idle', 1500, 32, false))).toBeNull();
   });
+
+  it('never misclassifies push, pull, wave, swipe, orbit, or hand-entry/exit as double_tap', () => {
+    for (const g of ['push', 'pull', 'wave', 'swipe', 'orbit', 'hold'] as StudioTargetKey[]) {
+      const pred = classifyVisionGesture(generateSyntheticRep(g, 1500, 32, false));
+      expect(pred?.gesture, `${g} must never classify as double_tap`).not.toBe('double_tap');
+    }
+
+    // Hand enters frame briefly at t=0..180ms, sits steady, then exits at t=1380..1500ms
+    const entryExit = Array.from({ length: 32 }, (_, i) => {
+      const tsMs = (i / 31) * 1500;
+      let scale = 0.21;
+      if (tsMs < 180) scale = 0.08 + (tsMs / 180) * 0.19; // entry spike
+      else if (tsMs > 1360) scale = 0.27 - ((tsMs - 1360) / 140) * 0.18; // exit drop
+      else scale = 0.21 + 0.006 * Math.sin(i * 0.5);
+      return { tsMs, landmarks: buildHandLandmarks(0.5, 0.5, scale) };
+    });
+    const entryPred = classifyVisionGesture(entryExit);
+    expect(entryPred?.gesture).not.toBe('double_tap');
+
+    // Hand-entry + exit with brief disappearance mid-window
+    const entryDrop = Array.from({ length: 32 }, (_, i) => {
+      const tsMs = (i / 31) * 1500;
+      if (tsMs < 160 || tsMs > 1350) {
+        return { tsMs, landmarks: buildHandLandmarks(0.5, 0.5, 0.28) };
+      }
+      if (tsMs >= 650 && tsMs <= 820) {
+        return { tsMs, landmarks: null };
+      }
+      return { tsMs, landmarks: buildHandLandmarks(0.5, 0.5, 0.19) };
+    });
+    expect(classifyVisionGesture(entryDrop)?.gesture).not.toBe('double_tap');
+
+    // Two jabs separated too widely (> 480 ms) must not falsely fire double_tap
+    const slowTwoJabs = Array.from({ length: 32 }, (_, i) => {
+      const u = i / 31;
+      const g1 = Math.exp(-Math.pow((u - 0.20) / 0.06, 2));
+      const g2 = Math.exp(-Math.pow((u - 0.78) / 0.06, 2));
+      return { tsMs: u * 1500, landmarks: buildHandLandmarks(0.5, 0.5, 0.16 + 0.11 * Math.max(g1, g2)) };
+    });
+    expect(classifyVisionGesture(slowTwoJabs)?.gesture).not.toBe('double_tap');
+  });
 });

@@ -877,6 +877,60 @@ export function extractVisionKinematics(
   return out;
 }
 
+function detectDistinctDoubleTapPeaks(frames: LandmarkFrame[]): {
+  isDoubleTap: boolean;
+  scaleProminence: number;
+} {
+  if (frames.length < 10) return { isDoubleTap: false, scaleProminence: 0 };
+  const startTs = frames[0]!.tsMs;
+  const endTs = frames[frames.length - 1]!.tsMs;
+  // Ignore first 200 ms entry and last 150 ms drop/exit transients
+  const interior = frames
+    .filter((f) => f.tsMs >= startTs + 200 && f.tsMs <= endTs - 150)
+    .map((f) => ({ tsMs: f.tsMs, m: computeFrameMetrics(f.landmarks) }))
+    .filter((p) => p.m.handPresent);
+
+  if (interior.length < 8) return { isDoubleTap: false, scaleProminence: 0 };
+
+  const scales = interior.map((p) => p.m.handScale);
+  const sMin = Math.min(...scales);
+  const sMax = Math.max(...scales);
+  const span = sMax - sMin;
+  if (span < 0.04) return { isDoubleTap: false, scaleProminence: 0 };
+
+  // Find local maxima where scale rises >= 0.028 above valley and retracts >= 0.022 afterward
+  const peaks: { tsMs: number; val: number; idx: number }[] = [];
+  for (let i = 1; i < interior.length - 1; i++) {
+    const prev = scales[i - 1]!;
+    const cur = scales[i]!;
+    const next = scales[i + 1]!;
+    if (cur >= prev && cur >= next && cur >= sMin + 0.55 * span) {
+      if (peaks.length === 0 || interior[i]!.tsMs - peaks[peaks.length - 1]!.tsMs >= 100) {
+        peaks.push({ tsMs: interior[i]!.tsMs, val: cur, idx: i });
+      } else if (cur > peaks[peaks.length - 1]!.val) {
+        peaks[peaks.length - 1] = { tsMs: interior[i]!.tsMs, val: cur, idx: i };
+      }
+    }
+  }
+  if (peaks.length !== 2) return { isDoubleTap: false, scaleProminence: 0 };
+
+  const p1 = peaks[0]!;
+  const p2 = peaks[1]!;
+  const sepMs = p2.tsMs - p1.tsMs;
+  if (sepMs < 150 || sepMs > 480) return { isDoubleTap: false, scaleProminence: 0 };
+
+  // Must actually retract between the two jabs AND drop after peak 2
+  const valleySlice = scales.slice(p1.idx, p2.idx + 1);
+  const valley = Math.min(...valleySlice);
+  const retractBetween = Math.min(p1.val, p2.val) - valley;
+  const tailMin = Math.min(...scales.slice(p2.idx));
+  const retractAfter = p2.val - tailMin;
+  if (retractBetween < 0.022 || retractAfter < 0.015) {
+    return { isDoubleTap: false, scaleProminence: 0 };
+  }
+  return { isDoubleTap: true, scaleProminence: span };
+}
+
 /**
  * Pure TS 3D-landmark gesture auto-detector for **Shadow Live Practice** inside `/?studio=1`.
  * Evaluates a completed hand-motion window and returns the best-matching gesture + confidence,
@@ -889,9 +943,13 @@ export function classifyVisionGesture(
   const k = extractKinematics(frames);
   if (k.presentCount < 6 || k.activeHandRatio < 0.25) return null;
 
-  // Priority ordered by geometric specificity (prevents orbit/double_tap/wave overlap)
-  if (k.pulseCount >= 2 && k.scaleSpan >= 0.035 && k.revsX <= 1 && Math.abs(k.deltaX) < 0.26) {
-    return { gesture: 'double_tap', confidence: clamp01(0.68 + k.scaleSpan * 2.2) };
+  // Strict Phase 9.1 double-tap guard: 2 distinct forward-then-retract interior peaks
+  // separated by 150–480 ms, low lateral displacement (< 0.16), low angular sweep (< 120°).
+  if (k.spanX < 0.16 && k.angularSweepDeg < 120 && k.revsX <= 1) {
+    const dt = detectDistinctDoubleTapPeaks(frames);
+    if (dt.isDoubleTap) {
+      return { gesture: 'double_tap', confidence: clamp01(0.70 + dt.scaleProminence * 2.0) };
+    }
   }
   if (k.angularSweepDeg >= 220 && k.drift >= 0.055 && k.spanX >= 0.08 && k.spanY >= 0.08) {
     return { gesture: 'orbit', confidence: clamp01(0.62 + (k.angularSweepDeg / 540) * 0.35) };

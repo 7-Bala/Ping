@@ -537,7 +537,19 @@ def create_app(
         payload["nearFieldRatio"] = runtime.engine.near_field_ratio
         payload["farFieldClutterDb"] = runtime.engine.far_field_clutter_db
         payload["txHealth"] = runtime.engine.tx_health
+        payload["calibrating"] = runtime.engine.calibrating
+        payload["calibrated"] = runtime.engine.calibrated
         return payload
+
+    @app.post("/api/studio/calibrate")
+    async def studio_calibrate(durationSec: float = 5.0) -> dict[str, object]:
+        dur_f = max(0.5, min(15.0, float(durationSec)))
+        runtime.engine.start_calibration(dur_f)
+        runtime.spu.reset_calibration()
+        runtime.dsp_classifier.reset()
+        if runtime.onnx_classifier is not None:
+            runtime.onnx_classifier.reset_pending_state()
+        return {"ok": True, "calibrating": True, "durationSec": dur_f}
 
     @app.post("/api/studio/volume-check")
     async def studio_volume_check() -> dict[str, object]:

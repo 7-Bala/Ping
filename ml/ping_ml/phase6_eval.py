@@ -796,6 +796,8 @@ def write_studio_readiness(
     conformal_thresholds: list[float] | None = None,
     conformal_idle_fpr: float | None = None,
     deep_optimized: bool = False,
+    clutter_count: int = 0,
+    kinematics_count: int = 0,
 ) -> dict[str, Any]:
     """Exports `studio_readiness.json` consumed by the Phase 7 / 7.5 Training Studio scorecard."""
     overall_f1 = float(f1_score(y_true, y_pred, average="macro", zero_division=0))
@@ -826,6 +828,9 @@ def write_studio_readiness(
         "loroMacroF1": round(loro_macro_f1, 4) if loro_macro_f1 is not None else None,
         "hardNegIdleFpr": round(hn_fpr, 2),
         "clipCount": int(y_true.size),
+        "totalClips": int(y_true.size),
+        "clutterCount": int(clutter_count),
+        "kinematicsCount": int(kinematics_count),
         "rooms": rooms,
         "engineVersion": engine_version or "all",
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1354,6 +1359,8 @@ def run_phase6(
         conformal_thresholds=[round(float(v), 4) for v in conformal_thresholds.tolist()],
         conformal_idle_fpr=round(float(conf_idle_fpr), 2),
         deep_optimized=deep_optimize,
+        clutter_count=clutter_n,
+        kinematics_count=int(np.sum(has_vk_all)),
     )
 
     _render_phase6_charts(results, y_all, hybrid_oof, lats_ms, rep, len(manifest), rooms[0])

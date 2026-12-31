@@ -145,7 +145,7 @@ class SonarConfig:
     svd_clutter_alpha: float = 0.72
     clipping_peak_thresh: float = 0.92
     imd_warn_db: float = -20.0
-    quiet_snr_db: float = 20.0
+    quiet_snr_db: float = 38.0
 
     # Guard-band acoustic ambient noise monitor (speech/claps/knocks below CW tones)
     guard_low_hz: float = 15_000.0
