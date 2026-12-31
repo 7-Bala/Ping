@@ -137,6 +137,8 @@ class PingNetONNXClassifier(BaseGestureClassifier):
         self._room_sigma: np.ndarray | None = None
         self._doppler_l_mu: float = 0.004
         self._doppler_r_mu: float = 0.004
+        self._shoulder_hist: deque[np.ndarray] = deque(maxlen=150)
+        self._last_shoulder_ratio: float = 1.0
         self._frame_tick: int = 0
 
         # Phase 6.5 rolling 2.5 s (100-frame) history for peak-burst Viva Room Lock extraction
@@ -871,6 +873,23 @@ class PingNetONNXClassifier(BaseGestureClassifier):
         self._dop_r_buf.append(dr_f)
         self._z_fast_buf.append(zf_f)
         self._guard_buf.append(gr_f)
+
+        # Phase 9.2 carrier-skirt-subtracted shoulder energy (bins 13..14, 17..18 — zero extra FFT!)
+        # Subtracts static speaker leak per bin so smooth Orbit/Wave motion rises clearly above idle.
+        if dl_f.size >= 19 and dr_f.size >= 19:
+            sh_idx = [13, 14, 17, 18]
+            sh_vec = np.concatenate([dl_f[sh_idx], dr_f[sh_idx]]).astype(np.float32)
+            if len(self._shoulder_hist) >= 20:
+                hist_arr = np.stack(list(self._shoulder_hist), axis=0)
+                sh_med = np.median(hist_arr, axis=0)
+                sh_mad = 1.4826 * np.median(np.abs(hist_arr - sh_med), axis=0)
+                sh_dev = np.maximum(0.0, sh_vec - sh_med)
+                sh_floor = np.maximum(sh_mad * 3.0, 2.5e-4)
+                self._last_shoulder_ratio = float(np.mean(sh_dev / sh_floor))
+            else:
+                self._last_shoulder_ratio = 1.0
+            if frame.calibrating or not self._last_motion_active:
+                self._shoulder_hist.append(sh_vec)
         # Keep 2.5 s (100-frame) history for accurate peak-burst Viva Room Lock shot capture
         self._hist_dop_l.append(dl_f)
         self._hist_dop_r.append(dr_f)
@@ -1057,16 +1076,21 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             self._gate_status = "Warming up"
             return self._idle_result()
 
-        # Motion-burst event segmentation (triggers on Doppler ratio OR real hand velocity >= 14 cm/s!)
+        # Motion-burst event segmentation (triggers on combined outer+shoulder Doppler ratio OR velocity >= 14 cm/s!)
         has_live_room = self._dtw_bank.live_count > 0 or any(self._live_kin_templates.values())
         eff_dop_thresh = (
             prof.doppler_ratio_thresh
             if (has_live_room or self._bundle_engine_version == "phase6_100hz")
             else prof.doppler_ratio_thresh * 1.35
         )
+        eff_motion_ratio = (
+            sample.doppler_ratio
+            if prof.name == "loud"
+            else max(sample.doppler_ratio, self._last_shoulder_ratio)
+        )
         motion_active = (
-            sample.doppler_ratio >= eff_dop_thresh
-            or (abs(sample.hand_vel_cms) >= 14.0 and sample.doppler_ratio >= eff_dop_thresh * 0.78)
+            eff_motion_ratio >= eff_dop_thresh
+            or (abs(sample.hand_vel_cms) >= 14.0 and eff_motion_ratio >= eff_dop_thresh * 0.78)
         )
         self._last_motion_active = motion_active
         classify_now = False
@@ -1228,10 +1252,17 @@ class PingNetONNXClassifier(BaseGestureClassifier):
                     return ClassificationResult("hold", max(best_conf, 0.78), probs)
             else:
                 self._hold_since = None
+            hold_conf_cut = (
+                float(self._conformal_thresholds[_HOLD_IDX])
+                if self._conformal_thresholds is not None
+                else 0.58
+            )
+            eff_hold_cut = max(0.58, min(0.78, hold_conf_cut)) if prof.name == "loud" else max(0.55, min(0.65, hold_conf_cut))
             if (
                 self._burst_state == "idle_watch"
                 and self._bundle_engine_version == "phase6_100hz"
-                and probs["hold"] >= 0.50
+                and (prof.name != "loud" or sample.fmcw_locked)
+                and probs["hold"] >= eff_hold_cut
                 and probs["hold"] > probs["idle"] * 1.35
                 and (self._frame_tick % max(8, self.infer_every_n * 4) == 0)
             ):
@@ -1248,18 +1279,21 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             self._hold_since = None
             self._hold_phys_streak = 0
 
-        # 6. Burst-gated hybrid gesture trigger (with Phase 9 conformal abstention & far-field shield)
+        # 6. Burst-gated hybrid gesture trigger (with Phase 9 conformal abstention & baseline-relative far-field shield)
+        ff_spike_db = sample.far_field_clutter_db - sample.idle_far_field_db
         far_field_clutter = (
-            sample.far_field_clutter_db > -36.0
-            and sample.near_field_ratio < 0.35
+            ff_spike_db >= 6.0
+            and sample.near_field_ratio < 0.5 * max(sample.idle_near_field_ratio, 0.25)
             and (not sample.fmcw_locked)
-            and sample.doppler_ratio < 3.4
+            and eff_motion_ratio < 3.4
         )
-        conformal_cutoff = (
+        raw_conf_cut = (
             float(self._conformal_thresholds[_GESTURE_TO_IDX[best_gesture]])
             if (self._conformal_thresholds is not None and best_gesture != "idle")
             else 0.0
         )
+        conf_cap = 0.78 if (best_gesture == "hold" or prof.name == "loud") else 0.62
+        conformal_cutoff = min(conf_cap, raw_conf_cut)
         # Apply conformal cutoff only when base phase6_100hz model is governing (never clobber unseen-room lock)
         apply_conformal = (
             self._conformal_thresholds is not None

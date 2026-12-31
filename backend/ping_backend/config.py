@@ -138,7 +138,7 @@ class SonarConfig:
     near_field_min_cm: float = 15.0
     near_field_max_cm: float = 65.0
     far_field_min_cm: float = 75.0
-    fan_freq_min_hz: float = 3.0
+    fan_freq_min_hz: float = 5.5
     fan_freq_max_hz: float = 18.0
     fan_prominence_mult: float = 4.5
     svd_clutter_rank: int = 2

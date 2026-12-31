@@ -339,6 +339,8 @@ class PingPipelineRuntime:
             fmcw_locked=track.fmcw_locked,
             near_field_ratio=frame.near_field_ratio,
             far_field_clutter_db=frame.far_field_clutter_db,
+            idle_near_field_ratio=self.engine.idle_near_field_ratio,
+            idle_far_field_db=self.engine.idle_far_field_db,
         )
         if isinstance(self.classifier, PingNetONNXClassifier):
             cls = self.classifier.update(

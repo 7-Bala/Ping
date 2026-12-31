@@ -183,4 +183,40 @@ describe('gestureCoach (Phase 7 / 7.6 Teacher-Student verifier & live coach)', (
     });
     expect(classifyVisionGesture(slowTwoJabs)?.gesture).not.toBe('double_tap');
   });
+
+  it('rejects skinny vertical ellipses, back-and-forth arcs, and jitter from classifying as orbit', () => {
+    // Skinny vertical motion (spanX ~0.04, spanY ~0.26)
+    const skinny = Array.from({ length: 32 }, (_, i) => {
+      const u = i / 31;
+      const ang = u * Math.PI * 2.2;
+      return {
+        tsMs: u * 1500,
+        landmarks: buildHandLandmarks(0.5 + 0.02 * Math.cos(ang), 0.5 + 0.13 * Math.sin(ang), 0.21),
+      };
+    });
+    expect(classifyVisionGesture(skinny)?.gesture).not.toBe('orbit');
+
+    // Back-and-forth pendulum arc (inconsistent winding direction)
+    const pendulum = Array.from({ length: 32 }, (_, i) => {
+      const u = i / 31;
+      const ang = Math.sin(u * Math.PI * 2) * 1.4;
+      return {
+        tsMs: u * 1500,
+        landmarks: buildHandLandmarks(0.5 + 0.12 * Math.sin(ang), 0.5 + 0.12 * Math.cos(ang), 0.21),
+      };
+    });
+    expect(classifyVisionGesture(pendulum)?.gesture).not.toBe('orbit');
+
+    // Noisy non-circular jitter
+    const jitter = Array.from({ length: 32 }, (_, i) => {
+      const u = i / 31;
+      const dx = 0.06 * Math.sin(i * 2.7) * Math.cos(i * 0.9);
+      const dy = 0.06 * Math.cos(i * 3.1) * Math.sin(i * 1.3);
+      return {
+        tsMs: u * 1500,
+        landmarks: buildHandLandmarks(0.5 + dx, 0.5 + dy, 0.21),
+      };
+    });
+    expect(classifyVisionGesture(jitter)?.gesture).not.toBe('orbit');
+  });
 });

@@ -287,11 +287,67 @@ def pretrain_pingnet_synthetic(
     return {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
 
+def _select_balanced_subset(
+    manifest: pd.DataFrame,
+    has_vk: np.ndarray,
+    max_per_class: int | None,
+) -> np.ndarray:
+    """Deterministically selects up to `max_per_class` highest-quality clips per gesture label.
+
+    Never deletes anything from disk. For `idle`, keeps all hard-negative clips first and fills
+    remaining slots with highest-score quiet idle clips. For active gestures, prioritizes clips
+    with 3D `vision_kinematics` (`has_vk=True`), then highest `vision_score`.
+    """
+    if max_per_class is None or max_per_class <= 0:
+        return np.arange(len(manifest), dtype=np.int64)
+    vscore = (
+        pd.to_numeric(manifest["vision_score"], errors="coerce").fillna(0.5).to_numpy()
+        if "vision_score" in manifest.columns
+        else np.full(len(manifest), 0.5, dtype=np.float64)
+    )
+    sublabels = (
+        manifest["sublabel"].fillna("").astype(str).to_numpy()
+        if "sublabel" in manifest.columns
+        else np.full(len(manifest), "", dtype=object)
+    )
+    labels = manifest["label"].astype(str).to_numpy()
+    keep_idx: list[int] = []
+    for g in PING_GESTURES:
+        idxs = np.where(labels == g)[0]
+        if idxs.size <= max_per_class:
+            keep_idx.extend(int(i) for i in idxs)
+            continue
+        if g == "idle":
+            # Keep hard negatives up to limit first so hostel chatter/clatter immunity stays strong
+            is_hn = np.isin(sublabels[idxs], ["hard_negative", "hostel_ambient_auto"]).astype(np.int64)
+            order = sorted(
+                (int(i) for i in idxs),
+                key=lambda i: (-int(is_hn[np.where(idxs == i)[0][0]]), -float(vscore[i]), i),
+            )
+            # If more than max_per_class, ensure at least 8 clean idle clips are kept alongside HNs
+            hn_list = [i for i in order if sublabels[i] in ("hard_negative", "hostel_ambient_auto")]
+            clean_list = [i for i in order if sublabels[i] not in ("hard_negative", "hostel_ambient_auto")]
+            n_clean = min(len(clean_list), max(8, max_per_class // 3))
+            n_hn = min(len(hn_list), max(0, max_per_class - n_clean))
+            chosen = hn_list[:n_hn] + clean_list[: max_per_class - n_hn]
+            keep_idx.extend(chosen)
+        else:
+            # Prefer clips with 3D vision kinematics, then highest vision_score
+            order = sorted(
+                (int(i) for i in idxs),
+                key=lambda i: (-int(has_vk[i]), -float(vscore[i]), i),
+            )
+            keep_idx.extend(order[:max_per_class])
+    keep_arr = np.asarray(sorted(keep_idx), dtype=np.int64)
+    return keep_arr
+
+
 def load_real_phase6_with_kinematics(
     data_dir: str | Path,
     engine_version: str | None = None,
     room_filter: str | None = None,
     env_tier_filter: str | None = None,
+    max_per_class: int | None = None,
 ) -> tuple[pd.DataFrame, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Loads real `.npz` clips plus optional `(40, 4)` MediaPipe `vision_kinematics` + mask."""
     manifest, x_arr, tr12_arr, tr6_arr, y_arr, abs_paths = load_real_phase6_arrays(
@@ -318,6 +374,22 @@ def load_real_phase6_with_kinematics(
                 has_vk = True
         vks.append(vk)
         masks.append(has_vk)
+    vk_arr = np.stack(vks, axis=0).astype(np.float32)
+    mask_arr = np.asarray(masks, dtype=bool)
+    sel = _select_balanced_subset(manifest, mask_arr, max_per_class)
+    if sel.size < len(manifest):
+        print(
+            f"[0/5] Balanced subset (--max-per-class={max_per_class}): kept {sel.size}/{len(manifest)} clips "
+            f"({int(np.sum(mask_arr[sel]))}/{int(np.sum(mask_arr))} w/ 3D kinematics)"
+        )
+        manifest = manifest.iloc[sel].reset_index(drop=True)
+        x_arr = x_arr[sel]
+        tr12_arr = tr12_arr[sel]
+        tr6_arr = tr6_arr[sel]
+        y_arr = y_arr[sel]
+        abs_paths = abs_paths[sel]
+        vk_arr = vk_arr[sel]
+        mask_arr = mask_arr[sel]
     return (
         manifest,
         x_arr,
@@ -325,8 +397,8 @@ def load_real_phase6_with_kinematics(
         tr6_arr,
         y_arr,
         abs_paths,
-        np.stack(vks, axis=0).astype(np.float32),
-        np.asarray(masks, dtype=bool),
+        vk_arr,
+        mask_arr,
     )
 
 
@@ -453,6 +525,13 @@ def finetune_pingnet_robucir(
     opt = torch.optim.AdamW(params, lr=1.2e-3, weight_decay=3.5e-2)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=1e-4)
 
+    # Inverse-frequency class weights prevent over-represented classes from dominating gradients
+    cls_counts = np.bincount(y_train_aug, minlength=len(PING_GESTURES)).astype(np.float32)
+    cls_counts = np.maximum(cls_counts, 1.0)
+    cw = cls_counts.sum() / (float(len(PING_GESTURES)) * cls_counts)
+    cw = np.clip(cw, 0.5, 2.5)
+    ce_weight = torch.from_numpy(cw).to(device)
+
     ema_state: dict[str, torch.Tensor] | None = (
         {k: v.detach().clone() for k, v in model.state_dict().items()} if use_ema else None
     )
@@ -477,14 +556,14 @@ def finetune_pingnet_robucir(
             opt.zero_grad(set_to_none=True)
             if has_kin and kb is not None and mb is not None:
                 lo, _, _, pred_kin = model.forward_with_kinematics(xb)
-                loss_cls = F.cross_entropy(lo, yb, label_smoothing=0.05)
+                loss_cls = F.cross_entropy(lo, yb, weight=ce_weight, label_smoothing=0.05)
                 denom = torch.clamp(mb.sum(), min=1.0)
                 per_sample = F.smooth_l1_loss(pred_kin, kb, reduction="none").mean(dim=(1, 2))
                 loss_kin = (per_sample * mb).sum() / denom
                 loss = loss_cls + distill_weight * loss_kin
             else:
                 lo, _, _ = model(xb)
-                loss = F.cross_entropy(lo, yb, label_smoothing=0.05)
+                loss = F.cross_entropy(lo, yb, weight=ce_weight, label_smoothing=0.05)
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             opt.step()
@@ -523,7 +602,7 @@ def _fit_rocket_linear(
     mean = feats_tr.mean(axis=0).astype(np.float32)
     std = np.maximum(feats_tr.std(axis=0), 1e-4).astype(np.float32)
     xn = (feats_tr - mean) / std
-    clf = RidgeClassifier(alpha=float(alpha), class_weight=None)
+    clf = RidgeClassifier(alpha=float(alpha), class_weight="balanced")
     clf.fit(xn, y_tr)
     coef = np.asarray(clf.coef_, dtype=np.float32)
     intercept = np.asarray(clf.intercept_, dtype=np.float32).reshape(-1)
@@ -562,7 +641,7 @@ def _fit_physics_head(
     mean = feats_tr.mean(axis=0).astype(np.float32)
     std = np.maximum(feats_tr.std(axis=0), 1e-4).astype(np.float32)
     xn = (feats_tr - mean) / std
-    clf = LogisticRegression(C=float(c_val), max_iter=1500)
+    clf = LogisticRegression(C=float(c_val), max_iter=1500, class_weight="balanced")
     clf.fit(xn, y_tr)
     coef = np.asarray(clf.coef_, dtype=np.float32)
     intercept = np.asarray(clf.intercept_, dtype=np.float32).reshape(-1)
@@ -862,6 +941,7 @@ def run_phase6(
     env_tier_filter: str | None = None,
     deep_optimize: bool = False,
     conformal_alpha: float = 0.06,
+    max_per_class: int | None = None,
 ) -> dict[str, Any]:
     art = Path(artifacts_dir)
     rep = Path(reports_dir)
@@ -877,6 +957,7 @@ def run_phase6(
         engine_version=engine_version,
         room_filter=room_filter,
         env_tier_filter=env_tier_filter,
+        max_per_class=max_per_class,
     )
     sublabels = manifest["sublabel"].astype(str).to_numpy() if "sublabel" in manifest.columns else manifest["label"].astype(str).to_numpy()
     hn_mask = np.isin(sublabels, ["hard_negative", "hostel_ambient_auto"])
@@ -1385,6 +1466,7 @@ def main() -> None:
     parser.add_argument("--env-tier-filter", default="all", choices=["all", "quiet", "balanced", "loud"])
     parser.add_argument("--deep-optimize", action="store_true")
     parser.add_argument("--conformal-alpha", type=float, default=0.06)
+    parser.add_argument("--max-per-class", type=int, default=25)
     args = parser.parse_args()
     run_phase6(
         data_dir=args.data_dir,
@@ -1401,6 +1483,7 @@ def main() -> None:
         env_tier_filter=args.env_tier_filter,
         deep_optimize=bool(args.deep_optimize),
         conformal_alpha=float(args.conformal_alpha),
+        max_per_class=(args.max_per_class if args.max_per_class > 0 else None),
     )
 
 

@@ -931,6 +931,32 @@ function detectDistinctDoubleTapPeaks(frames: LandmarkFrame[]): {
   return { isDoubleTap: true, scaleProminence: span };
 }
 
+function computeOrbitWindingConsistency(frames: LandmarkFrame[]): number {
+  const pts = frames
+    .map((f) => computeFrameMetrics(f.landmarks))
+    .filter((m) => m.handPresent);
+  if (pts.length < 6) return 0;
+  const cx = mean(pts.map((p) => p.palmX));
+  const cy = mean(pts.map((p) => p.palmY));
+  let posSteps = 0;
+  let negSteps = 0;
+  let prevAng = Math.atan2(pts[0]!.palmY - cy, pts[0]!.palmX - cx);
+  for (let i = 1; i < pts.length; i++) {
+    const ang = Math.atan2(pts[i]!.palmY - cy, pts[i]!.palmX - cx);
+    let d = ang - prevAng;
+    while (d > Math.PI) d -= 2 * Math.PI;
+    while (d < -Math.PI) d += 2 * Math.PI;
+    prevAng = ang;
+    if (Math.abs(d) >= 0.025) {
+      if (d > 0) posSteps += 1;
+      else negSteps += 1;
+    }
+  }
+  const total = posSteps + negSteps;
+  if (total < 4) return 0;
+  return Math.max(posSteps, negSteps) / total;
+}
+
 /**
  * Pure TS 3D-landmark gesture auto-detector for **Shadow Live Practice** inside `/?studio=1`.
  * Evaluates a completed hand-motion window and returns the best-matching gesture + confidence,
@@ -951,7 +977,18 @@ export function classifyVisionGesture(
       return { gesture: 'double_tap', confidence: clamp01(0.70 + dt.scaleProminence * 2.0) };
     }
   }
-  if (k.angularSweepDeg >= 220 && k.drift >= 0.055 && k.spanX >= 0.08 && k.spanY >= 0.08) {
+  // Strict Phase 9.2 orbit guard: >= 250° sweep, balanced ellipse aspect [0.35, 2.8],
+  // both spans >= 0.10, and >= 72% consistent winding direction (rejects vertical jitter / arcs).
+  const orbitAspect = k.spanX / Math.max(k.spanY, 1e-4);
+  if (
+    k.angularSweepDeg >= 250 &&
+    k.drift >= 0.055 &&
+    k.spanX >= 0.10 &&
+    k.spanY >= 0.10 &&
+    orbitAspect >= 0.35 &&
+    orbitAspect <= 2.8 &&
+    computeOrbitWindingConsistency(frames) >= 0.72
+  ) {
     return { gesture: 'orbit', confidence: clamp01(0.62 + (k.angularSweepDeg / 540) * 0.35) };
   }
   if (k.revsX >= 2 && k.spanX >= 0.16) {

@@ -62,11 +62,28 @@ def test_fan_detector_and_rank2_svd_clutter_projection() -> None:
     assert fan_hz is not None and abs(fan_hz - 8.0) <= 0.6, f"Expected ~8 Hz fan detection, got {fan_hz}"
     assert clutter_u is not None and clutter_u.shape == (2, 64)
 
-    # Fan-only perturbation aligned with clutter subspace is strongly suppressed
+    # Phase 9.2: 3.0 Hz human gesture frequency MUST NOT be detected/notched as a ceiling fan
+    human_env = 0.05 + 0.03 * np.sin(2.0 * np.pi * 3.0 * t_env) + rng.normal(0.0, 0.002, size=500)
+    low_fan_hz, _ = eng.fit_clutter_model(human_env, clutter_vecs, env_fs=env_fs)
+    assert low_fan_hz is None, f"3.0 Hz hand motion must not trigger fan notch, got {low_fan_hz}"
+    # Re-fit 8.0 Hz model for SVD tests below
+    fan_hz, clutter_u = eng.fit_clutter_model(fan_env, clutter_vecs, env_fs=env_fs)
+    assert fan_hz is not None and abs(fan_hz - 8.0) <= 0.6
+
+    # Fan-only perturbation aligned with clutter subspace is strongly suppressed on calm air
     fan_sample = np.maximum(0.0, base_mean + 0.018 * u1 + 0.015 * u2).astype(np.float32)
-    cl_l, cl_r, supp_fan_db = eng.apply_clutter_projection(fan_sample[:32], fan_sample[32:])
+    cl_l, cl_r, supp_fan_db = eng.apply_clutter_projection(
+        fan_sample[:32], fan_sample[32:], dop_ratio_raw=1.0
+    )
     assert supp_fan_db >= 6.0, f"Expected >=6 dB fan clutter suppression, got {supp_fan_db:.2f} dB"
     assert np.all(np.isfinite(cl_l)) and np.all(np.isfinite(cl_r))
+
+    # During a strong hand burst (dop_ratio_raw=3.2), dynamic SVD tapers sharply down (< 1.2 dB loss)
+    _, _, supp_burst_db = eng.apply_clutter_projection(
+        fan_sample[:32], fan_sample[32:], dop_ratio_raw=3.2
+    )
+    assert supp_burst_db < 1.5, f"Dynamic SVD should fade down during active burst, got {supp_burst_db:.2f} dB"
+    assert supp_burst_db < supp_fan_db - 4.0
 
     # Orthogonal hand push/wave burst in bins 20..25 is preserved!
     hand_vec = base_mean.copy()
@@ -190,3 +207,63 @@ def test_feedback_clutter_volume_endpoints_and_conformal_bundle(tmp_path: Path) 
     )
     assert clf.conformal_thresholds is not None
     assert np.allclose(clf.conformal_thresholds, ct, atol=1e-5)
+
+
+def test_baseline_relative_far_field_gate_allows_static_nf_room() -> None:
+    """Room with static NF=0.9x & idle FF=-32 dB must NOT be blocked by `Gated: far-field`."""
+    from ping_backend.classifier import KinematicSample
+    from ping_backend.config import ENVIRONMENT_PROFILES
+
+    clf = PingNetONNXClassifier(
+        DEFAULT_MODEL_PATH,
+        DEFAULT_PROTO_PATH,
+        live_room_profile_path=Path("/tmp/ping_nonexistent_profile.npz"),
+    )
+    # Fill 40 calm frames so update runs full gating logic
+    rng = np.random.default_rng(1)
+    dl = rng.uniform(0.0, 0.02, size=(32,)).astype(np.float32)
+    dr = rng.uniform(0.0, 0.02, size=(32,)).astype(np.float32)
+    zf = np.zeros(32, dtype=np.complex64)
+    clf._room_mu = np.zeros(32, dtype=np.float32)
+    clf._room_sigma = np.ones(32, dtype=np.float32)
+    for _ in range(40):
+        clf._dop_l_buf.append(dl)
+        clf._dop_r_buf.append(dr)
+        clf._z_fast_buf.append(zf)
+        clf._guard_buf.append(1.0)
+
+    # Normal burst in static NF=0.9 / FF=-32 dB hostel room -> NOT far-field gated
+    sample_ok = KinematicSample(
+        timestamp=2.0,
+        hand_cm=None,
+        hand_vel_cms=18.0,
+        energy_z=3.0,
+        spectral_spread=0.2,
+        present=True,
+        hand_locked=True,
+        doppler_ratio=2.4,
+        near_field_ratio=0.9,
+        far_field_clutter_db=-32.0,
+        idle_near_field_ratio=0.9,
+        idle_far_field_db=-32.0,
+    )
+    clf.update(sample_ok, profile=ENVIRONMENT_PROFILES["balanced"])
+    assert clf.gate_status != "Gated: far-field"
+
+    # Genuine far-field spike (+10 dB over baseline, NF collapsed < 0.5 * idle_nf) -> gated!
+    sample_ff = KinematicSample(
+        timestamp=2.1,
+        hand_cm=None,
+        hand_vel_cms=18.0,
+        energy_z=3.0,
+        spectral_spread=0.2,
+        present=True,
+        hand_locked=True,
+        doppler_ratio=2.4,
+        near_field_ratio=0.2,
+        far_field_clutter_db=-22.0,
+        idle_near_field_ratio=0.9,
+        idle_far_field_db=-32.0,
+    )
+    clf.update(sample_ff, profile=ENVIRONMENT_PROFILES["balanced"])
+    assert clf.gate_status == "Gated: far-field"

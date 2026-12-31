@@ -1,92 +1,95 @@
 {
-  "overallMacroF1": 0.717,
+  "overallMacroF1": 0.719,
   "loroMacroF1": null,
-  "hardNegIdleFpr": 30.0,
-  "clipCount": 141,
+  "hardNegIdleFpr": 41.18,
+  "clipCount": 168,
+  "totalClips": 168,
+  "clutterCount": 136,
+  "kinematicsCount": 56,
   "rooms": [
     "room_viva"
   ],
   "engineVersion": "phase6_100hz",
-  "timestamp": "2026-12-30T17:52:32Z",
+  "timestamp": "2026-12-31T11:04:38Z",
   "envTierCounts": {
-    "quiet": 141,
+    "quiet": 168,
     "balanced": 0,
     "loud": 0
   },
   "userCounts": {
-    "bala": 141
+    "bala": 168
   },
   "perTierIdleFpr": {
-    "quiet": 15.0
+    "quiet": 36.0
   },
   "conformalThresholds": [
     0.0,
-    0.6529,
-    0.7271,
-    0.52,
-    0.54,
-    0.5593,
-    0.94,
-    0.5308
+    0.7307,
+    0.5893,
+    0.4,
+    0.78,
+    0.4961,
+    0.4,
+    0.724
   ],
-  "conformalIdleFpr": 12.5,
+  "conformalIdleFpr": 24.0,
   "deepOptimized": true,
   "perClass": [
     {
       "gesture": "idle",
-      "f1": 0.7816,
-      "count": 40,
-      "status": "amber",
-      "topConfusion": "orbit"
+      "f1": 0.5818,
+      "count": 25,
+      "status": "needs_more",
+      "topConfusion": "hold"
     },
     {
       "gesture": "wave",
-      "f1": 0.7027,
-      "count": 20,
-      "status": "amber",
-      "topConfusion": "swipe"
+      "f1": 0.5714,
+      "count": 25,
+      "status": "needs_more",
+      "topConfusion": "orbit"
     },
     {
       "gesture": "push",
-      "f1": 0.9524,
-      "count": 10,
+      "f1": 0.8667,
+      "count": 15,
       "status": "ready",
-      "topConfusion": "none"
+      "topConfusion": "pull"
     },
     {
       "gesture": "pull",
-      "f1": 0.7368,
-      "count": 10,
+      "f1": 0.7692,
+      "count": 25,
       "status": "amber",
-      "topConfusion": "idle"
+      "topConfusion": "double_tap"
     },
     {
       "gesture": "hold",
-      "f1": 0.6061,
+      "f1": 0.5882,
       "count": 20,
       "status": "needs_more",
       "topConfusion": "idle"
     },
     {
       "gesture": "double_tap",
-      "f1": 0.9474,
-      "count": 10,
-      "status": "ready",
-      "topConfusion": "pull"
+      "f1": 0.7692,
+      "count": 13,
+      "status": "amber",
+      "topConfusion": "idle"
     },
     {
       "gesture": "orbit",
-      "f1": 0.4,
-      "count": 11,
-      "status": "needs_more",
-      "topConfusion": "swipe"
+      "f1": 0.8148,
+      "count": 25,
+      "status": "amber",
+      "topConfusion": "pull"
     },
     {
       "gesture": "swipe",
-      "f1": 0.6087,
+      "f1": 0.7907,
       "count": 20,
-      "status": "needs_more",
-      "topConfusion": "hold"
+      "status": "amber",
+      "topConfusion": "wave"
     }
   ]
 }

@@ -59,6 +59,14 @@ interface SonarPredEvent {
   tsMs: number;
   gesture: StudioTargetKey;
   confidence: number;
+  gateStatus?: string;
+  lastBurstId?: string | null;
+}
+
+function formatCompactGateReason(gateStatus?: string): string {
+  if (!gateStatus) return 'Ready';
+  if (gateStatus === 'Ready') return 'Waiting for motion';
+  return gateStatus.replace(/^Gated:\s*/i, '');
 }
 
 interface ShadowRecord {
@@ -365,9 +373,19 @@ export default function TrainingStudio() {
     tsMs: 0,
     gesture: 'idle',
     confidence: 1,
+    gateStatus: 'Ready',
+    lastBurstId: null,
   });
   const [shadowHistory, setShadowHistory] = useState<ShadowRecord[]>([]);
   const shadowRecentSonarRef = useRef<SonarPredEvent[]>([]);
+  const shadowLatestSonarRef = useRef<SonarPredEvent>({
+    tsMs: 0,
+    gesture: 'idle',
+    confidence: 1,
+    gateStatus: 'Ready',
+    lastBurstId: null,
+  });
+  const shadowHoldRef = useRef<{ ev: SonarPredEvent; untilMs: number } | null>(null);
   const shadowFramesRef = useRef<LandmarkFrame[]>([]);
   const shadowCooldownRef = useRef(0);
   const shadowAutoMatchesSavedRef = useRef(0);
@@ -458,18 +476,36 @@ export default function TrainingStudio() {
           const parsed = JSON.parse(ev.data) as {
             gesture?: string;
             confidence?: number;
+            gateStatus?: string;
+            lastBurstId?: string | null;
           };
+          const nowWall = Date.now();
           const g = (parsed.gesture || 'idle') as StudioTargetKey;
           const evObj: SonarPredEvent = {
-            tsMs: Date.now(),
+            tsMs: nowWall,
             gesture: STUDIO_KEYS.includes(g) ? g : 'idle',
             confidence: typeof parsed.confidence === 'number' ? parsed.confidence : 0,
+            gateStatus: typeof parsed.gateStatus === 'string' ? parsed.gateStatus : 'Ready',
+            lastBurstId: typeof parsed.lastBurstId === 'string' ? parsed.lastBurstId : null,
           };
+          shadowLatestSonarRef.current = evObj;
           shadowRecentSonarRef.current.push(evObj);
-          if (shadowRecentSonarRef.current.length > 60) {
+          if (shadowRecentSonarRef.current.length > 160) {
             shadowRecentSonarRef.current.shift();
           }
-          if (mountedRef.current) setShadowSonar(evObj);
+          // Hold non-idle fired gestures visibly for 1.2 s so fast bursts never vanish instantly
+          if (evObj.gesture !== 'idle') {
+            shadowHoldRef.current = { ev: evObj, untilMs: nowWall + 1200 };
+            if (mountedRef.current) setShadowSonar(evObj);
+          } else {
+            const held = shadowHoldRef.current;
+            if (held && nowWall < held.untilMs) {
+              if (mountedRef.current) setShadowSonar(held.ev);
+            } else {
+              shadowHoldRef.current = null;
+              if (mountedRef.current) setShadowSonar(evObj);
+            }
+          }
         } catch {
           // ignore malformed frame
         }
@@ -955,8 +991,10 @@ export default function TrainingStudio() {
         room: prev?.room ?? room,
         user: prev?.user ?? user,
         engineVersion: prev?.engineVersion ?? 'phase6_100hz',
-        counts: data.counts,
-        totalClips: data.totalClips,
+        counts: (data.counts as Record<StudioTargetKey, number> | undefined) ?? prev?.counts ?? {
+          idle: 0, hard_negative: 0, wave: 0, push: 0, pull: 0, hold: 0, double_tap: 0, orbit: 0, swipe: 0,
+        },
+        totalClips: typeof data.totalClips === 'number' ? data.totalClips : (prev?.totalClips ?? 0) + 1,
         recentClips: data.recentClips ?? prev?.recentClips,
         envTierCounts: prev?.envTierCounts,
         userCounts: prev?.userCounts,
@@ -994,12 +1032,36 @@ export default function TrainingStudio() {
       frames: LandmarkFrame[],
     ) => {
       const nowWall = Date.now();
-      const recent = shadowRecentSonarRef.current.filter((e) => Math.abs(nowWall - e.tsMs) <= 600);
-      const bestActive = recent.find((e) => e.gesture !== 'idle');
-      const sonarPick = bestActive ?? recent[recent.length - 1] ?? shadowSonar;
+      const firstTs = frames[0]?.tsMs ?? 0;
+      const lastTs = frames[frames.length - 1]?.tsMs ?? firstTs;
+      const spanMs = Math.max(0, Math.min(3000, lastTs - firstTs));
+      const winStart = nowWall - spanMs - 300;
+      const winEnd = nowWall + 700;
+      const recent = shadowRecentSonarRef.current.filter(
+        (e) => e.tsMs >= winStart && e.tsMs <= winEnd,
+      );
+      // Prefer the strongest non-idle sonar event inside [visionStart - 300ms, visionEnd + 700ms]
+      let bestActive: SonarPredEvent | null = null;
+      for (const e of recent) {
+        if (e.gesture !== 'idle') {
+          if (!bestActive || e.confidence >= bestActive.confidence) {
+            bestActive = e;
+          }
+        }
+      }
+      const heldActive =
+        shadowHoldRef.current && shadowHoldRef.current.untilMs >= nowWall - 300
+          ? shadowHoldRef.current.ev
+          : null;
+      const sonarPick =
+        bestActive ?? heldActive ?? recent[recent.length - 1] ?? shadowLatestSonarRef.current;
       const matched = sonarPick.gesture === visionGesture;
 
       if (mountedRef.current) {
+        if (sonarPick.gesture !== 'idle') {
+          shadowHoldRef.current = { ev: sonarPick, untilMs: nowWall + 1200 };
+          setShadowSonar(sonarPick);
+        }
         setLastShadowVerdict({
           visionGesture,
           visionScore: visionConfidence,
@@ -1012,10 +1074,21 @@ export default function TrainingStudio() {
         );
       }
 
-      const shouldSave =
-        (!matched && shadowSaveMismatches) ||
-        (matched && shadowSaveMatches && shadowAutoMatchesSavedRef.current < 15);
-      if (shouldSave) {
+      const cap = repsPerClassRef.current;
+      const currentCount = statsRef.current?.counts[visionGesture] ?? 0;
+      const wantsMismatchSave = !matched && shadowSaveMismatches;
+      const wantsMatchSave = matched && shadowSaveMatches && shadowAutoMatchesSavedRef.current < 15;
+      if ((wantsMismatchSave || wantsMatchSave) && currentCount >= cap) {
+        if (mountedRef.current) {
+          setBannerText(
+            `${STUDIO_LABELS[visionGesture]} full (${currentCount}/${cap}) — skipped auto-save`,
+          );
+          setBannerSub('Per-class cap protects dataset balance during Shadow Live Practice.');
+        }
+        return;
+      }
+
+      if (wantsMismatchSave || wantsMatchSave) {
         if (matched) shadowAutoMatchesSavedRef.current += 1;
         const vk = extractVisionKinematics(frames, 0, 40);
         await saveVerifiedClip(
@@ -1033,7 +1106,7 @@ export default function TrainingStudio() {
         );
       }
     },
-    [saveVerifiedClip, shadowSaveMatches, shadowSaveMismatches, shadowSonar],
+    [saveVerifiedClip, shadowSaveMatches, shadowSaveMismatches],
   );
 
   useEffect(() => {
@@ -1527,7 +1600,7 @@ export default function TrainingStudio() {
               </span>
             </div>
             {studioMode === 'shadow' && (
-              <div className="shadow-inset" aria-label="Live Ping sonar prediction inset">
+              <div className="shadow-inset" aria-label="Live Ping sonar prediction inset" data-testid="shadow-sonar-pill">
                 <img
                   src={
                     EMOJI_ASSETS[
@@ -1539,8 +1612,11 @@ export default function TrainingStudio() {
                 />
                 <div className="shadow-inset-meta">
                   <span className="shadow-inset-label">Ping Sonar</span>
-                  <span className="shadow-inset-pred">
+                  <span className="shadow-inset-pred" data-testid="shadow-sonar-pred">
                     {STUDIO_LABELS[shadowSonar.gesture]} ({Math.round(shadowSonar.confidence * 100)}%)
+                    {shadowSonar.gesture === 'idle'
+                      ? ` · ${formatCompactGateReason(shadowSonar.gateStatus)}`
+                      : ''}
                   </span>
                 </div>
               </div>

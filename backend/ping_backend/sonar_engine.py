@@ -478,9 +478,11 @@ class SonarEngine:
         self._cal_dop_r: list[float] = []
         self._cal_dop_env_100hz: list[float] = []
         self._cal_clutter_vecs: list[np.ndarray] = []
+        self._cal_nf_ratios: list[float] = []
+        self._cal_ff_dbs: list[float] = []
         self._cal_progress = 0.0
 
-        # Phase 9 calibrated periodic fan blade-pass notch & Rank-2 SVD background clutter subspace
+        # Phase 9 / 9.2 calibrated periodic fan blade-pass notch, Rank-2 SVD clutter & idle NF/FF baseline
         self._fan_hz: float | None = None
         self._fan_notch_sos: np.ndarray | None = None
         self._fan_notch_zi: np.ndarray | None = None
@@ -489,6 +491,8 @@ class SonarEngine:
         self._last_clutter_supp_db: float = 0.0
         self._last_near_field_ratio: float = 1.0
         self._last_far_field_db: float = -60.0
+        self._idle_nf_ratio: float = 1.0
+        self._idle_ff_db: float = -60.0
         self._last_tx_health: dict[str, object] = {
             "status": "optimal",
             "peakAbs": 0.0,
@@ -606,6 +610,14 @@ class SonarEngine:
         return round(float(self._last_far_field_db), 1)
 
     @property
+    def idle_near_field_ratio(self) -> float:
+        return round(float(self._idle_nf_ratio), 3)
+
+    @property
+    def idle_far_field_db(self) -> float:
+        return round(float(self._idle_ff_db), 1)
+
+    @property
     def mock_source(self) -> MockSonarSource | None:
         return self._mock_source
 
@@ -623,7 +635,7 @@ class SonarEngine:
         clutter_vecs: np.ndarray,
         env_fs: float = 100.0,
     ) -> tuple[float | None, np.ndarray | None]:
-        """Fits periodic fan blade-pass notch (3–18 Hz) and Rank-2 SVD clutter subspace."""
+        """Fits periodic fan blade-pass notch (5.5–18 Hz) and Rank-2 SVD clutter subspace."""
         fan_hz: float | None = None
         env = np.asarray(dop_env_100hz, dtype=np.float64).reshape(-1)
         if env.size >= 40:
@@ -637,8 +649,15 @@ class SonarEngine:
                 pk_idx = int(np.argmax(b_spec))
                 pk_val = float(b_spec[pk_idx])
                 med_val = float(np.median(b_spec)) + 1e-12
-                if pk_val > 1e-5 and pk_val >= self.cfg.fan_prominence_mult * med_val:
-                    fan_hz = round(float(b_freqs[pk_idx]), 2)
+                total_ac = float(np.sum(spec[freqs >= 1.0])) + 1e-12
+                if (
+                    pk_val > 1e-4
+                    and pk_val >= self.cfg.fan_prominence_mult * med_val
+                    and (pk_val / total_ac) >= 0.08
+                ):
+                    cand_hz = float(b_freqs[pk_idx])
+                    if cand_hz >= self.cfg.fan_freq_min_hz:
+                        fan_hz = round(cand_hz, 2)
 
         clutter_u: np.ndarray | None = None
         clutter_mean: np.ndarray | None = None
@@ -669,8 +688,13 @@ class SonarEngine:
         self,
         dop_spec_l: np.ndarray,
         dop_spec_r: np.ndarray,
+        dop_ratio_raw: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray, float]:
-        """Projects out the calibrated Rank-2 SVD clutter subspace with bounded alpha."""
+        """Projects out the calibrated Rank-2 SVD clutter subspace with burst-gated dynamic alpha.
+
+        Applies full suppression on calm idle/fan air, smoothly tapering down during active hand
+        motion (`dop_ratio_raw`) so strong near-field reflections are never crushed.
+        """
         if self._clutter_u is None or self._clutter_mean is None:
             return dop_spec_l, dop_spec_r, 0.0
         n_l = dop_spec_l.size
@@ -679,7 +703,12 @@ class SonarEngine:
             return dop_spec_l, dop_spec_r, 0.0
         xc = x - self._clutter_mean
         proj = (xc @ self._clutter_u.T) @ self._clutter_u
-        alpha = max(0.0, min(0.90, float(self.cfg.svd_clutter_alpha)))
+        base_alpha = max(0.0, min(0.90, float(self.cfg.svd_clutter_alpha)))
+        if dop_ratio_raw is not None:
+            burst_scale = float(np.clip((2.6 - float(dop_ratio_raw)) / 1.4, 0.15, 1.0))
+            alpha = base_alpha * burst_scale
+        else:
+            alpha = base_alpha
         xc_clean = xc - alpha * proj
         e_in = float(np.sum(xc * xc))
         e_out = float(np.sum(xc_clean * xc_clean))
@@ -1162,26 +1191,44 @@ class SonarEngine:
             peak_abs_1s, self._last_imd_db, self._last_left_snr_db, self._last_right_snr_db
         )
 
-        # Apply calibrated periodic fan notch (100 Hz envelope) & Rank-2 SVD clutter projection
+        # Compute raw pre-suppression Doppler ratio so fan notch & SVD fade down during hand bursts
+        e_l_raw_tot = e_l_pos + e_l_neg
+        e_r_raw_tot = e_r_pos + e_r_neg
+        dop_ratio_raw = max(
+            e_l_raw_tot / max(self._doppler_l_mu, 1e-6),
+            e_r_raw_tot / max(self._doppler_r_mu, 1e-6),
+        )
+
+        # Apply calibrated periodic fan notch (5.5–18 Hz, burst-gated) & dynamic Rank-2 SVD clutter projection
         dop_env_raw = sub_kin[:, 0] + sub_kin[:, 1] + sub_kin[:, 2] + sub_kin[:, 3]
-        if self._fan_notch_sos is not None and self._fan_notch_zi is not None and not self._calibrating:
+        if (
+            self._fan_notch_sos is not None
+            and self._fan_notch_zi is not None
+            and self._fan_hz is not None
+            and self._fan_hz >= self.cfg.fan_freq_min_hz
+            and not self._calibrating
+        ):
             notched, self._fan_notch_zi = sosfilt(
                 self._fan_notch_sos, dop_env_raw.astype(np.float64), zi=self._fan_notch_zi
             )
-            notch_scale = float(
+            raw_notch_scale = float(
                 np.clip(
                     (np.mean(np.abs(notched)) + 1e-9) / (np.mean(np.abs(dop_env_raw)) + 1e-9),
                     0.15,
                     1.0,
                 )
             )
+            notch_gate = float(np.clip((2.6 - dop_ratio_raw) / 1.0, 0.0, 1.0))
+            notch_scale = 1.0 - notch_gate * (1.0 - raw_notch_scale)
         else:
             notch_scale = 1.0
 
         dop_spec_l_raw = dop_spec_l
         dop_spec_r_raw = dop_spec_r
         if not self._calibrating and self._clutter_u is not None:
-            dop_spec_l, dop_spec_r, supp_db = self.apply_clutter_projection(dop_spec_l, dop_spec_r)
+            dop_spec_l, dop_spec_r, supp_db = self.apply_clutter_projection(
+                dop_spec_l, dop_spec_r, dop_ratio_raw=dop_ratio_raw
+            )
             self._last_clutter_supp_db = 0.85 * self._last_clutter_supp_db + 0.15 * supp_db
 
         e_l_tot = (e_l_pos + e_l_neg) * notch_scale
@@ -1391,6 +1438,10 @@ class SonarEngine:
                             np.vstack(self._cal_clutter_vecs),
                             env_fs=self.cfg.fps * float(self.cfg.subframe_count),
                         )
+                    if self._cal_nf_ratios:
+                        self._idle_nf_ratio = float(np.median(self._cal_nf_ratios))
+                    if self._cal_ff_dbs:
+                        self._idle_ff_db = float(np.median(self._cal_ff_dbs))
 
                     self._calibrated = True
                     self._calibrating = False
@@ -1401,6 +1452,8 @@ class SonarEngine:
                     self._cal_dop_r = []
                     self._cal_dop_env_100hz = []
                     self._cal_clutter_vecs = []
+                    self._cal_nf_ratios = []
+                    self._cal_ff_dbs = []
                     if self._env_mode == "auto":
                         self._active_env = self._classify_raw_env(med_guard)
                         self._env_candidate = self._active_env
@@ -1431,6 +1484,10 @@ class SonarEngine:
         far_field_clutter_db = float(20.0 * math.log10(math.sqrt(ff_e) + 1e-9))
         self._last_near_field_ratio = near_field_ratio
         self._last_far_field_db = far_field_clutter_db
+        with self._lock:
+            if self._calibrating and not noise_gated:
+                self._cal_nf_ratios.append(near_field_ratio)
+                self._cal_ff_dbs.append(far_field_clutter_db)
 
         chest_z_slice = fast_energy_z[c_min:c_max]
         gross_motion_z = float(np.percentile(chest_z_slice, 95)) if chest_z_slice.size else 0.0
