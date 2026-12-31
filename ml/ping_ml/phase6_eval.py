@@ -79,12 +79,131 @@ def _per_class_f1(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
     return {g: round(float(vals[i]), 4) for i, g in enumerate(PING_GESTURES)}
 
 
+def _clip_acoustic_quality(fp: Path) -> tuple[float, float, float]:
+    """Computes `(max_dr, sh_excess, self_pk_med)` on a single `.npz` clip."""
+    with np.load(fp, allow_pickle=False) as c:
+        dl = np.asarray(c["doppler_l"], dtype=np.float32)
+        dr = np.asarray(c["doppler_r"], dtype=np.float32)
+        dl_mu = max(float(c["doppler_l_mu"]), 1e-6)
+        dr_mu = max(float(c["doppler_r_mu"]), 1e-6)
+    dl_o = np.sum(dl[:, :12], axis=1) + np.sum(dl[:, 20:], axis=1)
+    dr_o = np.sum(dr[:, :12], axis=1) + np.sum(dr[:, 20:], axis=1)
+    max_dr = float(np.max(np.maximum(dl_o / dl_mu, dr_o / dr_mu)))
+    rel_l = float(np.max(dl_o)) / max(float(np.median(dl_o)), 1e-5)
+    rel_r = float(np.max(dr_o)) / max(float(np.median(dr_o)), 1e-5)
+    self_pk_med = max(rel_l, rel_r)
+    sh_vec = np.concatenate([dl[:, [13, 14, 17, 18]], dr[:, [13, 14, 17, 18]]], axis=1)
+    sh_med = np.median(sh_vec, axis=0)
+    sh_mad = np.maximum(1.4826 * np.median(np.abs(sh_vec - sh_med), axis=0), 1e-4)
+    sh_excess = float(np.max(np.mean(np.maximum(0.0, sh_vec - sh_med) / sh_mad, axis=1)))
+    return max_dr, sh_excess, self_pk_med
+
+
+def filter_gold_manifest(
+    manifest: pd.DataFrame,
+    data_dir: str | Path,
+    exclude_shadow: bool = True,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Non-destructively filters manifest rows down to Gold-tier verified training clips.
+
+    Rules:
+    - Excludes ALL `shadow_practice` rows when `exclude_shadow=True` (default ON).
+    - Keeps human-verified `live_feedback` (`/` F key), `studio`/guided, and `hostel_ambient_auto`
+      (strictly under `idle`/hard-negatives).
+    - For active gestures (excluding `idle`/`hard_negative` and `live_feedback`):
+      - Drops low-SNR clips (`0 < min(left_snr_db, right_snr_db) < 35 dB`).
+      - Drops `vision_verified == 1` clips with `0 < vision_score < 0.70`.
+      - Drops dead/missed-motion clips (excluding `hold`) where `max_dr < 0.80`, `sh_excess < 1.8`,
+        AND `self_pk_med < 3.0` (protects valid clips recorded during elevated noise-floor cal).
+    """
+    root = Path(data_dir)
+    keep_idx: list[int] = []
+    qual_scores: list[float] = []
+    excluded_shadow = 0
+    excluded_low_q = 0
+    gold_counts: dict[str, int] = {g: 0 for g in PING_GESTURES}
+
+    for i in range(len(manifest)):
+        row = manifest.iloc[i]
+        lbl = str(row["label"]).strip()
+        sub = str(row.get("sublabel") or lbl).strip()
+        raw_src = row.get("source")
+        src = "studio" if (raw_src is None or (isinstance(raw_src, float) and np.isnan(raw_src)) or str(raw_src).strip() == "") else str(raw_src).strip()
+
+        if exclude_shadow and src == "shadow_practice":
+            excluded_shadow += 1
+            continue
+        if sub == "hostel_ambient_auto" and lbl != "idle":
+            excluded_low_q += 1
+            continue
+
+        fp = root / str(row["path"])
+        if not fp.is_file():
+            excluded_low_q += 1
+            continue
+
+        q_score = 1.0
+        if lbl != "idle" and sub not in ("hard_negative", "hostel_ambient_auto") and src != "live_feedback":
+            l_s = row.get("left_snr_db")
+            r_s = row.get("right_snr_db")
+            try:
+                if l_s is not None and r_s is not None and not (isinstance(l_s, float) and np.isnan(l_s)) and not (isinstance(r_s, float) and np.isnan(r_s)):
+                    min_snr = min(float(l_s), float(r_s))
+                    if 0.0 < min_snr < 35.0:
+                        excluded_low_q += 1
+                        continue
+            except (TypeError, ValueError):
+                pass
+            vv_raw = str(row.get("vision_verified") or "").strip().lower()
+            vv = vv_raw in ("1", "true", "1.0")
+            try:
+                vs = float(row.get("vision_score") if row.get("vision_score") is not None else 1.0)
+                if np.isnan(vs):
+                    vs = 1.0
+            except (TypeError, ValueError):
+                vs = 1.0
+            if vv and 0.0 < vs < 0.70:
+                excluded_low_q += 1
+                continue
+
+            max_dr, sh_excess, self_pk_med = _clip_acoustic_quality(fp)
+            if lbl != "hold" and max_dr < 0.80 and sh_excess < 1.8 and self_pk_med < 3.0:
+                excluded_low_q += 1
+                continue
+            q_score = min(10.0, max_dr) + min(10.0, self_pk_med * 0.5) + vs * 2.0
+        elif src == "live_feedback":
+            # Human-verified `/` F-key bursts get highest priority
+            q_score = 25.0
+        else:
+            try:
+                vs = float(row.get("vision_score") if row.get("vision_score") is not None else 1.0)
+                q_score = 1.0 if np.isnan(vs) else vs
+            except (TypeError, ValueError):
+                q_score = 1.0
+
+        keep_idx.append(i)
+        qual_scores.append(q_score)
+        if lbl in gold_counts:
+            gold_counts[lbl] += 1
+
+    filtered = manifest.iloc[keep_idx].reset_index(drop=True)
+    filtered["_gold_quality"] = np.asarray(qual_scores, dtype=np.float32)
+    stats = {
+        "excluded_shadow_count": int(excluded_shadow),
+        "excluded_low_quality_count": int(excluded_low_q),
+        "gold_clip_counts": gold_counts,
+    }
+    return filtered, stats
+
+
 def load_real_phase6_arrays(
     data_dir: str | Path,
     engine_version: str | None = None,
     room_filter: str | None = None,
     env_tier_filter: str | None = None,
-) -> tuple[pd.DataFrame, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    exclude_shadow: bool = True,
+    return_gold_stats: bool = False,
+) -> Any:
     """Loads real `.npz` clips into aligned Doppler-first `(5, 40, 32)` tensors + `(12, 40)` trajectories."""
     root = Path(data_dir)
     manifest = pd.read_csv(root / "manifest.csv")
@@ -111,10 +230,12 @@ def load_real_phase6_arrays(
             else:
                 tier_col = pd.Series(["balanced"] * len(manifest), index=manifest.index)
             manifest = manifest[tier_col.isin(allowed_tiers)].reset_index(drop=True)
+
+    manifest, gold_stats = filter_gold_manifest(manifest, root, exclude_shadow=exclude_shadow)
     if len(manifest) == 0:
         raise ValueError(
-            f"No clips found in {root} matching engine_version={engine_version!r}, "
-            f"room_filter={room_filter!r}, env_tier_filter={env_tier_filter!r}"
+            f"No Gold clips found in {root} matching engine_version={engine_version!r}, "
+            f"room_filter={room_filter!r}, env_tier_filter={env_tier_filter!r}, exclude_shadow={exclude_shadow}"
         )
 
     xs: list[np.ndarray] = []
@@ -141,7 +262,7 @@ def load_real_phase6_arrays(
         ys.append(GESTURE_TO_IDX[str(row.label)])  # type: ignore[index]
         abs_paths.append(str(fp))
 
-    return (
+    out = (
         manifest,
         np.stack(xs, axis=0).astype(np.float32),
         np.stack(trajs, axis=0).astype(np.float32),
@@ -149,6 +270,9 @@ def load_real_phase6_arrays(
         np.asarray(ys, dtype=np.int64),
         np.asarray(abs_paths),
     )
+    if return_gold_stats:
+        return (*out, gold_stats)
+    return out
 
 
 def generate_doppler_first_pretrain_tensors(
@@ -292,23 +416,29 @@ def _select_balanced_subset(
     has_vk: np.ndarray,
     max_per_class: int | None,
 ) -> np.ndarray:
-    """Deterministically selects up to `max_per_class` highest-quality clips per gesture label.
+    """Deterministically selects up to `max_per_class` Gold-tier clips per gesture label.
 
-    Never deletes anything from disk. For `idle`, keeps all hard-negative clips first and fills
-    remaining slots with highest-score quiet idle clips. For active gestures, prioritizes clips
-    with 3D `vision_kinematics` (`has_vk=True`), then highest `vision_score`.
+    Never deletes anything from disk. For `idle`, keeps human-verified `live_feedback` and
+    hard-negative clips alongside clean quiet idle clips. For active gestures, prioritizes
+    Gold-tier acoustic clarity (`_gold_quality`: `live_feedback` > high-SNR/high-contrast Guided
+    clips) — never letting noisy Vision-only clips displace cleaner Guided clips.
     """
     if max_per_class is None or max_per_class <= 0:
         return np.arange(len(manifest), dtype=np.int64)
-    vscore = (
-        pd.to_numeric(manifest["vision_score"], errors="coerce").fillna(0.5).to_numpy()
-        if "vision_score" in manifest.columns
-        else np.full(len(manifest), 0.5, dtype=np.float64)
+    qscore = (
+        pd.to_numeric(manifest["_gold_quality"], errors="coerce").fillna(1.0).to_numpy()
+        if "_gold_quality" in manifest.columns
+        else np.full(len(manifest), 1.0, dtype=np.float64)
     )
     sublabels = (
         manifest["sublabel"].fillna("").astype(str).to_numpy()
         if "sublabel" in manifest.columns
         else np.full(len(manifest), "", dtype=object)
+    )
+    sources = (
+        manifest["source"].fillna("studio").astype(str).to_numpy()
+        if "source" in manifest.columns
+        else np.full(len(manifest), "studio", dtype=object)
     )
     labels = manifest["label"].astype(str).to_numpy()
     keep_idx: list[int] = []
@@ -318,28 +448,30 @@ def _select_balanced_subset(
             keep_idx.extend(int(i) for i in idxs)
             continue
         if g == "idle":
-            # Keep hard negatives up to limit first so hostel chatter/clatter immunity stays strong
-            is_hn = np.isin(sublabels[idxs], ["hard_negative", "hostel_ambient_auto"]).astype(np.int64)
-            order = sorted(
-                (int(i) for i in idxs),
-                key=lambda i: (-int(is_hn[np.where(idxs == i)[0][0]]), -float(vscore[i]), i),
-            )
-            # If more than max_per_class, ensure at least 8 clean idle clips are kept alongside HNs
-            hn_list = [i for i in order if sublabels[i] in ("hard_negative", "hostel_ambient_auto")]
-            clean_list = [i for i in order if sublabels[i] not in ("hard_negative", "hostel_ambient_auto")]
+            fb_list = [int(i) for i in idxs if sources[i] == "live_feedback"]
+            hn_list = [
+                int(i) for i in idxs
+                if sources[i] != "live_feedback" and sublabels[i] in ("hard_negative", "hostel_ambient_auto")
+            ]
+            clean_list = [
+                int(i) for i in idxs
+                if sources[i] != "live_feedback" and sublabels[i] not in ("hard_negative", "hostel_ambient_auto")
+            ]
             n_clean = min(len(clean_list), max(8, max_per_class // 3))
-            n_hn = min(len(hn_list), max(0, max_per_class - n_clean))
-            chosen = hn_list[:n_hn] + clean_list[: max_per_class - n_hn]
+            chosen = fb_list + hn_list + clean_list
+            if len(chosen) > max_per_class:
+                n_fb = min(len(fb_list), max_per_class)
+                n_hn = min(len(hn_list), max(0, max_per_class - n_clean - n_fb))
+                chosen = fb_list[:n_fb] + hn_list[:n_hn] + clean_list[: max(0, max_per_class - n_fb - n_hn)]
             keep_idx.extend(chosen)
         else:
-            # Prefer clips with 3D vision kinematics, then highest vision_score
+            # Sort strictly by Gold acoustic clarity & human-verified priority (NOT has_vk)
             order = sorted(
                 (int(i) for i in idxs),
-                key=lambda i: (-int(has_vk[i]), -float(vscore[i]), i),
+                key=lambda i: (-float(qscore[i]), -int(has_vk[i]), i),
             )
             keep_idx.extend(order[:max_per_class])
-    keep_arr = np.asarray(sorted(keep_idx), dtype=np.int64)
-    return keep_arr
+    return np.asarray(sorted(keep_idx), dtype=np.int64)
 
 
 def load_real_phase6_with_kinematics(
@@ -348,13 +480,17 @@ def load_real_phase6_with_kinematics(
     room_filter: str | None = None,
     env_tier_filter: str | None = None,
     max_per_class: int | None = None,
-) -> tuple[pd.DataFrame, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Loads real `.npz` clips plus optional `(40, 4)` MediaPipe `vision_kinematics` + mask."""
-    manifest, x_arr, tr12_arr, tr6_arr, y_arr, abs_paths = load_real_phase6_arrays(
+    exclude_shadow: bool = True,
+    return_gold_stats: bool = False,
+) -> Any:
+    """Loads Gold-filtered `.npz` clips plus optional `(40, 4)` MediaPipe `vision_kinematics` + mask."""
+    manifest, x_arr, tr12_arr, tr6_arr, y_arr, abs_paths, gold_stats = load_real_phase6_arrays(
         data_dir,
         engine_version=engine_version,
         room_filter=room_filter,
         env_tier_filter=env_tier_filter,
+        exclude_shadow=exclude_shadow,
+        return_gold_stats=True,
     )
     vks: list[np.ndarray] = []
     masks: list[bool] = []
@@ -379,8 +515,8 @@ def load_real_phase6_with_kinematics(
     sel = _select_balanced_subset(manifest, mask_arr, max_per_class)
     if sel.size < len(manifest):
         print(
-            f"[0/5] Balanced subset (--max-per-class={max_per_class}): kept {sel.size}/{len(manifest)} clips "
-            f"({int(np.sum(mask_arr[sel]))}/{int(np.sum(mask_arr))} w/ 3D kinematics)"
+            f"[0/5] Balanced Gold subset (--max-per-class={max_per_class}): kept {sel.size}/{len(manifest)} clips "
+            f"(excluded shadow={gold_stats['excluded_shadow_count']}, low_q={gold_stats['excluded_low_quality_count']})"
         )
         manifest = manifest.iloc[sel].reset_index(drop=True)
         x_arr = x_arr[sel]
@@ -390,7 +526,7 @@ def load_real_phase6_with_kinematics(
         abs_paths = abs_paths[sel]
         vk_arr = vk_arr[sel]
         mask_arr = mask_arr[sel]
-    return (
+    out = (
         manifest,
         x_arr,
         tr12_arr,
@@ -400,6 +536,9 @@ def load_real_phase6_with_kinematics(
         vk_arr,
         mask_arr,
     )
+    if return_gold_stats:
+        return (*out, gold_stats)
+    return out
 
 
 def calibrate_conformal_thresholds(
@@ -877,6 +1016,9 @@ def write_studio_readiness(
     deep_optimized: bool = False,
     clutter_count: int = 0,
     kinematics_count: int = 0,
+    excluded_shadow_count: int = 0,
+    excluded_low_quality_count: int = 0,
+    gold_clip_counts: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Exports `studio_readiness.json` consumed by the Phase 7 / 7.5 Training Studio scorecard."""
     overall_f1 = float(f1_score(y_true, y_pred, average="macro", zero_division=0))
@@ -910,6 +1052,9 @@ def write_studio_readiness(
         "totalClips": int(y_true.size),
         "clutterCount": int(clutter_count),
         "kinematicsCount": int(kinematics_count),
+        "excludedShadowCount": int(excluded_shadow_count),
+        "excludedLowQualityCount": int(excluded_low_quality_count),
+        "goldClipCounts": dict(gold_clip_counts) if gold_clip_counts is not None else {},
         "rooms": rooms,
         "engineVersion": engine_version or "all",
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -942,6 +1087,7 @@ def run_phase6(
     deep_optimize: bool = False,
     conformal_alpha: float = 0.06,
     max_per_class: int | None = None,
+    exclude_shadow: bool = True,
 ) -> dict[str, Any]:
     art = Path(artifacts_dir)
     rep = Path(reports_dir)
@@ -952,12 +1098,14 @@ def run_phase6(
     eff_ft_epochs = max(ft_epochs, 60) if deep_optimize else ft_epochs
     n_seeds = 3 if deep_optimize else 1
 
-    manifest, x_all, tr12_all, tr6_all, y_all, abs_paths, vis_kin_all, has_vk_all = load_real_phase6_with_kinematics(
+    manifest, x_all, tr12_all, tr6_all, y_all, abs_paths, vis_kin_all, has_vk_all, gold_stats = load_real_phase6_with_kinematics(
         data_dir,
         engine_version=engine_version,
         room_filter=room_filter,
         env_tier_filter=env_tier_filter,
         max_per_class=max_per_class,
+        exclude_shadow=exclude_shadow,
+        return_gold_stats=True,
     )
     sublabels = manifest["sublabel"].astype(str).to_numpy() if "sublabel" in manifest.columns else manifest["label"].astype(str).to_numpy()
     hn_mask = np.isin(sublabels, ["hard_negative", "hostel_ambient_auto"])
@@ -978,7 +1126,8 @@ def run_phase6(
 
     clutter_n = 0 if clutter_x is None else int(clutter_x.shape[0])
     print(
-        f"[0/5] Loaded {len(manifest)} real clips ({int(np.sum(hn_mask))} hard negatives, "
+        f"[0/5] Loaded {len(manifest)} GOLD real clips (excluded shadow={gold_stats['excluded_shadow_count']}, "
+        f"low_q={gold_stats['excluded_low_quality_count']}, {int(np.sum(hn_mask))} hard negatives, "
         f"{int(np.sum(has_vk_all))} w/ vision kinematics, {clutter_n} clutter snippets) | "
         f"device={dev} | deep={deep_optimize} ({n_seeds} seeds × {eff_ft_epochs} ep)"
     )
@@ -1348,6 +1497,9 @@ def run_phase6(
         "n_seeds": int(n_seeds),
         "ft_epochs": int(eff_ft_epochs),
         "dataset_clips": int(len(manifest)),
+        "excluded_shadow_count": int(gold_stats["excluded_shadow_count"]),
+        "excluded_low_quality_count": int(gold_stats["excluded_low_quality_count"]),
+        "gold_clip_counts": gold_stats["gold_clip_counts"],
         "hard_negative_clips": int(np.sum(hn_mask)),
         "vision_kinematic_clips": int(np.sum(has_vk_all)),
         "clutter_snippets": int(clutter_n),
@@ -1379,7 +1531,7 @@ def run_phase6(
     lines = [
         "# Ping Phase 9 — Real MacBook Air Hybrid Evaluation Table",
         "",
-        f"- **Dataset:** `{len(manifest)}` real clips (`{', '.join(rooms)}`, user `{', '.join(users)}`, `{int(np.sum(hn_mask))}` hard negatives under `idle`, `{int(np.sum(has_vk_all))}` w/ vision kinematics, `{clutter_n}` clutter snippets)",
+        f"- **Dataset:** `{len(manifest)}` Gold-tier real clips (`{', '.join(rooms)}`, user `{', '.join(users)}`, excluded `{gold_stats['excluded_shadow_count']}` shadow + `{gold_stats['excluded_low_quality_count']}` low-quality, `{int(np.sum(hn_mask))}` hard negatives under `idle`, `{int(np.sum(has_vk_all))}` w/ vision kinematics, `{clutter_n}` clutter snippets)",
         f"- **Mode:** `{'Deep Optimize (' + str(n_seeds) + '-seed EMA + tuned Physics/ROCKET + Conformal)' if deep_optimize else 'Fast Retrain'}` (`{eff_ft_epochs}` ep, RobuCIR `{aug_factor}×` strictly inside train folds)",
         f"- **Hybrid:** `PingNet` (`{params:,}` params, ONNX parity `max_abs_diff = {max_diff:.2e}`) + `MiniROCKET/Ridge (α={best_rock_a:.0f})` + `DTW (band=4)` + `Prototypes` + `Physics v2 (C={best_phys_c:.2f})` (`weights = {w_o:.2f}/{w_r:.2f}/{w_d:.2f}/{w_p:.2f}/{w_ph:.2f}`, Stage-1 gate `{use_gate}`)",
         f"- **Conformal Abstention (`α={conformal_alpha}`):** LOFO Macro-F1 `{conf_f1*100:.1f}%`, Idle FPR `{conf_idle_fpr:.1f}%`, Hard-Neg FPR `{conf_hn_fpr:.1f}%`",
@@ -1442,6 +1594,9 @@ def run_phase6(
         deep_optimized=deep_optimize,
         clutter_count=clutter_n,
         kinematics_count=int(np.sum(has_vk_all)),
+        excluded_shadow_count=int(gold_stats["excluded_shadow_count"]),
+        excluded_low_quality_count=int(gold_stats["excluded_low_quality_count"]),
+        gold_clip_counts=gold_stats["gold_clip_counts"],
     )
 
     _render_phase6_charts(results, y_all, hybrid_oof, lats_ms, rep, len(manifest), rooms[0])
@@ -1467,6 +1622,7 @@ def main() -> None:
     parser.add_argument("--deep-optimize", action="store_true")
     parser.add_argument("--conformal-alpha", type=float, default=0.06)
     parser.add_argument("--max-per-class", type=int, default=25)
+    parser.add_argument("--exclude-shadow", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
     run_phase6(
         data_dir=args.data_dir,
@@ -1484,6 +1640,7 @@ def main() -> None:
         deep_optimize=bool(args.deep_optimize),
         conformal_alpha=float(args.conformal_alpha),
         max_per_class=(args.max_per_class if args.max_per_class > 0 else None),
+        exclude_shadow=bool(args.exclude_shadow),
     )
 
 

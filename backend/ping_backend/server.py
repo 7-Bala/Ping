@@ -612,8 +612,9 @@ def create_app(
         room: str | None = None,
         user: str | None = None,
         engine: str = ENGINE_VERSION,
+        gold_only: bool = True,
     ) -> dict[str, object]:
-        return runtime.studio.get_dataset_stats(room=room, user=user, engine=engine)
+        return runtime.studio.get_dataset_stats(room=room, user=user, engine=engine, gold_only=gold_only)
 
     @app.post("/api/studio/retrain")
     async def studio_retrain(req: RetrainRequest) -> JSONResponse:

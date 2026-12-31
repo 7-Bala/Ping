@@ -166,9 +166,9 @@ class PingNetONNXClassifier(BaseGestureClassifier):
         self._burst_quiet_since: float | None = None
         self._hold_since: float | None = None
         self.min_burst_sec: float = 0.28
-        self.quiet_tail_sec: float = 0.12
-        self.max_burst_sec: float = 0.90
-        self.static_hold_sec: float = 0.50
+        self.quiet_tail_sec: float = 0.16
+        self.max_burst_sec: float = 1.15
+        self.static_hold_sec: float = 0.65
 
         # Inference caches
         self._fused_probs: np.ndarray = self._idle_vec()
@@ -1244,7 +1244,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             if sample.fmcw_locked and sample.hand_cm is not None and 15.0 <= sample.hand_cm <= 55.0:
                 if self._hold_since is None:
                     self._hold_since = now
-                elif now - self._hold_since >= max(0.70, self.static_hold_sec):
+                elif now - self._hold_since >= max(0.65, self.static_hold_sec):
                     self._active_gesture = "hold"
                     self._latch_until = now + (prof.latch_ms / 1000.0)
                     self._hold_since = None
@@ -1255,15 +1255,16 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             hold_conf_cut = (
                 float(self._conformal_thresholds[_HOLD_IDX])
                 if self._conformal_thresholds is not None
-                else 0.58
+                else 0.72
             )
-            eff_hold_cut = max(0.58, min(0.78, hold_conf_cut)) if prof.name == "loud" else max(0.55, min(0.65, hold_conf_cut))
+            eff_hold_cut = max(0.68, min(0.82, hold_conf_cut)) if prof.name == "loud" else max(0.68, min(0.78, hold_conf_cut))
             if (
                 self._burst_state == "idle_watch"
                 and self._bundle_engine_version == "phase6_100hz"
+                and (sample.fmcw_locked or sample.energy_z >= 3.5)
                 and (prof.name != "loud" or sample.fmcw_locked)
                 and probs["hold"] >= eff_hold_cut
-                and probs["hold"] > probs["idle"] * 1.35
+                and probs["hold"] > probs["idle"] * 1.45
                 and (self._frame_tick % max(8, self.infer_every_n * 4) == 0)
             ):
                 self._hold_phys_streak += 1
@@ -1306,6 +1307,9 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             (classify_now or sample.hand_locked or motion_active or sample.doppler_ratio >= prof.doppler_ratio_thresh * 0.75)
             and (not far_field_clutter)
         )
+        # Never fire `hold` on empty calm room air (no FMCW palm presence and weak Doppler)
+        if best_gesture == "hold" and not (sample.fmcw_locked or sample.energy_z >= 3.5 or sample.doppler_ratio >= 1.5):
+            energy_ok = False
         if best_gesture != "idle" and energy_ok and margin_ok and conformal_ok:
             if classify_now:
                 self._active_gesture = best_gesture

@@ -248,3 +248,55 @@ def test_legacy_11_column_manifest_backward_compatible(tmp_path: Path) -> None:
     assert all_rows[0]["env_tier"] == "loud" and all_rows[0]["disturbance_auto"] == "0"
     assert all_rows[1]["env_tier"] == "quiet" and all_rows[1]["disturbance_auto"] == "0"
     assert all_rows[1]["engine_version"] == ENGINE_VERSION
+
+
+def test_dataset_stats_gold_only_excludes_shadow_and_low_snr(tmp_path: Path) -> None:
+    from ping_backend.studio import MANIFEST_FIELDS
+
+    mgr = _make_manager(tmp_path)
+    mgr.recordings_dir.mkdir(parents=True, exist_ok=True)
+    for rel in ("rm/orbit/g0.npz", "rm/orbit/sh0.npz", "rm/wave/low0.npz"):
+        fp = mgr.recordings_dir / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_bytes(b"npz")
+
+    m_path = mgr.recordings_dir / "manifest.csv"
+    with m_path.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(MANIFEST_FIELDS))
+        w.writeheader()
+        w.writerow({
+            "path": "rm/orbit/g0.npz", "label": "orbit", "sublabel": "orbit", "room": "rm", "user": "bala",
+            "active_environment": "quiet", "ambient_noise_db": -60.0, "hand_cm": -1.0, "rep": 0,
+            "left_snr_db": 52.0, "right_snr_db": 50.0, "engine_version": ENGINE_VERSION,
+            "vision_verified": "1", "vision_score": 0.88, "env_tier": "quiet", "disturbance_auto": "0",
+            "source": "studio", "predicted_before": "", "was_correct": "",
+        })
+        w.writerow({
+            "path": "rm/orbit/sh0.npz", "label": "orbit", "sublabel": "orbit", "room": "rm", "user": "bala",
+            "active_environment": "quiet", "ambient_noise_db": -60.0, "hand_cm": -1.0, "rep": 1,
+            "left_snr_db": 55.0, "right_snr_db": 55.0, "engine_version": ENGINE_VERSION,
+            "vision_verified": "1", "vision_score": 0.82, "env_tier": "quiet", "disturbance_auto": "0",
+            "source": "shadow_practice", "predicted_before": "idle", "was_correct": "0",
+        })
+        w.writerow({
+            "path": "rm/wave/low0.npz", "label": "wave", "sublabel": "wave", "room": "rm", "user": "bala",
+            "active_environment": "quiet", "ambient_noise_db": -60.0, "hand_cm": -1.0, "rep": 0,
+            "left_snr_db": 29.0, "right_snr_db": 45.0, "engine_version": ENGINE_VERSION,
+            "vision_verified": "1", "vision_score": 0.90, "env_tier": "quiet", "disturbance_auto": "0",
+            "source": "studio", "predicted_before": "", "was_correct": "",
+        })
+
+    gold_stats = mgr.get_dataset_stats(room="rm", user="bala", engine=ENGINE_VERSION, gold_only=True)
+    assert gold_stats["counts"]["orbit"] == 1
+    assert gold_stats["counts"]["wave"] == 0
+    assert gold_stats["totalClips"] == 1
+    assert gold_stats["excludedShadowCount"] == 1
+    assert gold_stats["excludedLowQualityCount"] == 1
+
+    all_stats = mgr.get_dataset_stats(room="rm", user="bala", engine=ENGINE_VERSION, gold_only=False)
+    assert all_stats["counts"]["orbit"] == 2
+    assert all_stats["counts"]["wave"] == 1
+    assert all_stats["totalClips"] == 3
+    # Files remain untouched on disk
+    assert (mgr.recordings_dir / "rm/orbit/sh0.npz").is_file()
+    assert (mgr.recordings_dir / "rm/wave/low0.npz").is_file()

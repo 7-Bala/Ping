@@ -1,95 +1,108 @@
 {
-  "overallMacroF1": 0.719,
+  "overallMacroF1": 0.7853,
   "loroMacroF1": null,
-  "hardNegIdleFpr": 41.18,
-  "clipCount": 168,
-  "totalClips": 168,
+  "hardNegIdleFpr": 25.0,
+  "clipCount": 137,
+  "totalClips": 137,
   "clutterCount": 136,
-  "kinematicsCount": 56,
+  "kinematicsCount": 18,
+  "excludedShadowCount": 82,
+  "excludedLowQualityCount": 13,
+  "goldClipCounts": {
+    "idle": 53,
+    "wave": 20,
+    "push": 10,
+    "pull": 19,
+    "hold": 22,
+    "double_tap": 11,
+    "orbit": 18,
+    "swipe": 12
+  },
   "rooms": [
     "room_viva"
   ],
   "engineVersion": "phase6_100hz",
-  "timestamp": "2026-12-31T11:04:38Z",
+  "timestamp": "2026-12-31T12:54:11Z",
   "envTierCounts": {
-    "quiet": 168,
-    "balanced": 0,
+    "quiet": 118,
+    "balanced": 19,
     "loud": 0
   },
   "userCounts": {
-    "bala": 168
+    "bala": 137
   },
   "perTierIdleFpr": {
-    "quiet": 36.0
+    "quiet": 41.67,
+    "balanced": 0.0
   },
   "conformalThresholds": [
     0.0,
-    0.7307,
-    0.5893,
+    0.38,
+    0.7003,
     0.4,
     0.78,
-    0.4961,
+    0.518,
     0.4,
-    0.724
+    0.4
   ],
-  "conformalIdleFpr": 24.0,
+  "conformalIdleFpr": 8.0,
   "deepOptimized": true,
   "perClass": [
     {
       "gesture": "idle",
-      "f1": 0.5818,
+      "f1": 0.8511,
       "count": 25,
-      "status": "needs_more",
+      "status": "ready",
       "topConfusion": "hold"
     },
     {
       "gesture": "wave",
-      "f1": 0.5714,
-      "count": 25,
-      "status": "needs_more",
-      "topConfusion": "orbit"
+      "f1": 0.7027,
+      "count": 20,
+      "status": "amber",
+      "topConfusion": "push"
     },
     {
       "gesture": "push",
-      "f1": 0.8667,
-      "count": 15,
-      "status": "ready",
-      "topConfusion": "pull"
+      "f1": 0.8333,
+      "count": 10,
+      "status": "amber",
+      "topConfusion": "none"
     },
     {
       "gesture": "pull",
-      "f1": 0.7692,
-      "count": 25,
+      "f1": 0.7059,
+      "count": 19,
       "status": "amber",
-      "topConfusion": "double_tap"
+      "topConfusion": "orbit"
     },
     {
       "gesture": "hold",
-      "f1": 0.5882,
-      "count": 20,
-      "status": "needs_more",
+      "f1": 0.7826,
+      "count": 22,
+      "status": "amber",
       "topConfusion": "idle"
     },
     {
       "gesture": "double_tap",
-      "f1": 0.7692,
-      "count": 13,
-      "status": "amber",
-      "topConfusion": "idle"
+      "f1": 0.9091,
+      "count": 11,
+      "status": "ready",
+      "topConfusion": "push"
     },
     {
       "gesture": "orbit",
-      "f1": 0.8148,
-      "count": 25,
+      "f1": 0.7568,
+      "count": 18,
       "status": "amber",
-      "topConfusion": "pull"
+      "topConfusion": "swipe"
     },
     {
       "gesture": "swipe",
-      "f1": 0.7907,
-      "count": 20,
+      "f1": 0.7407,
+      "count": 12,
       "status": "amber",
-      "topConfusion": "wave"
+      "topConfusion": "hold"
     }
   ]
 }

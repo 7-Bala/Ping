@@ -156,3 +156,49 @@ def test_class_aware_robucir_preserves_idle_hold_and_stereo_balance() -> None:
     orig_ratio = 2.0 / 0.5
     new_ratio = float(aug_swipe[0].mean()) / max(0.05, float(aug_swipe[1].mean()))
     assert 3.0 <= new_ratio <= 5.2, f"swipe L/R ratio distorted: {new_ratio:.2f} vs {orig_ratio:.2f}"
+
+
+def test_filter_gold_manifest_excludes_shadow_and_low_quality(tmp_path: Path) -> None:
+    import pandas as pd
+    from ping_ml.phase6_eval import filter_gold_manifest
+
+    def _save_npz(rel: str, dl_val: float, spike_val: float, mu: float = 0.01) -> None:
+        fp = tmp_path / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        dl = np.full((40, 32), dl_val, dtype=np.float32)
+        dr = np.full((40, 32), dl_val, dtype=np.float32)
+        dl[18:22, :8] += spike_val
+        np.savez_compressed(
+            fp,
+            doppler_l=dl,
+            doppler_r=dr,
+            doppler_l_mu=np.float32(mu),
+            doppler_r_mu=np.float32(mu),
+        )
+
+    _save_npz("r/wave/gold_wave.npz", 0.001, 0.02, mu=0.01)       # strong active -> KEEP
+    _save_npz("r/orbit/elev_mu.npz", 0.0005, 0.01, mu=0.05)      # low dr but high self_pk/med -> KEEP
+    _save_npz("r/wave/shadow_wave.npz", 0.001, 0.02, mu=0.01)    # shadow_practice -> DROP
+    _save_npz("r/wave/low_snr.npz", 0.001, 0.02, mu=0.01)        # SNR 28 dB -> DROP
+    _save_npz("r/wave/low_vscore.npz", 0.001, 0.02, mu=0.01)     # vision_score 0.5 -> DROP
+    _save_npz("r/swipe/dead_swipe.npz", 0.001, 0.0002, mu=0.20)  # dead thermal floor -> DROP
+    _save_npz("r/idle/live_fb.npz", 0.001, 0.05, mu=0.01)        # human live_feedback -> KEEP
+
+    df = pd.DataFrame([
+        {"path": "r/wave/gold_wave.npz", "label": "wave", "sublabel": "wave", "source": "studio", "left_snr_db": 50.0, "right_snr_db": 52.0, "vision_verified": 1, "vision_score": 0.90},
+        {"path": "r/orbit/elev_mu.npz", "label": "orbit", "sublabel": "orbit", "source": "studio", "left_snr_db": 50.0, "right_snr_db": 52.0, "vision_verified": 1, "vision_score": 0.88},
+        {"path": "r/wave/shadow_wave.npz", "label": "wave", "sublabel": "wave", "source": "shadow_practice", "left_snr_db": 55.0, "right_snr_db": 55.0, "vision_verified": 1, "vision_score": 0.95},
+        {"path": "r/wave/low_snr.npz", "label": "wave", "sublabel": "wave", "source": "studio", "left_snr_db": 28.0, "right_snr_db": 45.0, "vision_verified": 1, "vision_score": 0.90},
+        {"path": "r/wave/low_vscore.npz", "label": "wave", "sublabel": "wave", "source": "studio", "left_snr_db": 50.0, "right_snr_db": 50.0, "vision_verified": 1, "vision_score": 0.50},
+        {"path": "r/swipe/dead_swipe.npz", "label": "swipe", "sublabel": "swipe", "source": "studio", "left_snr_db": 50.0, "right_snr_db": 50.0, "vision_verified": 1, "vision_score": 0.90},
+        {"path": "r/idle/live_fb.npz", "label": "idle", "sublabel": "idle", "source": "live_feedback", "left_snr_db": 0.0, "right_snr_db": 0.0, "vision_verified": 0, "vision_score": 0.0},
+    ])
+
+    gold, stats = filter_gold_manifest(df, tmp_path, exclude_shadow=True)
+    kept_paths = set(gold["path"].tolist())
+    assert kept_paths == {"r/wave/gold_wave.npz", "r/orbit/elev_mu.npz", "r/idle/live_fb.npz"}
+    assert stats["excluded_shadow_count"] == 1
+    assert stats["excluded_low_quality_count"] == 3
+    # Non-destructive: every file remains untouched on disk
+    for rel in df["path"].tolist():
+        assert (tmp_path / rel).is_file()

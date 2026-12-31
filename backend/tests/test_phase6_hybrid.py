@@ -447,7 +447,10 @@ def test_phase8_no_wave_collapse_bundle_metadata_and_sync_room_lock(tmp_path: Pa
     manifest = root / "manifest.csv"
     if not manifest.is_file():
         return
-    rows = [r for r in csv.DictReader(manifest.open()) if r.get("engine_version") == "phase6_100hz"]
+    rows = [
+        r for r in csv.DictReader(manifest.open())
+        if r.get("engine_version") == "phase6_100hz" and (r.get("source") or "studio") != "shadow_practice"
+    ]
     if len(rows) < 60:
         return
 
@@ -511,10 +514,12 @@ def test_phase8_no_wave_collapse_bundle_metadata_and_sync_room_lock(tmp_path: Pa
                 subframe_kinematics=np.zeros((4, 8), dtype=np.float32), ultrasonic_guard_ratio=2.5,
             )
             clf.push_frame(fr, rmu, rsig, dl_mu, dr_mu)
+            z_row = np.maximum(0.0, (np.abs(seq_zf[fi]) - rmu) / np.maximum(rsig, 1e-4))
+            pk_z = float(np.max(z_row)) if z_row.size else 0.0
             res = clf.update(
                 KinematicSample(
                     timestamp=fi * 0.04, hand_cm=30.0, hand_vel_cms=0.5 * (vl + vr),
-                    energy_z=4.0, spectral_spread=0.2, present=True, calibrating=False,
+                    energy_z=pk_z, spectral_spread=0.2, present=True, calibrating=False,
                     hand_locked=False, noise_gated=False, doppler_ratio=d_rat, fmcw_locked=False,
                 ),
                 profile=env_prof,

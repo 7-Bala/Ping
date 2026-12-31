@@ -105,6 +105,9 @@ interface ReadinessReport {
   totalClips?: number;
   clutterCount?: number;
   kinematicsCount?: number;
+  excludedShadowCount?: number;
+  excludedLowQualityCount?: number;
+  goldClipCounts?: Record<string, number>;
   rooms: string[];
   engineVersion: string;
   timestamp: string;
@@ -120,6 +123,10 @@ interface DatasetStats {
   engineVersion: string;
   counts: Record<StudioTargetKey, number>;
   totalClips: number;
+  excludedShadowCount?: number;
+  excludedLowQualityCount?: number;
+  rawTotalClips?: number;
+  goldOnly?: boolean;
   recentClips?: SavedClipSummary[];
   envTierCounts?: Record<string, number>;
   userCounts?: Record<string, number>;
@@ -360,7 +367,8 @@ export default function TrainingStudio() {
   const [clutterNote, setClutterNote] = useState<string | null>(null);
   const [volumeNote, setVolumeNote] = useState<string | null>(null);
   const [shadowActive, setShadowActive] = useState(false);
-  const [shadowSaveMismatches, setShadowSaveMismatches] = useState(true);
+  // Phase 9.3: BOTH Shadow auto-save toggles default strictly OFF (read-only monitoring)
+  const [shadowSaveMismatches, setShadowSaveMismatches] = useState(false);
   const [shadowSaveMatches, setShadowSaveMatches] = useState(false);
   const [lastShadowVerdict, setLastShadowVerdict] = useState<{
     visionGesture: StudioTargetKey;
@@ -1694,6 +1702,7 @@ export default function TrainingStudio() {
                     type="checkbox"
                     checked={shadowSaveMismatches}
                     onChange={(e) => setShadowSaveMismatches(e.target.checked)}
+                    data-testid="shadow-save-mismatches-checkbox"
                   />
                   <span>Save Mismatches Automatically</span>
                 </label>
@@ -1702,9 +1711,13 @@ export default function TrainingStudio() {
                     type="checkbox"
                     checked={shadowSaveMatches}
                     onChange={(e) => setShadowSaveMatches(e.target.checked)}
+                    data-testid="shadow-save-matches-checkbox"
                   />
                   <span>Auto-save matches (cap 15)</span>
                 </label>
+              </div>
+              <div className="studio-muted" data-testid="shadow-autosave-note">
+                Off by default — use &apos;/&apos; (F key) or Guided Recording for verified training data.
               </div>
               {shadowPerGesture.length > 0 ? (
                 <div className="scorecard-chips">
@@ -1940,9 +1953,17 @@ export default function TrainingStudio() {
           </div>
 
           <div className="studio-section-title">
-            <span>Phase 6.7 Clips ({user})</span>
+            <span>Phase 6.7 Gold Clips ({user})</span>
             <span>{stats?.totalClips ?? 0} verified</span>
           </div>
+
+          {((stats?.excludedShadowCount ?? 0) + (stats?.excludedLowQualityCount ?? 0) > 0) && (
+            <div className="studio-meta-chips" aria-label="Excluded clip notice">
+              <span className="studio-meta-chip" data-testid="excluded-clips-pill">
+                Excluded: {(stats?.excludedShadowCount ?? 0) + (stats?.excludedLowQualityCount ?? 0)} shadow/low-quality clips (untouched on disk)
+              </span>
+            </div>
+          )}
 
           {(tierCountEntries.length > 0 || userCountEntries.length > 0) && (
             <div className="studio-meta-chips" aria-label="Dataset tier and user breakdown">
@@ -2058,6 +2079,11 @@ export default function TrainingStudio() {
               <span className="studio-meta-chip">
                 Clutter Bank: {liveClutterClips}
               </span>
+              {activeReadiness && ((activeReadiness.excludedShadowCount ?? 0) + (activeReadiness.excludedLowQualityCount ?? 0) > 0) && (
+                <span className="studio-meta-chip" data-testid="scorecard-excluded-chip">
+                  Excluded: {activeReadiness.excludedShadowCount ?? 0} shadow · {activeReadiness.excludedLowQualityCount ?? 0} low-q
+                </span>
+              )}
             </div>
             <div className="studio-mode-switch" role="radiogroup" aria-label="Retrain optimization mode">
               <button

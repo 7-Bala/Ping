@@ -445,6 +445,7 @@ class StudioManager:
         room: str | None = None,
         user: str | None = None,
         engine: str | None = ENGINE_VERSION,
+        gold_only: bool = True,
     ) -> dict[str, Any]:
         rows = self._read_manifest_rows()
         counts: dict[str, int] = {k: 0 for k in ALL_STUDIO_KEYS}
@@ -453,6 +454,9 @@ class StudioManager:
         rooms_present: set[str] = set()
         matching_rows: list[dict[str, str]] = []
         total_engine = 0
+        raw_total = 0
+        excluded_shadow = 0
+        excluded_low_q = 0
         live_feedback_count = 0
 
         room_f = _sanitize_token(room) if (room and room != "all") else None
@@ -472,15 +476,46 @@ class StudioManager:
                 user_counts[r_user] = user_counts.get(r_user, 0) + 1
             if user_f and r_user != user_f:
                 continue
+            raw_total += 1
 
-            if (r.get("source") or "").strip() == "live_feedback":
+            src = (r.get("source") or "studio").strip() or "studio"
+            lbl = (r.get("label") or "").strip()
+            sub = (r.get("sublabel") or lbl).strip()
+            is_shadow = src == "shadow_practice"
+            if gold_only and is_shadow:
+                excluded_shadow += 1
+                continue
+
+            # Exclude low-SNR or low-vision-score active clips in Gold mode (never touch idle/HN/live_feedback)
+            if gold_only and lbl != "idle" and sub not in HARD_NEG_SUBLABELS and src != "live_feedback":
+                low_q = False
+                l_s = r.get("left_snr_db")
+                r_s = r.get("right_snr_db")
+                if l_s not in (None, "") and r_s not in (None, ""):
+                    try:
+                        min_snr = min(float(l_s), float(r_s))
+                        if 0.0 < min_snr < 35.0:
+                            low_q = True
+                    except ValueError:
+                        pass
+                vv = str(r.get("vision_verified", "")).strip() in ("1", "true", "True")
+                if not low_q and vv:
+                    try:
+                        vs = float(r.get("vision_score") or 1.0)
+                        if 0.0 < vs < 0.70:
+                            low_q = True
+                    except ValueError:
+                        pass
+                if low_q:
+                    excluded_low_q += 1
+                    continue
+
+            if src == "live_feedback":
                 live_feedback_count += 1
 
             tier = _row_env_tier(r)
             env_tier_counts[tier] = env_tier_counts.get(tier, 0) + 1
 
-            lbl = (r.get("label") or "").strip()
-            sub = (r.get("sublabel") or lbl).strip()
             key = "hard_negative" if sub in HARD_NEG_SUBLABELS else lbl
             if key in counts:
                 counts[key] += 1
@@ -534,6 +569,10 @@ class StudioManager:
             "engineVersion": engine or "all",
             "counts": counts,
             "totalClips": total_engine,
+            "rawTotalClips": raw_total,
+            "goldOnly": bool(gold_only),
+            "excludedShadowCount": excluded_shadow,
+            "excludedLowQualityCount": excluded_low_q,
             "recentClips": recent_clips,
             "envTierCounts": env_tier_counts,
             "userCounts": user_counts,
@@ -1002,6 +1041,7 @@ class StudioManager:
                 str(req.ftEpochs),
                 "--device",
                 "auto",
+                "--exclude-shadow",
             ]
             if req.roomFilter:
                 cmd.extend(["--room-filter", req.roomFilter])
