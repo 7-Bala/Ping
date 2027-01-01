@@ -22,7 +22,8 @@ from .schemas import PING_GESTURES, PingGesture
 
 TRAJ_CHANNELS = 12
 DTW_CHANNELS = 6
-PHYSICS_V2_DIM = 66
+PHYSICS_FEATURE_VERSION = "v3_snr_inv_72"
+PHYSICS_V2_DIM = 72
 _GESTURE_TO_IDX: dict[PingGesture, int] = {g: i for i, g in enumerate(PING_GESTURES)}
 
 
@@ -214,11 +215,15 @@ def extract_v2_physics_features(
     dl_ex = np.maximum(0.0, dl - dl_base)
     dr_ex = np.maximum(0.0, dr - dr_base)
 
-    # 1. Outer carrier-free energies
-    lp_out = dl[:, pos_out].sum(1) / mu_l
-    ln_out = dl[:, neg_out].sum(1) / mu_l
-    rp_out = dr[:, pos_out].sum(1) / mu_r
-    rn_out = dr[:, neg_out].sum(1) / mu_r
+    # 1. Outer carrier-free energies (self-normalized against carrier floor for SNR/volume invariance)
+    l_car_med = float(np.median(dl[:, max(0, f_bins // 2 - 1) : min(f_bins, f_bins // 2 + 1)].sum(1))) if f_bins >= 4 else 0.0
+    r_car_med = float(np.median(dr[:, max(0, f_bins // 2 - 1) : min(f_bins, f_bins // 2 + 1)].sum(1))) if f_bins >= 4 else 0.0
+    mu_l_eff = max(mu_l, l_car_med * 0.008)
+    mu_r_eff = max(mu_r, r_car_med * 0.008)
+    lp_out = dl[:, pos_out].sum(1) / mu_l_eff
+    ln_out = dl[:, neg_out].sum(1) / mu_l_eff
+    rp_out = dr[:, pos_out].sum(1) / mu_r_eff
+    rn_out = dr[:, neg_out].sum(1) / mu_r_eff
     lt_out = lp_out + ln_out
     rt_out = rp_out + rn_out
 
@@ -297,31 +302,52 @@ def extract_v2_physics_features(
     # Lissajous loop area between lateral balance and radial shoulder motion (isolates `orbit` vs `swipe`)
     liss_area = float(np.mean(lrb_sh[:-1] * sh_diff_l[1:] - lrb_sh[1:] * sh_diff_l[:-1])) if t_len >= 2 else 0.0
 
-    # 6. Carrier-shoulder bin stds (exact indices when f_bins==32)
-    def _col_std(arr: np.ndarray, b_idx: int, scale: float) -> float:
-        return float(arr[:, b_idx].std() * scale) if b_idx < arr.shape[1] else 0.0
+    # 6. SNR- & volume-invariant carrier-shoulder excess bin stds (eliminates raw +27σ spikes!)
+    def _col_rel_std(arr_ex: np.ndarray, arr_base: np.ndarray, b_idx: int) -> float:
+        if b_idx >= arr_ex.shape[1]:
+            return 0.0
+        ref = float(arr_base[:, b_idx].mean()) + 1e-4
+        return float(np.log1p((arr_ex[:, b_idx].std() / ref) * 10.0))
 
-    b13s = _col_std(dl, 13, 100.0)
-    b14s = _col_std(dl, 14, 100.0)
-    b17s = _col_std(dl, 17, 100.0)
-    b18s = _col_std(dl, 18, 100.0)
-    r12s = _col_std(dr, 12, 400.0)
-    r14s = _col_std(dr, 14, 200.0)
-    r17s = _col_std(dr, 17, 200.0)
-    r19s = _col_std(dr, 19, 400.0)
+    b13s = _col_rel_std(dl_ex, dl_base, 13)
+    b14s = _col_rel_std(dl_ex, dl_base, 14)
+    b17s = _col_rel_std(dl_ex, dl_base, 17)
+    b18s = _col_rel_std(dl_ex, dl_base, 18)
+    r12s = _col_rel_std(dr_ex, dr_base, 12)
+    r14s = _col_rel_std(dr_ex, dr_base, 14)
+    r17s = _col_rel_std(dr_ex, dr_base, 17)
+    r19s = _col_rel_std(dr_ex, dr_base, 19)
 
-    rl_sh_ratio = float((r_sh_tot.std() + 1e-5) / (l_sh_tot.std() + 1e-5))
-    rl_out_ratio = float((rt_out.max() + 1e-5) / (lt_out.max() + 1e-5))
+    rl_sh_ratio = float(np.log1p((r_sh_tot.std() + 1e-5) / (l_sh_tot.std() + 1e-5)))
+    rl_out_ratio = float(np.log1p((rt_out.max() + 1e-5) / (lt_out.max() + 1e-5)))
 
     # 7. Static FMCW energy & stillness ratio (isolates `hold` vs `idle`)
     zf_log = np.log1p(zm.max(1) / 1e-3)
     zf_med = float(np.median(zf_log))
     zf_ratio = float(zf_log.mean() / (ll_sh.mean() + 0.3))
-    b_comb = (bl / mu_l) + (br / mu_r)
+    b_comb = (bl / mu_l_eff) + (br / mu_r_eff)
     crest = float(np.mean(np.log1p(b_comb.max(1) / (b_comb.mean(1) + 1e-6))))
     act_sh = float(np.mean(l_sh_tot >= 0.08))
     act_out = float(np.mean(lt_out >= 5.0))
     f_l_max_bin = float(np.argmax(dl_ex[:, band_out].sum(0))) / max(1.0, float(band_out.sum()))
+
+    # 7b. Phase 10 dual-scale temporal summary (0.5 s core peak sub-window vs full 1.6 s window)
+    sh_tot_both = l_sh_tot + r_sh_tot
+    pk_i = int(np.argmax(env))
+    c_half = min(6, max(2, t_len // 6))
+    c0 = max(0, pk_i - c_half)
+    c1 = min(t_len, pk_i + c_half + 1)
+    core_env = env[c0:c1]
+    env_mean = float(np.mean(env)) + 1e-5
+    env_sum = float(np.sum(env)) + 1e-5
+    core_to_full_ratio = float(np.log1p(float(np.mean(core_env)) / env_mean))
+    core_energy_frac = float(np.sum(core_env) / env_sum)
+    burst_dur_frac = float(np.mean(env >= max(float(np.max(env)) * 0.35, 1e-4)))
+    env_conc = float(np.log1p(float(np.std(env)) / env_mean))
+    core_peak_offset = float((pk_i - 0.5 * (t_len - 1)) / max(1.0, float(t_len)))
+    sh_core_to_full = float(
+        np.log1p(float(np.mean(sh_tot_both[c0:c1])) / (float(np.mean(sh_tot_both)) + 1e-5))
+    )
 
     # 8. Guard ratio stats (mean, max, p90) for idle/hard_neg vs active rejection
     if guard_ratio is None:
@@ -359,6 +385,7 @@ def extract_v2_physics_features(
             b13s, b14s, b17s, b18s, r12s, r14s, r17s, r19s,
             float(zf_log.mean()), zf_med, zf_ratio, crest, f_l_max_bin,
             gr_mean, gr_p90,
+            core_to_full_ratio, core_energy_frac, burst_dur_frac, env_conc, core_peak_offset, sh_core_to_full,
         ],
         dtype=np.float32,
     )

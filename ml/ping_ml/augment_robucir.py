@@ -107,7 +107,7 @@ def augment_robucir_tensor(
     tensor: np.ndarray,
     rng: np.random.Generator,
     hn_bg_pool: np.ndarray | None = None,
-    max_time_shift: int = 5,
+    max_time_shift: int = 6,
     label_name: str | None = None,
     clutter_pool: np.ndarray | None = None,
     snr_db_range: tuple[float, float] = (6.0, 18.0),
@@ -119,14 +119,14 @@ def augment_robucir_tensor(
     is_hold = label_name == "hold"
     is_stereo_sensitive = label_name in ("swipe", "orbit")
 
-    # 1. Temporal speed warp (skip strong warp on hold/idle)
+    # 1. Temporal speed warp 0.85–1.15× (skip strong warp on hold/idle)
     if not is_hold:
-        speed = float(rng.uniform(0.84, 1.20))
+        speed = float(rng.uniform(0.85, 1.15))
         if abs(speed - 1.0) >= 0.02:
             for c in range(c_len):
                 x[c] = _time_speed_warp(x[c], speed)
 
-    # 2. Time shift ±4..5 frames
+    # 2. Time shift ±6 frames (preserves stereo L-R alignment)
     shift_t = int(rng.integers(-max_time_shift, max_time_shift + 1))
     if shift_t != 0:
         for c in range(c_len):
@@ -195,7 +195,7 @@ def augment_robucir_trajectory(
     traj_12: np.ndarray,
     rng: np.random.Generator,
     hn_traj_pool: np.ndarray | None = None,
-    max_time_shift: int = 4,
+    max_time_shift: int = 6,
     label_name: str | None = None,
     clutter_pool: np.ndarray | None = None,
     snr_db_range: tuple[float, float] = (6.0, 18.0),
@@ -208,7 +208,7 @@ def augment_robucir_trajectory(
     is_stereo_sensitive = label_name in ("swipe", "orbit")
 
     if not is_hold:
-        speed = float(rng.uniform(0.84, 1.20))
+        speed = float(rng.uniform(0.85, 1.15))
         if abs(speed - 1.0) >= 0.02:
             src_t = np.linspace(0.0, 1.0, t_len, dtype=np.float64)
             dst_t = np.clip(0.5 + (src_t - 0.5) * speed, 0.0, 1.0)

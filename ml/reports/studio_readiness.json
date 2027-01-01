@@ -1,16 +1,159 @@
 {
-  "overallMacroF1": 0.7853,
+  "overallMacroF1": 0.8148,
   "loroMacroF1": null,
   "hardNegIdleFpr": 25.0,
-  "clipCount": 137,
-  "totalClips": 137,
+  "clipCount": 138,
+  "totalClips": 138,
   "clutterCount": 136,
   "kinematicsCount": 18,
   "excludedShadowCount": 82,
   "excludedLowQualityCount": 13,
+  "quarantinedCount": 0,
+  "flaggedBadClips": [
+    {
+      "clipId": "room_viva_bala_fb_wave_028_1798716082135",
+      "path": "room_viva/wave/room_viva_bala_fb_wave_028_1798716082135.npz",
+      "trueLabel": "wave",
+      "predLabel": "push",
+      "trueProb": 0.0295,
+      "predProb": 0.6288,
+      "headVotes": 3,
+      "source": "live_feedback"
+    },
+    {
+      "clipId": "room_viva_bala_swipe_013_1798648533559",
+      "path": "room_viva/swipe/room_viva_bala_swipe_013_1798648533559.npz",
+      "trueLabel": "swipe",
+      "predLabel": "hold",
+      "trueProb": 0.0365,
+      "predProb": 0.7766,
+      "headVotes": 3,
+      "source": "studio"
+    },
+    {
+      "clipId": "room_viva_bala_orbit_000_1798644908505",
+      "path": "room_viva/orbit/room_viva_bala_orbit_000_1798644908505.npz",
+      "trueLabel": "orbit",
+      "predLabel": "wave",
+      "trueProb": 0.0389,
+      "predProb": 0.8382,
+      "headVotes": 3,
+      "source": "studio"
+    },
+    {
+      "clipId": "room_viva_bala_fb_hold_021_1798716141466",
+      "path": "room_viva/hold/room_viva_bala_fb_hold_021_1798716141466.npz",
+      "trueLabel": "hold",
+      "predLabel": "push",
+      "trueProb": 0.042,
+      "predProb": 0.9095,
+      "headVotes": 2,
+      "source": "live_feedback"
+    },
+    {
+      "clipId": "room_viva_bala_fb_wave_026_1798716018186",
+      "path": "room_viva/wave/room_viva_bala_fb_wave_026_1798716018186.npz",
+      "trueLabel": "wave",
+      "predLabel": "swipe",
+      "trueProb": 0.0672,
+      "predProb": 0.4711,
+      "headVotes": 2,
+      "source": "live_feedback"
+    },
+    {
+      "clipId": "room_viva_bala_swipe_012_1798648530199",
+      "path": "room_viva/swipe/room_viva_bala_swipe_012_1798648530199.npz",
+      "trueLabel": "swipe",
+      "predLabel": "hold",
+      "trueProb": 0.0761,
+      "predProb": 0.7789,
+      "headVotes": 3,
+      "source": "studio"
+    },
+    {
+      "clipId": "room_viva_bala_wave_007_1798644460526",
+      "path": "room_viva/wave/room_viva_bala_wave_007_1798644460526.npz",
+      "trueLabel": "wave",
+      "predLabel": "swipe",
+      "trueProb": 0.0811,
+      "predProb": 0.4172,
+      "headVotes": 3,
+      "source": "studio"
+    },
+    {
+      "clipId": "room_viva_bala_idle_003_1798644324990",
+      "path": "room_viva/idle/room_viva_bala_idle_003_1798644324990.npz",
+      "trueLabel": "idle",
+      "predLabel": "hold",
+      "trueProb": 0.1047,
+      "predProb": 0.861,
+      "headVotes": 2,
+      "source": "studio"
+    },
+    {
+      "clipId": "room_viva_bala_idle_000_1798644313972",
+      "path": "room_viva/idle/room_viva_bala_idle_000_1798644313972.npz",
+      "trueLabel": "idle",
+      "predLabel": "hold",
+      "trueProb": 0.1163,
+      "predProb": 0.6647,
+      "headVotes": 2,
+      "source": "studio"
+    },
+    {
+      "clipId": "room_viva_bala_double_tap_000_1798644836665",
+      "path": "room_viva/double_tap/room_viva_bala_double_tap_000_1798644836665.npz",
+      "trueLabel": "double_tap",
+      "predLabel": "wave",
+      "trueProb": 0.1198,
+      "predProb": 0.7922,
+      "headVotes": 2,
+      "source": "studio"
+    },
+    {
+      "clipId": "room_viva_bala_idle_002_1798644321572",
+      "path": "room_viva/idle/room_viva_bala_idle_002_1798644321572.npz",
+      "trueLabel": "idle",
+      "predLabel": "hold",
+      "trueProb": 0.1225,
+      "predProb": 0.6549,
+      "headVotes": 3,
+      "source": "studio"
+    },
+    {
+      "clipId": "room_viva_bala_pull_008_1798645350669",
+      "path": "room_viva/pull/room_viva_bala_pull_008_1798645350669.npz",
+      "trueLabel": "pull",
+      "predLabel": "double_tap",
+      "trueProb": 0.1389,
+      "predProb": 0.4163,
+      "headVotes": 2,
+      "source": "studio"
+    },
+    {
+      "clipId": "room_viva_bala_orbit_001_1798644911822",
+      "path": "room_viva/orbit/room_viva_bala_orbit_001_1798644911822.npz",
+      "trueLabel": "orbit",
+      "predLabel": "swipe",
+      "trueProb": 0.1443,
+      "predProb": 0.772,
+      "headVotes": 2,
+      "source": "studio"
+    },
+    {
+      "clipId": "room_viva_bala_fb_hold_020_1798716132850",
+      "path": "room_viva/hold/room_viva_bala_fb_hold_020_1798716132850.npz",
+      "trueLabel": "hold",
+      "predLabel": "wave",
+      "trueProb": 0.1463,
+      "predProb": 0.4619,
+      "headVotes": 2,
+      "source": "live_feedback"
+    }
+  ],
   "goldClipCounts": {
     "idle": 53,
-    "wave": 20,
+    "wave": 21,
     "push": 10,
     "pull": 19,
     "hold": 22,
@@ -18,90 +161,92 @@
     "orbit": 18,
     "swipe": 12
   },
+  "physicsFeatureVersion": "v3_snr_inv_72",
+  "quickRefreshed": false,
   "rooms": [
     "room_viva"
   ],
   "engineVersion": "phase6_100hz",
-  "timestamp": "2026-12-31T12:54:11Z",
+  "timestamp": "2027-01-01T07:48:13Z",
   "envTierCounts": {
-    "quiet": 118,
+    "quiet": 119,
     "balanced": 19,
     "loud": 0
   },
   "userCounts": {
-    "bala": 137
+    "bala": 138
   },
   "perTierIdleFpr": {
-    "quiet": 41.67,
+    "quiet": 50.0,
     "balanced": 0.0
   },
   "conformalThresholds": [
     0.0,
-    0.38,
-    0.7003,
+    0.4,
+    0.5474,
     0.4,
     0.78,
-    0.518,
+    0.4237,
     0.4,
     0.4
   ],
-  "conformalIdleFpr": 8.0,
+  "conformalIdleFpr": 4.0,
   "deepOptimized": true,
   "perClass": [
     {
       "gesture": "idle",
-      "f1": 0.8511,
+      "f1": 0.8636,
       "count": 25,
       "status": "ready",
       "topConfusion": "hold"
     },
     {
       "gesture": "wave",
-      "f1": 0.7027,
-      "count": 20,
+      "f1": 0.7368,
+      "count": 21,
       "status": "amber",
-      "topConfusion": "push"
+      "topConfusion": "swipe"
     },
     {
       "gesture": "push",
-      "f1": 0.8333,
+      "f1": 0.9091,
       "count": 10,
-      "status": "amber",
+      "status": "ready",
       "topConfusion": "none"
     },
     {
       "gesture": "pull",
-      "f1": 0.7059,
+      "f1": 0.8571,
       "count": 19,
-      "status": "amber",
-      "topConfusion": "orbit"
+      "status": "ready",
+      "topConfusion": "double_tap"
     },
     {
       "gesture": "hold",
-      "f1": 0.7826,
+      "f1": 0.8,
       "count": 22,
       "status": "amber",
-      "topConfusion": "idle"
+      "topConfusion": "wave"
     },
     {
       "gesture": "double_tap",
-      "f1": 0.9091,
+      "f1": 0.8696,
       "count": 11,
       "status": "ready",
-      "topConfusion": "push"
+      "topConfusion": "wave"
     },
     {
       "gesture": "orbit",
-      "f1": 0.7568,
+      "f1": 0.7895,
       "count": 18,
       "status": "amber",
       "topConfusion": "swipe"
     },
     {
       "gesture": "swipe",
-      "f1": 0.7407,
+      "f1": 0.6923,
       "count": 12,
-      "status": "amber",
+      "status": "needs_more",
       "topConfusion": "hold"
     }
   ]

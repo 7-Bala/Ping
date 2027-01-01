@@ -1073,3 +1073,118 @@ export function evaluateDirectedAutoSaveGate(input: DirectedGateInput): Directed
   }
   return { shouldSave: true, matchedDirected: true, effectiveScore, reason: 'ok' };
 }
+
+export interface ConfusionQueueReadinessItem {
+  gesture: string;
+  f1: number;
+  topConfusion?: string;
+}
+
+export interface ConfusionQueueInput {
+  currentTarget: StudioTargetKey;
+  counts?: Partial<Record<StudioTargetKey, number>>;
+  repsPerClass: number;
+  perClassReadiness?: ConfusionQueueReadinessItem[];
+  liveHistory?: { visionGesture: StudioTargetKey; matched: boolean }[];
+}
+
+export interface ConfusionQueueDecision {
+  target: StudioTargetKey;
+  reason: string;
+}
+
+const ACTIVE_QUEUE_GESTURES: StudioTargetKey[] = [
+  'wave',
+  'swipe',
+  'orbit',
+  'pull',
+  'hold',
+  'push',
+  'double_tap',
+];
+
+function prettyQueueLabel(g: StudioTargetKey): string {
+  if (g === 'double_tap') return 'Double Tap';
+  return g.charAt(0).toUpperCase() + g.slice(1);
+}
+
+/**
+ * Pure Phase 10 confusion-driven active queue selector for Directed Auto-Save.
+ * Skips mastered gestures (F1 >= 90% and count >= repsPerClass), prioritizes weak
+ * classes (< 85% F1 or recent agreement), and interleaves top confused pairs.
+ */
+export function selectNextConfusionQueueTarget(
+  input: ConfusionQueueInput,
+): ConfusionQueueDecision {
+  const { currentTarget, counts, repsPerClass, perClassReadiness = [], liveHistory = [] } = input;
+  const rMap = new Map<string, ConfusionQueueReadinessItem>();
+  for (const r of perClassReadiness) rMap.set(r.gesture, r);
+
+  const agreementFor = (g: StudioTargetKey): number | null => {
+    const rows = liveHistory.filter((h) => h.visionGesture === g).slice(0, 6);
+    if (rows.length === 0) return null;
+    return rows.filter((h) => h.matched).length / rows.length;
+  };
+
+  const countFor = (g: StudioTargetKey): number => counts?.[g] ?? 0;
+
+  const isMastered = (g: StudioTargetKey): boolean => {
+    const r = rMap.get(g);
+    const ag = agreementFor(g);
+    const f1Ok = r ? r.f1 >= 0.90 : false;
+    const agOk = ag === null || ag >= 0.90;
+    return f1Ok && agOk && countFor(g) >= repsPerClass;
+  };
+
+  const eligibleAll = ACTIVE_QUEUE_GESTURES.filter((g) => !isMastered(g));
+  const pool = eligibleAll.length > 0 ? eligibleAll : ACTIVE_QUEUE_GESTURES;
+
+  // 1. Interleave confused partner directly if current class has a non-idle topConfusion
+  const curRow = rMap.get(currentTarget);
+  const partner = curRow?.topConfusion as StudioTargetKey | undefined;
+  if (
+    partner &&
+    partner !== currentTarget &&
+    ACTIVE_QUEUE_GESTURES.includes(partner) &&
+    pool.includes(partner) &&
+    ((curRow?.f1 ?? 1) < 0.88 || (rMap.get(partner)?.f1 ?? 1) < 0.88)
+  ) {
+    return {
+      target: partner,
+      reason: `Weak + Confused Pair (${prettyQueueLabel(currentTarget)} ↔ ${prettyQueueLabel(partner)})`,
+    };
+  }
+
+  // 2. Score remaining candidates (prefer lower F1, lower live agreement, fewer reps)
+  const candidates = pool.filter((g) => g !== currentTarget);
+  const searchPool = candidates.length > 0 ? candidates : pool;
+  const scored = searchPool.map((g) => {
+    const r = rMap.get(g);
+    const f1 = r ? r.f1 : 0.72;
+    const ag = agreementFor(g);
+    const agVal = ag === null ? f1 : ag;
+    const cnt = countFor(g);
+    const needRepBonus = cnt < repsPerClass ? -0.12 : 0.0;
+    const score = f1 * 0.65 + agVal * 0.35 + needRepBonus + (cnt / Math.max(1, repsPerClass)) * 0.08;
+    const p = r?.topConfusion as StudioTargetKey | undefined;
+    const hasPair = Boolean(
+      p && p !== g && ACTIVE_QUEUE_GESTURES.includes(p) && f1 < 0.85,
+    );
+    return { g, f1, ag, cnt, score, pair: hasPair ? p : undefined };
+  });
+  scored.sort((a, b) => a.score - b.score);
+  const pick = scored[0]!;
+  if (pick.pair) {
+    return {
+      target: pick.g,
+      reason: `Weak + Confused Pair (${prettyQueueLabel(pick.g)} ↔ ${prettyQueueLabel(pick.pair)})`,
+    };
+  }
+  if (pick.f1 < 0.85 || (pick.ag !== null && pick.ag < 0.85)) {
+    return { target: pick.g, reason: `Weak Class (${Math.round(pick.f1 * 100)}% F1)` };
+  }
+  if (pick.cnt < repsPerClass) {
+    return { target: pick.g, reason: `Needs Reps (${pick.cnt}/${repsPerClass})` };
+  }
+  return { target: pick.g, reason: 'Balanced Rotation' };
+}

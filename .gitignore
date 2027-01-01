@@ -64,6 +64,8 @@ ml/data_synthetic/
 ml/recordings/
 ml/artifacts/*.pt
 ml/artifacts/*.pth
+ml/artifacts/.feature_cache/
+ml/recordings/quarantine.json
 checkpoints/
 runs/
 wandb/

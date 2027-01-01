@@ -7,6 +7,7 @@ import {
   evaluateRep,
   extractVisionKinematics,
   getGestureGuideSpec,
+  selectNextConfusionQueueTarget,
   type StudioTargetKey,
 } from './gestureCoach';
 import { buildHandLandmarks, generateSyntheticRep } from './mockLandmarks';
@@ -270,5 +271,49 @@ describe('gestureCoach (Phase 7 / 7.6 Teacher-Student verifier & live coach)', (
     });
     expect(holdFallback.shouldSave).toBe(true);
     expect(holdFallback.effectiveScore).toBeCloseTo(0.92, 4);
+  });
+
+  it('selects weak classes and interleaves top confused pairs in selectNextConfusionQueueTarget', () => {
+    const readiness = [
+      { gesture: 'push', f1: 0.94, topConfusion: 'double_tap' },
+      { gesture: 'double_tap', f1: 0.92, topConfusion: 'push' },
+      { gesture: 'wave', f1: 0.72, topConfusion: 'swipe' },
+      { gesture: 'swipe', f1: 0.74, topConfusion: 'wave' },
+      { gesture: 'orbit', f1: 0.78, topConfusion: 'wave' },
+      { gesture: 'pull', f1: 0.86, topConfusion: 'idle' },
+      { gesture: 'hold', f1: 0.88, topConfusion: 'idle' },
+    ];
+    const counts = {
+      push: 20,
+      double_tap: 20,
+      wave: 20,
+      swipe: 12,
+      orbit: 18,
+      pull: 19,
+      hold: 20,
+    };
+
+    // From wave, interleaves its confused partner swipe directly
+    const d1 = selectNextConfusionQueueTarget({
+      currentTarget: 'wave',
+      counts,
+      repsPerClass: 20,
+      perClassReadiness: readiness,
+      liveHistory: [],
+    });
+    expect(d1.target).toBe('swipe');
+    expect(d1.reason).toContain('Wave');
+    expect(d1.reason).toContain('Swipe');
+
+    // Skips mastered classes (push >= 90% F1 & 20/20 reps)
+    const d2 = selectNextConfusionQueueTarget({
+      currentTarget: 'orbit',
+      counts,
+      repsPerClass: 20,
+      perClassReadiness: readiness,
+      liveHistory: [],
+    });
+    expect(d2.target).not.toBe('push');
+    expect(d2.target).not.toBe('double_tap');
   });
 });

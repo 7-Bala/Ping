@@ -7,6 +7,7 @@ import {
   evaluateLiveProgress,
   evaluateRep,
   extractVisionKinematics,
+  selectNextConfusionQueueTarget,
   type DistanceZone,
   type HandLandmark,
   type LandmarkFrame,
@@ -99,6 +100,17 @@ interface ReadinessRow {
   topConfusion: string;
 }
 
+interface FlaggedBadClip {
+  clipId: string;
+  path: string;
+  trueLabel: string;
+  predLabel: string;
+  trueProb: number;
+  predProb: number;
+  headVotes: number;
+  source?: string;
+}
+
 interface ReadinessReport {
   overallMacroF1: number;
   loroMacroF1: number | null;
@@ -109,6 +121,10 @@ interface ReadinessReport {
   kinematicsCount?: number;
   excludedShadowCount?: number;
   excludedLowQualityCount?: number;
+  quarantinedCount?: number;
+  flaggedBadClips?: FlaggedBadClip[];
+  physicsFeatureVersion?: string;
+  quickRefreshed?: boolean;
   goldClipCounts?: Record<string, number>;
   rooms: string[];
   engineVersion: string;
@@ -127,6 +143,7 @@ interface DatasetStats {
   totalClips: number;
   excludedShadowCount?: number;
   excludedLowQualityCount?: number;
+  quarantinedCount?: number;
   rawTotalClips?: number;
   goldOnly?: boolean;
   directedGoldCount?: number;
@@ -326,16 +343,6 @@ function clipToLogEntry(clip: SavedClipSummary): RepLogEntry {
   };
 }
 
-const DIRECTED_PRIORITY_ORDER: StudioTargetKey[] = [
-  'wave',
-  'orbit',
-  'swipe',
-  'pull',
-  'hold',
-  'push',
-  'double_tap',
-];
-
 export default function TrainingStudio() {
   const params = new URLSearchParams(window.location.search);
   const mockMode = params.get('studio_mock') === '1';
@@ -394,7 +401,12 @@ export default function TrainingStudio() {
   const [directedQueueMode, setDirectedQueueMode] = useState<'smart' | 'single'>('smart');
   const [directedThreshold, setDirectedThreshold] = useState<number>(0.90);
   const [directedTarget, setDirectedTarget] = useState<StudioTargetKey>('wave');
+  const [directedQueueReason, setDirectedQueueReason] = useState<string>('Smart Active Queue');
   const [directedSavedCount, setDirectedSavedCount] = useState<number>(0);
+  const [autoRefreshEnabled, setAutoRefreshEnabled] = useState<boolean>(true);
+  const [quickRefreshBusy, setQuickRefreshBusy] = useState<boolean>(false);
+  const [quickRefreshNote, setQuickRefreshNote] = useState<string | null>(null);
+  const [quarantineBusy, setQuarantineBusy] = useState<boolean>(false);
   const [lastVisionConf, setLastVisionConf] = useState<number>(0);
   const [freeformSaveGold90, setFreeformSaveGold90] = useState(false);
   const [shadowSaveMismatches, setShadowSaveMismatches] = useState(false);
@@ -403,6 +415,9 @@ export default function TrainingStudio() {
   const directedThresholdRef = useRef<number>(0.90);
   const shadowSubModeRef = useRef<'directed' | 'freeform'>('directed');
   const directedQueueModeRef = useRef<'smart' | 'single'>('smart');
+  const autoRefreshEnabledRef = useRef<boolean>(true);
+  const directedSinceRefreshRef = useRef<number>(0);
+  const readinessRef = useRef<ReadinessReport | null>(null);
   const singleTargetRef = useRef<StudioTargetKey>('wave');
   const healthRef = useRef<HealthInfo | null>(null);
   const [lastShadowVerdict, setLastShadowVerdict] = useState<{
@@ -597,6 +612,14 @@ export default function TrainingStudio() {
   useEffect(() => {
     directedQueueModeRef.current = directedQueueMode;
   }, [directedQueueMode]);
+
+  useEffect(() => {
+    autoRefreshEnabledRef.current = autoRefreshEnabled;
+  }, [autoRefreshEnabled]);
+
+  useEffect(() => {
+    readinessRef.current = retrain.readiness || stats?.readiness || null;
+  }, [retrain.readiness, stats?.readiness]);
 
   useEffect(() => {
     singleTargetRef.current = singleTarget;
@@ -1094,25 +1117,85 @@ export default function TrainingStudio() {
 
   const pickNextDirectedTarget = useCallback(
     (countsMap: Record<StudioTargetKey, number> | undefined, history: ShadowRecord[], current: StudioTargetKey): StudioTargetKey => {
-      if (directedQueueModeRef.current === 'single') return singleTargetRef.current;
-      const cap = repsPerClassRef.current;
-      const needing = DIRECTED_PRIORITY_ORDER.filter((g) => (countsMap?.[g] ?? 0) < cap);
-      const pool = needing.length > 0 ? needing : DIRECTED_PRIORITY_ORDER;
-      // Rotate cleanly to next gesture needing reps or with lowest recent agreement
-      const curIdx = pool.indexOf(current);
-      if (curIdx >= 0 && pool.length > 1) {
-        return pool[(curIdx + 1) % pool.length]!;
+      if (directedQueueModeRef.current === 'single') {
+        setDirectedQueueReason('Single Gesture');
+        return singleTargetRef.current;
       }
-      const scored = pool.map((g) => {
-        const recent = history.filter((h) => h.visionGesture === g).slice(0, 6);
-        const acc = recent.length > 0 ? recent.filter((h) => h.matched).length / recent.length : 0;
-        const cnt = countsMap?.[g] ?? 0;
-        return { g, score: cnt + acc * 10 };
+      const decision = selectNextConfusionQueueTarget({
+        currentTarget: current,
+        counts: countsMap,
+        repsPerClass: repsPerClassRef.current,
+        perClassReadiness: readinessRef.current?.perClass,
+        liveHistory: history,
       });
-      scored.sort((a, b) => a.score - b.score);
-      return scored[0]!.g;
+      setDirectedQueueReason(decision.reason);
+      return decision.target;
     },
     [],
+  );
+
+  const handleQuickRefresh = useCallback(
+    async (tag?: string) => {
+      if (quickRefreshBusy || retrain.status === 'running') return;
+      setQuickRefreshBusy(true);
+      setQuickRefreshNote(tag ? `Refreshing live model (${tag})…` : 'Refreshing live model (~12 s)…');
+      try {
+        const res = await fetch(`${apiBase}/api/studio/quick-refresh`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            room,
+            engineVersion: 'phase6_100hz',
+            excludeShadow: true,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setQuickRefreshNote(String(data.error || data.detail || 'Quick refresh failed'));
+        } else {
+          setQuickRefreshNote(tag ? `Live model refreshed (${tag}) ✓` : 'Quick Refresh started ✓');
+          await refreshHealthAndStats();
+        }
+      } catch {
+        setQuickRefreshNote('Quick refresh request failed');
+      } finally {
+        if (mountedRef.current) {
+          setQuickRefreshBusy(false);
+          window.setTimeout(() => {
+            if (mountedRef.current) setQuickRefreshNote(null);
+          }, 4200);
+        }
+      }
+    },
+    [apiBase, quickRefreshBusy, refreshHealthAndStats, retrain.status, room],
+  );
+
+  const handleQuarantineAction = useCallback(
+    async (action: 'quarantine' | 'restore', clipIds: string[] = []) => {
+      if (quarantineBusy) return;
+      setQuarantineBusy(true);
+      try {
+        const res = await fetch(`${apiBase}/api/studio/quarantine`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action, clipIds }),
+        });
+        if (res.ok) {
+          await refreshHealthAndStats();
+          setQuickRefreshNote(
+            action === 'quarantine'
+              ? `Quarantined ${clipIds.length} suspect clips (files untouched)`
+              : 'Restored all quarantined clips',
+          );
+          window.setTimeout(() => {
+            if (mountedRef.current) setQuickRefreshNote(null);
+          }, 3600);
+        }
+      } finally {
+        if (mountedRef.current) setQuarantineBusy(false);
+      }
+    },
+    [apiBase, quarantineBusy, refreshHealthAndStats],
   );
 
   const saveDirectedGoldClip = useCallback(
@@ -1180,6 +1263,13 @@ export default function TrainingStudio() {
       }));
       setSavedCounter((c) => c + 1);
       setDirectedSavedCount((c) => c + 1);
+      if (source === 'directed_live_90') {
+        directedSinceRefreshRef.current += 1;
+        if (autoRefreshEnabledRef.current && directedSinceRefreshRef.current >= 12) {
+          directedSinceRefreshRef.current = 0;
+          void handleQuickRefresh('+12 Gold');
+        }
+      }
       triggerRowSavedFlash(target);
       if (savedClip) prependRepLog(clipToLogEntry(savedClip));
       const pct = Math.round(visionScore * 100);
@@ -1194,7 +1284,7 @@ export default function TrainingStudio() {
       triggerFlash('saved', `✓ Auto-Saved Gold (${pct}%)`, fixLabel);
       return true;
     },
-    [apiBase, prependRepLog, room, triggerFlash, triggerRowSavedFlash, user],
+    [apiBase, handleQuickRefresh, prependRepLog, room, triggerFlash, triggerRowSavedFlash, user],
   );
 
   const gradeShadowTrial = useCallback(
@@ -1867,6 +1957,9 @@ export default function TrainingStudio() {
                 <span className="directed-prompt-title">
                   DO: {STUDIO_LABELS[directedTarget].toUpperCase()} · {stats?.counts[directedTarget] ?? 0}/{repsPerClass}
                 </span>
+                <span className="directed-queue-chip" data-testid="directed-queue-reason">
+                  Queue: {directedQueueReason}
+                </span>
                 <span className="directed-prompt-cue">{STUDIO_TARGET_CUES[directedTarget]}</span>
                 <div className="directed-conf-wrap">
                   <div className="directed-conf-track">
@@ -2032,9 +2125,24 @@ export default function TrainingStudio() {
               </div>
 
               {shadowSubMode === 'directed' ? (
-                <div className="studio-muted" data-testid="directed-help-note">
-                  Hands-free: saves exact live burst automatically when Vision matches <strong>{STUDIO_LABELS[directedTarget]}</strong> at ≥ {Math.round(directedThreshold * 100)}% and SNR ≥ 38 dB.
-                </div>
+                <>
+                  <label className="studio-toggle-label" style={{ fontSize: 11.5 }}>
+                    <input
+                      type="checkbox"
+                      checked={autoRefreshEnabled}
+                      onChange={(e) => setAutoRefreshEnabled(e.target.checked)}
+                      data-testid="auto-refresh-toggle"
+                    />
+                    <span>Auto-Refresh Live Model Every +12 Gold Clips (~12 s)</span>
+                  </label>
+                  <div className="studio-muted" data-testid="directed-help-note">
+                    {quickRefreshNote || (
+                      <>
+                        Hands-free: saves exact live burst automatically when Vision matches <strong>{STUDIO_LABELS[directedTarget]}</strong> at ≥ {Math.round(directedThreshold * 100)}% and SNR ≥ 38 dB.
+                      </>
+                    )}
+                  </div>
+                </>
               ) : (
                 <>
                   <div className="studio-controls-row" style={{ gap: 14, flexWrap: 'wrap' }}>
@@ -2513,11 +2621,25 @@ export default function TrainingStudio() {
               <button
                 type="button"
                 className="studio-btn"
+                disabled={quickRefreshBusy || retrain.status === 'running'}
+                onClick={() => void handleQuickRefresh()}
+                data-testid="quick-refresh-btn"
+              >
+                {quickRefreshBusy ? 'Refreshing…' : 'Quick Refresh (~12 s)'}
+              </button>
+              <button
+                type="button"
+                className="studio-btn"
                 onClick={() => void handleSyncRoomLock()}
               >
                 {syncMessage || 'Sync to Live Viva Lock'}
               </button>
             </div>
+            {quickRefreshNote && (
+              <div className="studio-muted" data-testid="quick-refresh-note">
+                {quickRefreshNote}
+              </div>
+            )}
 
             {activeReadiness ? (
               <>
@@ -2577,6 +2699,51 @@ export default function TrainingStudio() {
                     </span>
                   ))}
                 </div>
+                {((activeReadiness.flaggedBadClips?.length ?? 0) > 0 || (stats?.quarantinedCount ?? activeReadiness.quarantinedCount ?? 0) > 0) && (
+                  <div className="studio-suspect-box" data-testid="suspect-clips-box">
+                    <div className="studio-section-title">
+                      <span>{activeReadiness.flaggedBadClips?.length ?? 0} Suspect Clips Flagged</span>
+                      <span>{stats?.quarantinedCount ?? activeReadiness.quarantinedCount ?? 0} quarantined</span>
+                    </div>
+                    {(activeReadiness.flaggedBadClips?.length ?? 0) > 0 && (
+                      <div className="studio-suspect-list">
+                        {(activeReadiness.flaggedBadClips ?? []).slice(0, 5).map((clip) => (
+                          <div key={clip.clipId} className="studio-suspect-row">
+                            <span className="studio-suspect-id">{clip.clipId}</span>
+                            <span>
+                              {formatClipLabel(clip.trueLabel)} → {formatClipLabel(clip.predLabel)} · {Math.round(clip.trueProb * 100)}%
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="studio-controls-row" style={{ gap: 6 }}>
+                      <button
+                        type="button"
+                        className="studio-btn"
+                        disabled={quarantineBusy || (activeReadiness.flaggedBadClips?.length ?? 0) === 0}
+                        onClick={() =>
+                          void handleQuarantineAction(
+                            'quarantine',
+                            (activeReadiness.flaggedBadClips ?? []).map((c) => c.clipId),
+                          )
+                        }
+                        data-testid="quarantine-flagged-btn"
+                      >
+                        Quarantine Flagged (Non-Destructive)
+                      </button>
+                      <button
+                        type="button"
+                        className="studio-btn"
+                        disabled={quarantineBusy || (stats?.quarantinedCount ?? activeReadiness.quarantinedCount ?? 0) === 0}
+                        onClick={() => void handleQuarantineAction('restore')}
+                        data-testid="restore-quarantine-btn"
+                      >
+                        Restore All
+                      </button>
+                    </div>
+                  </div>
+                )}
               </>
             ) : (
               <div className="studio-muted">

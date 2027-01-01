@@ -128,14 +128,61 @@ class DilatedTCNBlock(nn.Module):
         return F.silu(x + h)
 
 
+class MultiScaleConv1DBlock(nn.Module):
+    """Parallel multi-scale depthwise-separable Conv1D (`k=3, 7, 15`) residual block."""
+
+    def __init__(self, channels: int, dropout: float = 0.14) -> None:
+        super().__init__()
+        self.b3 = nn.Conv1d(channels, channels, kernel_size=3, padding=1, groups=channels, bias=False)
+        self.b7 = nn.Conv1d(channels, channels, kernel_size=7, padding=3, groups=channels, bias=False)
+        self.b15 = nn.Conv1d(channels, channels, kernel_size=15, padding=7, groups=channels, bias=False)
+        self.bn1 = nn.BatchNorm1d(channels)
+        self.pw = nn.Conv1d(channels, channels, kernel_size=1, bias=False)
+        self.bn2 = nn.BatchNorm1d(channels)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        ms = (self.b3(x) + self.b7(x) + self.b15(x)) / 3.0
+        h = F.silu(self.bn1(ms))
+        h = self.drop(self.bn2(self.pw(h)))
+        return F.silu(x + h)
+
+
+def supervised_contrastive_loss(
+    z1: torch.Tensor,
+    z2: torch.Tensor,
+    labels: torch.Tensor,
+    temperature: float = 0.12,
+) -> torch.Tensor:
+    """Asymmetric SupCon loss pairing clean/base views `z1` with clutter/shift-jittered `z2`."""
+    bsz = z1.shape[0]
+    if bsz < 2:
+        return z1.sum() * 0.0
+    feats = torch.cat([F.normalize(z1, dim=1), F.normalize(z2, dim=1)], dim=0)  # (2B, D)
+    lbls = torch.cat([labels, labels], dim=0)
+    sim = torch.matmul(feats, feats.T) / max(0.02, float(temperature))
+    sim = sim - sim.max(dim=1, keepdim=True).values.detach()
+    eye = torch.eye(2 * bsz, dtype=torch.bool, device=feats.device)
+    pos_mask = (lbls.unsqueeze(0) == lbls.unsqueeze(1)) & (~eye)
+    exp_sim = torch.exp(sim) * (~eye).float()
+    log_prob = sim - torch.log(exp_sim.sum(dim=1, keepdim=True) + 1e-8)
+    pos_count = pos_mask.float().sum(dim=1)
+    valid = pos_count > 0
+    if not torch.any(valid):
+        return z1.sum() * 0.0
+    loss_per = -(log_prob * pos_mask.float()).sum(dim=1) / torch.clamp(pos_count, min=1.0)
+    return loss_per[valid].mean()
+
+
 class PingNet(nn.Module):
-    """Dual-branch Stereo CW-Doppler + FMCW network (< 150K params).
+    """Phase 10 Multi-Scale Dual-Branch Stereo CW-Doppler + FMCW PingNet.
 
     Forward input: `(B, 5, 40, 32)` float32 tensor.
     Outputs tuple `(logits, embedding, depth_cm)`:
       - `logits`: `(B, 8)` unnormalized gesture logits
       - `embedding`: `(B, 128)` L2-normalized embedding for cosine prototype adaptation
       - `depth_cm`: `(B,)` auxiliary continuous hand depth prediction in `[10, 90]` cm
+    Training-only heads (`kinematics_head` & `proj_head` for SupCon) are omitted on ONNX export.
     """
 
     def __init__(
@@ -157,27 +204,32 @@ class PingNet(nn.Module):
             nn.SiLU(),
         )
         self.film = FiLMRoomLayer(96)
-        self.tcn1 = DilatedTCNBlock(96, dilation=1, dropout=dropout)
+        self.tcn1 = MultiScaleConv1DBlock(96, dropout=dropout)
         self.tcn2 = DilatedTCNBlock(96, dilation=2, dropout=dropout)
 
-        # Temporal attention pooling
+        # Dual-scale temporal pooling: attention-weighted global + core-window max/avg
         self.attn = nn.Sequential(
             nn.Linear(96, 32),
             nn.Tanh(),
             nn.Linear(32, 1),
         )
         self.embed_proj = nn.Sequential(
-            nn.Linear(96, embed_dim),
+            nn.Linear(96 * 2, embed_dim),
             nn.LayerNorm(embed_dim),
             nn.SiLU(),
         )
         self.cls_head = nn.Linear(embed_dim, num_classes)
         self.depth_head = nn.Linear(embed_dim, 1)
-        # Phase 9 auxiliary multi-task 3D kinematic distillation head (training-only, omitted in ONNX export)
+        # Training-only auxiliary heads (omitted in ONNX export)
         self.kinematics_head = nn.Sequential(
             nn.Conv1d(96, 32, kernel_size=1),
             nn.SiLU(),
             nn.Conv1d(32, 4, kernel_size=1),
+        )
+        self.proj_head = nn.Sequential(
+            nn.Linear(embed_dim, 96),
+            nn.SiLU(),
+            nn.Linear(96, 64),
         )
 
     def _encode_temporal(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -187,10 +239,26 @@ class PingNet(nn.Module):
         fused = torch.cat([dop_l, dop_r, fmcw], dim=1)
         h = self.film(self.fuse_proj(fused))
         h = self.tcn2(self.tcn1(h))  # (B, 96, T)
-        w = torch.softmax(self.attn(h.transpose(1, 2)), dim=1)  # (B, T, 1)
-        pooled = (h.transpose(1, 2) * w).sum(dim=1)  # (B, 96)
+        ht = h.transpose(1, 2)  # (B, T, 96)
+        w = torch.softmax(self.attn(ht), dim=1)  # (B, T, 1)
+        global_pool = (ht * w).sum(dim=1)  # (B, 96)
+        t_len = h.shape[2]
+        c0 = max(0, t_len // 2 - 6)
+        c1 = min(t_len, t_len // 2 + 6)
+        core_pool = h[:, :, c0:c1].mean(dim=2) if c1 > c0 else global_pool
+        pooled = torch.cat([global_pool, core_pool], dim=1)  # (B, 192)
         emb = F.normalize(self.embed_proj(pooled), p=2, dim=1)
         return emb, h
+
+    def forward_with_aux(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        emb, h = self._encode_temporal(x)
+        logits = self.cls_head(emb)
+        depth_cm = 10.0 + 80.0 * torch.sigmoid(self.depth_head(emb).squeeze(-1))
+        pred_kin = self.kinematics_head(h).transpose(1, 2)
+        proj_z = F.normalize(self.proj_head(emb), p=2, dim=1)
+        return logits, emb, depth_cm, pred_kin, proj_z
 
     def encode_features(self, x: torch.Tensor) -> torch.Tensor:
         emb, _ = self._encode_temporal(x)

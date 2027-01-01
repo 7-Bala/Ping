@@ -24,6 +24,7 @@ from .studio import (
     ENGINE_VERSION,
     ClutterCaptureRequest,
     LiveFeedbackRequest,
+    QuarantineRequest,
     RetrainRequest,
     SaveClipRequest,
     SaveLiveDirectedRequest,
@@ -641,6 +642,22 @@ def create_app(
         gold_only: bool = True,
     ) -> dict[str, object]:
         return runtime.studio.get_dataset_stats(room=room, user=user, engine=engine, gold_only=gold_only)
+
+    @app.get("/api/studio/quarantine")
+    async def studio_get_quarantine() -> dict[str, object]:
+        ids = sorted(runtime.studio.load_quarantine_ids())
+        return {"clipIds": ids, "quarantinedCount": len(ids)}
+
+    @app.post("/api/studio/quarantine")
+    async def studio_update_quarantine(req: QuarantineRequest) -> dict[str, object]:
+        return runtime.studio.update_quarantine(req)
+
+    @app.post("/api/studio/quick-refresh")
+    async def studio_quick_refresh() -> JSONResponse:
+        code, payload = runtime.studio.start_retrain(
+            RetrainRequest(engineVersion=ENGINE_VERSION, quickRefresh=True, deepOptimize=False)
+        )
+        return JSONResponse(status_code=code, content=payload)
 
     @app.post("/api/studio/retrain")
     async def studio_retrain(req: RetrainRequest) -> JSONResponse:

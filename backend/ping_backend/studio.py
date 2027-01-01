@@ -152,6 +152,11 @@ class ClutterCaptureRequest(BaseModel):
     durationSec: float = Field(default=12.0, ge=0.4, le=30.0)
 
 
+class QuarantineRequest(BaseModel):
+    clipIds: list[str] = Field(default_factory=list)
+    action: str = Field(default="quarantine")  # "quarantine" | "restore"
+
+
 class RetrainRequest(BaseModel):
     engineVersion: str = ENGINE_VERSION
     roomFilter: str | None = None
@@ -159,6 +164,7 @@ class RetrainRequest(BaseModel):
     augFactor: int = Field(default=12, ge=1, le=24)
     ftEpochs: int = Field(default=26, ge=4, le=80)
     deepOptimize: bool = False
+    quickRefresh: bool = False
 
 
 def _sanitize_token(raw: str) -> str:
@@ -458,6 +464,41 @@ class StudioManager:
             "disturbanceAuto": 1 if (row.get("disturbance_auto") or "0").strip() == "1" else 0,
         }
 
+    @property
+    def quarantine_path(self) -> Path:
+        return self.recordings_dir / "quarantine.json"
+
+    def load_quarantine_ids(self) -> set[str]:
+        qp = self.quarantine_path
+        if not qp.is_file():
+            return set()
+        try:
+            raw = json.loads(qp.read_text(encoding="utf-8"))
+            items = raw.get("clipIds", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+            return {str(x).strip() for x in items if str(x).strip()}
+        except (OSError, json.JSONDecodeError):
+            return set()
+
+    def save_quarantine_ids(self, ids: set[str]) -> list[str]:
+        self.recordings_dir.mkdir(parents=True, exist_ok=True)
+        ordered = sorted(ids)
+        self.quarantine_path.write_text(json.dumps({"clipIds": ordered}, indent=2), encoding="utf-8")
+        return ordered
+
+    def update_quarantine(self, req: QuarantineRequest) -> dict[str, Any]:
+        action = req.action.strip().lower()
+        current = self.load_quarantine_ids()
+        incoming = {str(x).strip() for x in req.clipIds if str(x).strip()}
+        if action == "restore":
+            if not incoming:
+                current.clear()
+            else:
+                current -= incoming
+        else:
+            current |= incoming
+        ordered = self.save_quarantine_ids(current)
+        return {"ok": True, "action": action, "clipIds": ordered, "quarantinedCount": len(ordered)}
+
     def get_dataset_stats(
         self,
         room: str | None = None,
@@ -466,6 +507,7 @@ class StudioManager:
         gold_only: bool = True,
     ) -> dict[str, Any]:
         rows = self._read_manifest_rows()
+        quarantined_ids = self.load_quarantine_ids()
         counts: dict[str, int] = {k: 0 for k in ALL_STUDIO_KEYS}
         env_tier_counts: dict[str, int] = {"quiet": 0, "balanced": 0, "loud": 0}
         user_counts: dict[str, int] = {}
@@ -475,6 +517,7 @@ class StudioManager:
         raw_total = 0
         excluded_shadow = 0
         excluded_low_q = 0
+        quarantined_in_scope = 0
         live_feedback_count = 0
         directed_gold_count = 0
 
@@ -496,6 +539,12 @@ class StudioManager:
             if user_f and r_user != user_f:
                 continue
             raw_total += 1
+
+            rel_p_chk = (r.get("path") or "").strip()
+            clip_id_chk = Path(rel_p_chk).stem if rel_p_chk else ""
+            if gold_only and clip_id_chk and clip_id_chk in quarantined_ids:
+                quarantined_in_scope += 1
+                continue
 
             src = (r.get("source") or "studio").strip() or "studio"
             lbl = (r.get("label") or "").strip()
@@ -602,6 +651,7 @@ class StudioManager:
             "goldOnly": bool(gold_only),
             "excludedShadowCount": excluded_shadow,
             "excludedLowQualityCount": excluded_low_q,
+            "quarantinedCount": quarantined_in_scope,
             "recentClips": recent_clips,
             "envTierCounts": env_tier_counts,
             "userCounts": user_counts,
@@ -1284,7 +1334,9 @@ class StudioManager:
                 cmd.extend(["--room-filter", req.roomFilter])
             if req.envTierFilter and req.envTierFilter != "all":
                 cmd.extend(["--env-tier-filter", req.envTierFilter])
-            if req.deepOptimize:
+            if req.quickRefresh:
+                cmd.append("--quick-refresh")
+            elif req.deepOptimize:
                 cmd.append("--deep-optimize")
             env_map = dict(os.environ)
             env_map.setdefault("OMP_NUM_THREADS", "1")

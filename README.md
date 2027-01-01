@@ -72,23 +72,28 @@ Open `http://localhost:5173`. The top-left status dot turns **emerald** when liv
 - `0` — Toggle absent/sleeping ↔ approaching/seated
 - `Esc` — Close open popover or drawer
 
-## Real MacBook Air Benchmark (Phase 6 — Honest Single-Room 5-Fold CV)
+## Real MacBook Air Benchmark (Phase 10 — Honest Gold-Only Zero-Leakage CV)
 
-Trained and evaluated on **135 real MacBook Air clips** (`room_loud`, user `bala`, `15` per gesture + `15` `hard_negative` clips under `idle`; recorded with the earlier Phase 5 engine — see [ml/reports/ablation_table.md](ml/reports/ablation_table.md)). Note: `colab-mcp` was detached post-restart, so Phase 6 training ran locally on **MacBook Air M4 MPS** GPU.
+Trained and evaluated strictly on **138 Gold-tier real MacBook Air clips** (`room_viva`, user `bala`, excluded `82` legacy `shadow_practice` + `13` low-quality + `0` quarantined, `4` hard negatives under `idle`, `18` w/ 3D vision kinematics, `136` fan/room clutter snippets; see [ml/reports/ablation_table.md](ml/reports/ablation_table.md)). All scalers, augmentations (`±6` frame shift & `0.85–1.15×` speed warp), `2×` hard-example weights (`6` missed live/directed clips), `SupCon` pairs (`τ = 0.12`), and conformal thresholds fit strictly inside each CV training fold.
 
 | Method | 5-Fold CV Macro-F1 | Idle FPR (All) | Hard-Neg Idle FPR | LORO | Hybrid p95 |
 | --- | ---: | ---: | ---: | :---: | ---: |
-| DSP Kinematic Baseline (Phase 2.6) | 11.8% | 0.0% | 0.0% | Pending Room 2 | — |
-| LightGBM Kinematic Baseline (72-d) | 48.9% | 20.0% | 20.0% | Pending Room 2 | — |
-| MiniROCKET + Ridge (RobuCIR 12×) | 48.8% | 16.7% | 13.3% | Pending Room 2 | — |
-| PingNet (Pretrained + RobuCIR) | 32.2% | 46.7% | 60.0% | Pending Room 2 | 2.43 ms |
-| **PingNet Hybrid (MiniROCKET + PingNet + DTW + Protos)** | **51.3%** | **20.0%** | **20.0%** | **Pending Room 2** | **2.43 ms** |
+| DSP Kinematic Baseline (Phase 2.6) | 3.9% | 0.0% | 0.0% | Pending Room 2 | — |
+| LightGBM Kinematic Baseline (72-d) | 71.5% | 12.0% | 25.0% | Pending Room 2 | — |
+| Physics v2 (`v3_snr_inv_72`, SNR-Invariant) | 72.5% | 16.0% | 25.0% | Pending Room 2 | — |
+| MiniROCKET + Ridge (RobuCIR 12×) | 77.9% | 20.0% | 25.0% | Pending Room 2 | — |
+| PingNet (Multi-Scale SupCon) | 61.3% | 36.0% | 75.0% | Pending Room 2 | 2.60 ms |
+| **PingNet Hybrid (Phase 10: 5-Head)** | **81.5%** | **24.0%** | **25.0%** | **Pending Room 2** | **2.60 ms** |
+| **PingNet Hybrid + Conformal Abstention (`α=0.06`)** | **76.0%** | **4.0%** | **0.0%** | **Pending Room 2** | **2.60 ms** |
 
-- **Improvement over Phase 5:** `40.7%` → **`51.3%`** (`+10.6%` real macro-F1, **4.3×** DSP baseline), Hard-Neg Idle FPR **`26.7%` → `20.0%`** (MiniROCKET alone **`13.3%`**).
-- **Hybrid Bundle:** `ml/artifacts/hybrid_bundle.npz` (`38,861` bytes) · `pingnet.onnx` (`60,594` params, ONNX parity `max_abs_diff = 3.81e-06`) · standalone hybrid CPU `p50 = 2.38 ms`, **`p95 = 2.43 ms`**.
-- **Live MacBook Air M4 CoreAudio idle check (`mock_audio=False`, 2 s auto-cal + 4.5 s steady-state):**
-  - `left_snr = 48.7 dB`, `right_snr = 43.6 dB`, `dop_l_mu = 0.001752`, `dop_r_mu = 0.000919`, **`false_flips = 0`**
-  - Steady-state end-to-end pipeline: `p50 = 4.63 ms`, **`p95 = 9.03 ms`** (`< 10 ms` budget, `4×` below 40 ms block period).
+- **Per-Class Real Macro-F1 (`PingNet Hybrid` 5-Fold OOF):** `Push 90.9%` · `Double Tap 87.0%` · `Idle 86.4%` · `Pull 85.7%` · `Hold 80.0%` · `Orbit 79.0%` · `Wave 73.7%` · `Swipe 69.2%`.
+- **Improvement over Phase 9.3:** Hybrid **`78.5%` → `81.5%`** (`+3.0%`), Conformal LOFO **`75.2%` → `76.0%`** (`+0.8%`), Conformal Idle FPR **`8.0%` → `4.0%`** (`2×` quieter!), Hard-Neg Idle FPR **`0.0%`**.
+- **Phase 10 Speed & Features:**
+  - Multi-scale `PingNet` (`k=3,7,15` + dual-scale core/global pooling + training-only `SupCon` `proj_head`, `96,822` params/seed, `290,466` fused 3-seed ONNX, parity `max_abs_diff = 7.15e-07`, `43,762`-byte bundle).
+  - SNR-invariant `Physics v2` (`v3_snr_inv_72`, 72-d, `< 0.05` shift under 2×/4× gain scaling on outer-shoulder & dual-scale temporal dims).
+  - Versioned per-clip feature cache (`ml/artifacts/.feature_cache/`, cold `384.2 ms` for 138 clips) + **`--quick-refresh`** (`0.67 s` warm cache, `138/138` hits; `POST /api/studio/quick-refresh` + Auto-Refresh every `+12` Directed Gold clips).
+  - Confusion-driven active queue (`selectNextConfusionQueueTarget`) + non-destructive OOF suspect flagging (`14` flagged in current run, `POST /api/studio/quarantine`).
+- **CPU & Live CoreAudio Latency:** Standalone Hybrid CPU `p50 = 2.49 ms`, **`p95 = 2.60 ms`** (`ONNX 1.21 ms + MiniROCKET 0.47 ms + DTW 0.89 ms`). Live 5 s MacBook Air M4 CoreAudio (`mock_audio=False`): `false_flips = 0`, `p50 = 4.08 ms`, **`p95 = 6.77 ms`** (`< 10 ms` budget).
 
 ## Recording Fresh Phase 6 Data & Retraining
 
@@ -105,13 +110,13 @@ ml/.venv/bin/python -m ping_ml.phase6_eval \
 ## Verification
 
 ```bash
-# Backend (43 tests: DSP, fan/SVD shield, txHealth, directed Gold live-burst, feedback/clutter, NeuroKit2, ONNX parity, conformal & Studio)
+# Backend (45 tests: DSP, fan/SVD shield, txHealth, quarantine, quick-refresh, directed Gold live-burst, feedback/clutter, NeuroKit2, ONNX parity, conformal & Studio)
 backend/.venv/bin/pytest -v backend/tests
 
-# ML (18 tests: Gold filter, shared tensor contract, distillation, ensemble ONNX, clutter mixing, conformal, RobuCIR & readiness)
+# ML (22 tests: SNR-invariant Physics v2, MS SupCon PingNet, feature cache, hard-example weights, quarantine, Gold filter, distillation, ensemble ONNX, clutter mixing, conformal & readiness)
 ml/.venv/bin/pytest -v ml/tests
 
-# Frontend (typecheck, 31 unit tests & production build)
+# Frontend (typecheck, 32 unit tests & production build)
 cd web && npx tsc --noEmit && npm test && npm run build
 ```
 

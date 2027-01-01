@@ -26,6 +26,7 @@ from .classifier import (
 from .config import ENVIRONMENT_PROFILES, EnvironmentProfile
 from .features import WINDOW_FRAMES, build_5ch_tensor, center_burst_on_peak
 from .rocket_dtw import (
+    PHYSICS_FEATURE_VERSION,
     DTWTemplateBank,
     MiniROCKETExtractor,
     compute_room_match_logits,
@@ -265,6 +266,15 @@ class PingNetONNXClassifier(BaseGestureClassifier):
                     self._rocket = MiniROCKETExtractor(seed=r_seed)
                 if "engine_version" in hb.files:
                     self._bundle_engine_version = str(np.asarray(hb["engine_version"]).reshape(-1)[0])
+                if "physics_feature_version" in hb.files:
+                    bv = str(np.asarray(hb["physics_feature_version"]).reshape(-1)[0])
+                    if bv != PHYSICS_FEATURE_VERSION:
+                        logger.warning(
+                            "Physics feature version mismatch: bundle=%s runtime=%s (disabling old phys head)",
+                            bv,
+                            PHYSICS_FEATURE_VERSION,
+                        )
+                        self._phys_coef = None
                 if all(k in hb.files for k in ("rocket_mean", "rocket_std", "rocket_coef", "rocket_intercept")):
                     self._rocket_mean = np.asarray(hb["rocket_mean"], dtype=np.float32).reshape(-1)
                     self._rocket_std = np.maximum(
