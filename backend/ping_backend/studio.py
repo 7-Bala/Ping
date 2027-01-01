@@ -121,6 +121,23 @@ class SaveClipRequest(BaseModel):
     wasCorrect: int | None = None
 
 
+class SaveLiveDirectedRequest(BaseModel):
+    room: str = Field(min_length=1, max_length=64)
+    user: str = Field(default="bala", min_length=1, max_length=64)
+    label: str
+    predictedBefore: str = ""
+    wasCorrect: int | None = None
+    visionScore: float = Field(ge=0.0, le=1.0)
+    visionHandScale: float = Field(default=0.0, ge=0.0, le=2.0)
+    visionVerified: bool = True
+    visionKinematics: list[list[float]] | None = None
+    source: str = "directed_live_90"
+    minConfidence: float = Field(default=0.90, ge=0.80, le=0.99)
+    minSnrDb: float = Field(default=38.0, ge=0.0, le=80.0)
+    burstId: str | None = None
+    peakOffsetMs: float = Field(default=0.0, ge=0.0, le=3800.0)
+
+
 class LiveFeedbackRequest(BaseModel):
     burstId: str | None = None
     isCorrect: bool = True
@@ -437,6 +454,7 @@ class StudioManager:
             "rightSnrDb": r_snr,
             "peakRatio": round(float(cached.get("peakRatio", 0.0) or 0.0), 2),
             "timestamp": ts_ms,
+            "source": (row.get("source") or "studio").strip() or "studio",
             "disturbanceAuto": 1 if (row.get("disturbance_auto") or "0").strip() == "1" else 0,
         }
 
@@ -458,6 +476,7 @@ class StudioManager:
         excluded_shadow = 0
         excluded_low_q = 0
         live_feedback_count = 0
+        directed_gold_count = 0
 
         room_f = _sanitize_token(room) if (room and room != "all") else None
         user_f = _sanitize_token(user) if (user and user != "all") else None
@@ -485,9 +504,17 @@ class StudioManager:
             if gold_only and is_shadow:
                 excluded_shadow += 1
                 continue
+            if gold_only and src == "shadow_gold_90":
+                try:
+                    vs_chk = float(r.get("vision_score") or 0.0)
+                except ValueError:
+                    vs_chk = 0.0
+                if vs_chk < 0.90:
+                    excluded_shadow += 1
+                    continue
 
-            # Exclude low-SNR or low-vision-score active clips in Gold mode (never touch idle/HN/live_feedback)
-            if gold_only and lbl != "idle" and sub not in HARD_NEG_SUBLABELS and src != "live_feedback":
+            # Exclude low-SNR or low-vision-score active clips in Gold mode (never touch idle/HN/live_feedback/directed)
+            if gold_only and lbl != "idle" and sub not in HARD_NEG_SUBLABELS and src not in ("live_feedback", "directed_live_90", "shadow_gold_90"):
                 low_q = False
                 l_s = r.get("left_snr_db")
                 r_s = r.get("right_snr_db")
@@ -512,6 +539,8 @@ class StudioManager:
 
             if src == "live_feedback":
                 live_feedback_count += 1
+            elif src in ("directed_live_90", "shadow_gold_90"):
+                directed_gold_count += 1
 
             tier = _row_env_tier(r)
             env_tier_counts[tier] = env_tier_counts.get(tier, 0) + 1
@@ -588,6 +617,7 @@ class StudioManager:
             "clutterCount": clutter_clips,
             "kinematicsCount": kinematics_count,
             "liveFeedbackCount": live_feedback_count,
+            "directedGoldCount": directed_gold_count,
         }
 
     def count_clutter_clips(self, room: str | None = None) -> int:
@@ -642,6 +672,8 @@ class StudioManager:
         self,
         req: LiveFeedbackRequest,
         burst: dict[str, Any] | None,
+        left_snr_db: float | None = None,
+        right_snr_db: float | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """Persists an exact live-framed 40-frame burst from `/` `✓/✕` or Shadow Live Practice."""
         is_hn = req.trueLabel == "hard_negative"
@@ -672,6 +704,10 @@ class StudioManager:
         abs_path = self.recordings_dir / rel_path
         abs_path.parent.mkdir(parents=True, exist_ok=True)
 
+        with self._lock:
+            last_ring = self._ring[-1] if self._ring else None
+        l_snr = round(float(left_snr_db if left_snr_db is not None else (last_ring.left_snr_db if last_ring else 0.0)), 1)
+        r_snr = round(float(right_snr_db if right_snr_db is not None else (last_ring.right_snr_db if last_ring else 0.0)), 1)
         np.savez_compressed(
             abs_path,
             doppler_l=dop_l,
@@ -707,8 +743,8 @@ class StudioManager:
                 "ambient_noise_db": round(self._current_noise_db, 2),
                 "hand_cm": -1.0,
                 "rep": rep_idx,
-                "left_snr_db": 0.0,
-                "right_snr_db": 0.0,
+                "left_snr_db": l_snr,
+                "right_snr_db": r_snr,
                 "engine_version": ENGINE_VERSION,
                 "vision_verified": "0",
                 "vision_score": 0.0,
@@ -731,9 +767,210 @@ class StudioManager:
             "trueLabel": bucket_key,
             "predictedBefore": predicted_before,
             "wasCorrect": was_correct,
+            "leftSnrDb": l_snr,
+            "rightSnrDb": r_snr,
             "liveFeedbackCount": stats_after["liveFeedbackCount"],
             "counts": stats_after["counts"],
             "totalClips": stats_after["totalClips"],
+        }
+
+    def save_live_directed(
+        self,
+        req: SaveLiveDirectedRequest,
+        burst: dict[str, Any] | None,
+        left_snr_db: float | None = None,
+        right_snr_db: float | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Saves an exact peak-centered live burst from hands-free Directed >=90% Vision trainer."""
+        from .features import center_burst_on_peak
+
+        is_hn = req.label == "hard_negative"
+        eff_label = "idle" if is_hn else req.label
+        if eff_label not in PING_GESTURES:
+            return 400, {"saved": False, "error": f"Invalid label '{req.label}'"}
+
+        source = req.source if req.source in ("directed_live_90", "shadow_gold_90") else "directed_live_90"
+        min_conf = max(0.90, req.minConfidence) if source == "shadow_gold_90" else req.minConfidence
+        if float(req.visionScore) < min_conf:
+            return 200, {
+                "saved": False,
+                "reason": "low_vision_confidence",
+                "detail": f"Vision {req.visionScore*100:.0f}% < {min_conf*100:.0f}% threshold",
+            }
+
+        with self._lock:
+            last_ring = self._ring[-1] if self._ring else None
+            ring_len = len(self._ring)
+            cal_db = self._calibrated_noise_db
+            cal_tier = self._calibrated_env_tier
+            cur_db = self._current_noise_db
+            cur_gated = self._current_noise_gated
+
+        l_snr = float(left_snr_db if left_snr_db is not None else (last_ring.left_snr_db if last_ring else 0.0))
+        r_snr = float(right_snr_db if right_snr_db is not None else (last_ring.right_snr_db if last_ring else 0.0))
+        if min(l_snr, r_snr) < float(req.minSnrDb):
+            return 200, {
+                "saved": False,
+                "reason": "low_snr",
+                "detail": f"SNR too low (L {l_snr:.0f} / R {r_snr:.0f} dB < {req.minSnrDb:.0f} dB)",
+                "leftSnrDb": round(l_snr, 1),
+                "rightSnrDb": round(r_snr, 1),
+            }
+
+        thresh_db = DISTURBANCE_DELTA_DB.get(cal_tier, 8.0)
+        if not is_hn and eff_label != "idle" and (cur_gated or (cur_db - cal_db) > thresh_db):
+            return 200, {
+                "saved": False,
+                "reason": "disturbance",
+                "detail": f"Ambient noise spike (+{cur_db - cal_db:.1f} dB)",
+                "noiseDeltaDb": round(cur_db - cal_db, 1),
+            }
+
+        used_live_burst = False
+        if burst is not None and np.asarray(burst["doppler_l"]).shape[0] == WINDOW_FRAMES:
+            dop_l = np.asarray(burst["doppler_l"], dtype=np.float32)
+            dop_r = np.asarray(burst["doppler_r"], dtype=np.float32)
+            z_fast = np.asarray(burst["complex_fast"], dtype=np.complex64)
+            room_mu = np.asarray(burst["room_mu"], dtype=np.float32)
+            room_sigma = np.asarray(burst["room_sigma"], dtype=np.float32)
+            dl_mu = float(burst["doppler_l_mu"])
+            dr_mu = float(burst["doppler_r_mu"])
+            env_tier = str(burst.get("envTier", cal_tier))
+            used_live_burst = True
+        elif ring_len >= WINDOW_FRAMES:
+            frames = self._slice_window(req.peakOffsetMs, use_latest_tail=(eff_label in ("hold", "idle") or is_hn))
+            if len(frames) < WINDOW_FRAMES:
+                return 409, {"saved": False, "error": "Ring buffer warming up"}
+            dop_l = np.stack([f.doppler_l for f in frames], axis=0).astype(np.float32)
+            dop_r = np.stack([f.doppler_r for f in frames], axis=0).astype(np.float32)
+            z_fast = np.stack([f.z_fast for f in frames], axis=0).astype(np.complex64)
+            last_f = frames[-1]
+            room_mu = last_f.room_mu
+            room_sigma = last_f.room_sigma
+            dl_mu = float(last_f.doppler_l_mu)
+            dr_mu = float(last_f.doppler_r_mu)
+            env_tier = str(cal_tier)
+            if eff_label != "hold" and eff_label != "idle" and not is_hn:
+                dop_l, dop_r, z_fast, _ = center_burst_on_peak(dop_l, dop_r, z_fast, dl_mu, dr_mu)
+        else:
+            return 409, {"saved": False, "error": "No live burst or ring buffer available"}
+
+        dl_o = np.sum(dop_l[:, :12], axis=1) + np.sum(dop_l[:, 20:], axis=1)
+        dr_o = np.sum(dop_r[:, :12], axis=1) + np.sum(dop_r[:, 20:], axis=1)
+        peak_ratio = round(float(np.max(np.maximum(dl_o / max(dl_mu, 1e-6), dr_o / max(dr_mu, 1e-6)))), 2)
+
+        has_vk = False
+        vk_arr = np.zeros((WINDOW_FRAMES, 4), dtype=np.float32)
+        if req.visionKinematics is not None:
+            cand = np.asarray(req.visionKinematics, dtype=np.float32)
+            if cand.shape == (WINDOW_FRAMES, 4) and np.all(np.isfinite(cand)):
+                vk_arr = cand
+                has_vk = True
+
+        room = _sanitize_token(req.room)
+        user = _sanitize_token(req.user)
+        sublabel = "hard_negative" if is_hn else eff_label
+        bucket_key = "hard_negative" if is_hn else eff_label
+        stats_before = self.get_dataset_stats(room=room, user=user, engine=ENGINE_VERSION)
+        rep_idx = int(stats_before["counts"].get(bucket_key, 0))
+        ts = int(time.time() * 1000)
+        tag = "dir90" if source == "directed_live_90" else "shg90"
+        clip_id = f"{room}_{user}_{tag}_{sublabel}_{rep_idx:03d}_{ts}"
+        rel_path = f"{room}/{eff_label}/{clip_id}.npz"
+        abs_path = self.recordings_dir / rel_path
+        abs_path.parent.mkdir(parents=True, exist_ok=True)
+
+        predicted_before = (req.predictedBefore or "").strip() or (
+            str(burst.get("predictedLabel", "idle")) if burst is not None else "idle"
+        )
+        was_correct = int(req.wasCorrect) if req.wasCorrect is not None else (1 if predicted_before == eff_label else 0)
+
+        np.savez_compressed(
+            abs_path,
+            doppler_l=dop_l,
+            doppler_r=dop_r,
+            complex_fast=z_fast,
+            complex_slow=np.zeros((WINDOW_FRAMES, max(1, z_fast.shape[1] // 2)), dtype=np.complex64),
+            subframe_kinematics=np.zeros((WINDOW_FRAMES, 4, 8), dtype=np.float32),
+            room_mu=room_mu,
+            room_sigma=room_sigma,
+            doppler_l_mu=np.float32(dl_mu),
+            doppler_r_mu=np.float32(dr_mu),
+            hand_cm_est=np.float32(-1.0),
+            active_environment=np.asarray(env_tier),
+            env_tier=np.asarray(env_tier),
+            disturbance_auto=np.asarray(0),
+            ambient_noise_db=np.float32(round(cur_db, 2)),
+            engine_version=np.asarray(ENGINE_VERSION),
+            vision_verified=np.asarray(bool(req.visionVerified)),
+            vision_score=np.float32(req.visionScore),
+            vision_hand_scale=np.float32(req.visionHandScale),
+            peak_offset_ms=np.float32(req.peakOffsetMs),
+            vision_kinematics=vk_arr,
+            has_vision_kinematics=np.asarray(has_vk),
+            source=np.asarray(source),
+            predicted_before=np.asarray(predicted_before),
+            was_correct=np.asarray(was_correct),
+        )
+        self._append_manifest_row(
+            {
+                "path": rel_path,
+                "label": eff_label,
+                "sublabel": sublabel,
+                "room": room,
+                "user": user,
+                "active_environment": env_tier,
+                "ambient_noise_db": round(cur_db, 2),
+                "hand_cm": -1.0,
+                "rep": rep_idx,
+                "left_snr_db": round(l_snr, 1),
+                "right_snr_db": round(r_snr, 1),
+                "engine_version": ENGINE_VERSION,
+                "vision_verified": "1" if req.visionVerified else "0",
+                "vision_score": round(float(req.visionScore), 3),
+                "env_tier": env_tier,
+                "disturbance_auto": "0",
+                "source": source,
+                "predicted_before": predicted_before,
+                "was_correct": str(was_correct),
+            }
+        )
+        with self._lock:
+            self._saved_stack.append((abs_path, rel_path, room, user))
+            self._clip_meta_by_path[rel_path] = {"peakRatio": peak_ratio, "timestamp": ts}
+            self._vk_flag_cache[rel_path] = has_vk
+
+        saved_clip = {
+            "clipId": clip_id,
+            "label": bucket_key,
+            "sublabel": sublabel,
+            "visionScore": round(float(req.visionScore), 3),
+            "envTier": env_tier,
+            "leftSnrDb": round(l_snr, 1),
+            "rightSnrDb": round(r_snr, 1),
+            "peakRatio": peak_ratio,
+            "timestamp": ts,
+            "source": source,
+            "disturbanceAuto": 0,
+        }
+        stats_after = self.get_dataset_stats(room=room, user=user, engine=ENGINE_VERSION)
+        return 200, {
+            "saved": True,
+            "usedLiveBurst": used_live_burst,
+            "clipId": clip_id,
+            "path": rel_path,
+            "envTier": env_tier,
+            "peakRatio": peak_ratio,
+            "leftSnrDb": round(l_snr, 1),
+            "rightSnrDb": round(r_snr, 1),
+            "source": source,
+            "predictedBefore": predicted_before,
+            "wasCorrect": was_correct,
+            "savedClip": saved_clip,
+            "counts": stats_after["counts"],
+            "totalClips": stats_after["totalClips"],
+            "directedGoldCount": stats_after["directedGoldCount"],
+            "recentClips": stats_after["recentClips"],
         }
 
     def save_clip(self, req: SaveClipRequest) -> tuple[int, dict[str, Any]]:

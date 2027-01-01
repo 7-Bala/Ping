@@ -133,6 +133,16 @@ def filter_gold_manifest(
         if exclude_shadow and src == "shadow_practice":
             excluded_shadow += 1
             continue
+        if exclude_shadow and src == "shadow_gold_90":
+            try:
+                vs_sg = float(row.get("vision_score") if row.get("vision_score") is not None else 0.0)
+                if np.isnan(vs_sg):
+                    vs_sg = 0.0
+            except (TypeError, ValueError):
+                vs_sg = 0.0
+            if vs_sg < 0.90:
+                excluded_shadow += 1
+                continue
         if sub == "hostel_ambient_auto" and lbl != "idle":
             excluded_low_q += 1
             continue
@@ -143,7 +153,7 @@ def filter_gold_manifest(
             continue
 
         q_score = 1.0
-        if lbl != "idle" and sub not in ("hard_negative", "hostel_ambient_auto") and src != "live_feedback":
+        if lbl != "idle" and sub not in ("hard_negative", "hostel_ambient_auto") and src not in ("live_feedback", "directed_live_90", "shadow_gold_90"):
             l_s = row.get("left_snr_db")
             r_s = row.get("right_snr_db")
             try:
@@ -174,6 +184,14 @@ def filter_gold_manifest(
         elif src == "live_feedback":
             # Human-verified `/` F-key bursts get highest priority
             q_score = 25.0
+        elif src in ("directed_live_90", "shadow_gold_90"):
+            try:
+                vs_dg = float(row.get("vision_score") if row.get("vision_score") is not None else 0.90)
+                if np.isnan(vs_dg):
+                    vs_dg = 0.90
+            except (TypeError, ValueError):
+                vs_dg = 0.90
+            q_score = 24.0 + vs_dg
         else:
             try:
                 vs = float(row.get("vision_score") if row.get("vision_score") is not None else 1.0)
@@ -779,7 +797,7 @@ def _fit_physics_head(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     mean = feats_tr.mean(axis=0).astype(np.float32)
     std = np.maximum(feats_tr.std(axis=0), 1e-4).astype(np.float32)
-    xn = (feats_tr - mean) / std
+    xn = np.clip((feats_tr - mean) / std, -5.0, 5.0)
     clf = LogisticRegression(C=float(c_val), max_iter=1500, class_weight="balanced")
     clf.fit(xn, y_tr)
     coef = np.asarray(clf.coef_, dtype=np.float32)
@@ -807,7 +825,7 @@ def _score_physics_head(
     coef: np.ndarray,
     intercept: np.ndarray,
 ) -> np.ndarray:
-    xn = (feats - mean) / std
+    xn = np.clip((feats - mean) / std, -5.0, 5.0)
     return (xn @ coef.T + intercept[None, :]).astype(np.float32)
 
 

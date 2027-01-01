@@ -9,7 +9,9 @@
   - **Raw Sonar Proof Drawer (`D`):** Environment selector (`Auto`/`Quiet`/`Balanced`/`Loud`), live **Classifier Switcher** (`PingNet Hybrid` ↔ `DSP Rules`), **Live 1-Shot Adapt** (`Capture Shot` + `Reset`), auto-reset **Viva Room Lock (2 shots/gesture)**, `Gate:` + `Doppler:` readout (including `Abstained (uncertain)` conformal cutoff status), **Fan Shield & TX Health** (`Fan Hz`, `SVD dB`, `NF ratio`, `Peak`/`IMD`), **`Live Feedback Mode (F)`** toggle, and footer link to **Training Studio ↗**.
   - **Dev Simulator Bar (`H`):** Includes `Live Sonar` / `Sim Override` toggle for `1`–`8` & `0` keyboard gesture previews.
 - **Cross-Modal Teacher-Student Training Studio (`/?studio=1`, Phases 7–9)** — Strictly lazy-loaded (`React.lazy()`) and completely excluded from the initial `/` bundle (**`0` MediaPipe imports, `0` `getUserMedia` calls on `/`**).
-  - **Guided Recording** | **Shadow Live Practice (Phase 9):** Mirrored 21-pt MediaPipe coach alongside a live `/ws/ping` sonar emoji inset; auto-detects gestures via pure-TS `classifyVisionGesture(frames)`, scores `±600 ms` agreement (`Live Agreement: X/Y`), and auto-saves mismatches (plus optional capped matches) with `(40, 4)` 3D **`vision_kinematics`** (`[vx, vy, vz_scale_vel, hand_scale]`) for multi-task distillation.
+  - **Guided Recording** | **Shadow Live Practice (Phases 9–9.4):** Mirrored 21-pt MediaPipe coach alongside a live `/ws/ping` sonar emoji inset with two sub-modes:
+    - **Directed Auto-Save (`≥ 90%`, default, hands-free):** Smart Live-Focus queue or Single Gesture directs you (`DO: WAVE · 4/15` + live Vision confidence bar with a marked `90%` line). Whenever Vision agrees with the directed target at **`≥ 90%`**, acoustic SNR `≥ 38 dB`, and count `< repsPerClass`, Ping automatically saves the exact peak-centered **live burst** + `(40, 4)` 3D `vision_kinematics` via `POST /api/studio/save-live-directed` (`source="directed_live_90"` — zero clicks!). Surfaces a **`Retrain Now (Deep M4)`** CTA after `>= 10` new Gold clips.
+    - **Freeform Shadow (`≥ 90%` opt-in, default OFF):** Read-only monitoring unless you explicitly enable `Auto-save ≥ 90% confident mismatches (Gold, capped)` (`source="shadow_gold_90"`). Legacy noisy `shadow_practice` clips remain excluded from Gold counts, room lock, and training (untouched on disk).
   - **Fan Clutter Bank, TX Check & Fast/Deep Optimize (Phase 9):** `Record 12 s Fan / Room Clutter` (`POST /api/studio/capture-clutter`), clickable **`TX` Volume / Clipping Check** pill (`POST /api/studio/volume-check`), and **`Fast Retrain (~45 s)`** vs **`Deep Optimize (M4 MPS, ~3–5 min)`** toggle (passing `--deep-optimize`).
   - **Phase 7.5–7.6 Guard & Live Canvas Coach:** Hostel disturbance guard (`+6 / +8 / +10 dB`, `noise_gated > 15%`), auto env-tier tagging, `Auto-salvage hostel noise → hard_negative`, per-user `localStorage` auto-resume, silent 60 FPS Canvas 2D ghost guides + instant right-panel sync, and full Readiness Scorecard (`5-Fold F1`, `HN Idle FPR`, per-class chips, `Top Up Weak (<85%)`).
 - **`backend/` (Phases 2–9 Engine)** — Lean Python 3.13 + FastAPI + WebSocket (`ws://localhost:8000/ws/ping`) server (**zero PyTorch dependency** — runs pure `numpy` + `scipy` + `onnxruntime` CPU inference):
@@ -103,13 +105,13 @@ ml/.venv/bin/python -m ping_ml.phase6_eval \
 ## Verification
 
 ```bash
-# Backend (40 tests: DSP, fan/SVD shield, txHealth, feedback/clutter, NeuroKit2, ONNX parity, conformal & Studio)
+# Backend (43 tests: DSP, fan/SVD shield, txHealth, directed Gold live-burst, feedback/clutter, NeuroKit2, ONNX parity, conformal & Studio)
 backend/.venv/bin/pytest -v backend/tests
 
-# ML (17 tests: shared tensor contract, distillation, ensemble ONNX, clutter mixing, conformal, RobuCIR & readiness)
+# ML (18 tests: Gold filter, shared tensor contract, distillation, ensemble ONNX, clutter mixing, conformal, RobuCIR & readiness)
 ml/.venv/bin/pytest -v ml/tests
 
-# Frontend (typecheck, 28 unit tests & production build)
+# Frontend (typecheck, 31 unit tests & production build)
 cd web && npx tsc --noEmit && npm test && npm run build
 ```
 

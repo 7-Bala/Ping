@@ -26,6 +26,7 @@ from .studio import (
     LiveFeedbackRequest,
     RetrainRequest,
     SaveClipRequest,
+    SaveLiveDirectedRequest,
     StudioManager,
 )
 from .tracker import HandAndPresenceTracker
@@ -576,7 +577,32 @@ def create_app(
                     burst = runtime.onnx_classifier.snapshot_latest_window(
                         env_tier=runtime.studio.calibrated_env_tier
                     )
-        code, payload = runtime.studio.save_live_burst(req, burst)
+        code, payload = runtime.studio.save_live_burst(
+            req,
+            burst,
+            left_snr_db=runtime.engine.left_snr_db,
+            right_snr_db=runtime.engine.right_snr_db,
+        )
+        return JSONResponse(status_code=code, content=payload)
+
+    @app.post("/api/studio/save-live-directed")
+    async def studio_save_live_directed(req: SaveLiveDirectedRequest) -> JSONResponse:
+        burst = None
+        if runtime.onnx_classifier is not None:
+            if req.burstId:
+                burst = runtime.onnx_classifier.get_burst(req.burstId)
+            if burst is None:
+                burst = runtime.onnx_classifier.get_burst()
+            if burst is not None:
+                # Only reuse the cached live burst if it happened within the last 2.0 s
+                if (time.time() * 1000.0 - float(burst.get("timestampMs", 0))) > 2000.0:
+                    burst = None
+        code, payload = runtime.studio.save_live_directed(
+            req,
+            burst,
+            left_snr_db=runtime.engine.left_snr_db,
+            right_snr_db=runtime.engine.right_snr_db,
+        )
         return JSONResponse(status_code=code, content=payload)
 
     @app.post("/api/studio/capture-clutter")

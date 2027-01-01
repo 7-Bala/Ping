@@ -202,3 +202,17 @@ def test_filter_gold_manifest_excludes_shadow_and_low_quality(tmp_path: Path) ->
     # Non-destructive: every file remains untouched on disk
     for rel in df["path"].tolist():
         assert (tmp_path / rel).is_file()
+
+    # Phase 9.4: directed_live_90 and shadow_gold_90 (>= 0.90) are Gold; < 0.90 shadow_gold_90 is excluded
+    _save_npz("r/wave/dir90.npz", 0.001, 0.02, mu=0.01)
+    _save_npz("r/orbit/shg90_ok.npz", 0.001, 0.02, mu=0.01)
+    _save_npz("r/orbit/shg90_low.npz", 0.001, 0.02, mu=0.01)
+    df2 = pd.DataFrame([
+        {"path": "r/wave/dir90.npz", "label": "wave", "sublabel": "wave", "source": "directed_live_90", "left_snr_db": 55.0, "right_snr_db": 58.0, "vision_verified": 1, "vision_score": 0.96},
+        {"path": "r/orbit/shg90_ok.npz", "label": "orbit", "sublabel": "orbit", "source": "shadow_gold_90", "left_snr_db": 52.0, "right_snr_db": 55.0, "vision_verified": 1, "vision_score": 0.92},
+        {"path": "r/orbit/shg90_low.npz", "label": "orbit", "sublabel": "orbit", "source": "shadow_gold_90", "left_snr_db": 52.0, "right_snr_db": 55.0, "vision_verified": 1, "vision_score": 0.88},
+        {"path": "r/wave/shadow_wave.npz", "label": "wave", "sublabel": "wave", "source": "shadow_practice", "left_snr_db": 55.0, "right_snr_db": 55.0, "vision_verified": 1, "vision_score": 0.95},
+    ])
+    gold2, stats2 = filter_gold_manifest(df2, tmp_path, exclude_shadow=True)
+    assert set(gold2["path"].tolist()) == {"r/wave/dir90.npz", "r/orbit/shg90_ok.npz"}
+    assert stats2["excluded_shadow_count"] == 2

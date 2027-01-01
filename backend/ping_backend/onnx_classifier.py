@@ -705,7 +705,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
                     guard_ratio=guard_arr, align_motion=False,
                 )
                 if pv.size == self._phys_mean.size:
-                    pv_n = (pv - self._phys_mean) / self._phys_std
+                    pv_n = np.clip((pv - self._phys_mean) / self._phys_std, -5.0, 5.0)
                     ph_logits = (pv_n @ self._phys_coef.T + self._phys_intercept).astype(np.float32)
                     base_blended = base_blended + w_ph * _unit_scale(ph_logits)
                 if (
@@ -810,7 +810,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
         )
         if pv.size != self._phys_mean.size:
             return None
-        pv_n = (pv - self._phys_mean) / self._phys_std
+        pv_n = np.clip((pv - self._phys_mean) / self._phys_std, -5.0, 5.0)
         ph_logits = (pv_n @ self._phys_coef.T + self._phys_intercept).astype(np.float32)
         ph_scaled = (ph_logits / (float(np.std(ph_logits)) + 1e-6)) * 2.4
         probs = _np_softmax(ph_scaled.astype(np.float32))

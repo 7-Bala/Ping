@@ -3,6 +3,7 @@ import {
   STUDIO_TARGET_CUES,
   classifyVisionGesture,
   computeFrameMetrics,
+  evaluateDirectedAutoSaveGate,
   evaluateLiveProgress,
   evaluateRep,
   extractVisionKinematics,
@@ -86,6 +87,7 @@ interface SavedClipSummary {
   rightSnrDb: number;
   peakRatio: number;
   timestamp: number;
+  source?: string;
   disturbanceAuto?: number;
 }
 
@@ -127,6 +129,7 @@ interface DatasetStats {
   excludedLowQualityCount?: number;
   rawTotalClips?: number;
   goldOnly?: boolean;
+  directedGoldCount?: number;
   recentClips?: SavedClipSummary[];
   envTierCounts?: Record<string, number>;
   userCounts?: Record<string, number>;
@@ -303,16 +306,35 @@ function formatClipLabel(rawLabel: string): string {
 }
 
 function clipToLogEntry(clip: SavedClipSummary): RepLogEntry {
-  const pct = Math.round((clip.visionScore ?? 1) * 100);
-  const snr = Math.round(clip.rightSnrDb || clip.leftSnrDb || 0);
-  const tag = clip.disturbanceAuto ? ' · auto' : '';
+  const isManual = clip.source === 'live_feedback' && (clip.visionScore ?? 0) === 0;
+  const scorePart = isManual ? 'Manual' : `${Math.round((clip.visionScore ?? 1) * 100)}%`;
+  const hasSnr = (clip.leftSnrDb ?? 0) > 0 || (clip.rightSnrDb ?? 0) > 0;
+  const snrPart = hasSnr ? ` · ${Math.round(clip.rightSnrDb || clip.leftSnrDb || 0)} dB` : '';
+  const srcTag =
+    clip.source === 'directed_live_90'
+      ? ' · dir90'
+      : clip.source === 'shadow_gold_90'
+        ? ' · shg90'
+        : clip.disturbanceAuto
+          ? ' · auto'
+          : '';
   return {
     id: `clip-${clip.clipId}`,
     clipId: clip.clipId,
     kind: 'ok',
-    text: `${formatClipLabel(clip.label)} · ${pct}% · ${snr} dB · ${clip.envTier}${tag}`,
+    text: `${formatClipLabel(clip.label)} · ${scorePart}${snrPart} · ${clip.envTier}${srcTag}`,
   };
 }
+
+const DIRECTED_PRIORITY_ORDER: StudioTargetKey[] = [
+  'wave',
+  'orbit',
+  'swipe',
+  'pull',
+  'hold',
+  'push',
+  'double_tap',
+];
 
 export default function TrainingStudio() {
   const params = new URLSearchParams(window.location.search);
@@ -367,9 +389,22 @@ export default function TrainingStudio() {
   const [clutterNote, setClutterNote] = useState<string | null>(null);
   const [volumeNote, setVolumeNote] = useState<string | null>(null);
   const [shadowActive, setShadowActive] = useState(false);
-  // Phase 9.3: BOTH Shadow auto-save toggles default strictly OFF (read-only monitoring)
+  // Phase 9.4: Hands-free Directed >=90% trainer (default) + Freeform Shadow opt-in (default OFF)
+  const [shadowSubMode, setShadowSubMode] = useState<'directed' | 'freeform'>('directed');
+  const [directedQueueMode, setDirectedQueueMode] = useState<'smart' | 'single'>('smart');
+  const [directedThreshold, setDirectedThreshold] = useState<number>(0.90);
+  const [directedTarget, setDirectedTarget] = useState<StudioTargetKey>('wave');
+  const [directedSavedCount, setDirectedSavedCount] = useState<number>(0);
+  const [lastVisionConf, setLastVisionConf] = useState<number>(0);
+  const [freeformSaveGold90, setFreeformSaveGold90] = useState(false);
   const [shadowSaveMismatches, setShadowSaveMismatches] = useState(false);
   const [shadowSaveMatches, setShadowSaveMatches] = useState(false);
+  const directedTargetRef = useRef<StudioTargetKey>('wave');
+  const directedThresholdRef = useRef<number>(0.90);
+  const shadowSubModeRef = useRef<'directed' | 'freeform'>('directed');
+  const directedQueueModeRef = useRef<'smart' | 'single'>('smart');
+  const singleTargetRef = useRef<StudioTargetKey>('wave');
+  const healthRef = useRef<HealthInfo | null>(null);
   const [lastShadowVerdict, setLastShadowVerdict] = useState<{
     visionGesture: StudioTargetKey;
     visionScore: number;
@@ -546,6 +581,30 @@ export default function TrainingStudio() {
   useEffect(() => {
     statsRef.current = stats;
   }, [stats]);
+
+  useEffect(() => {
+    directedTargetRef.current = directedTarget;
+  }, [directedTarget]);
+
+  useEffect(() => {
+    directedThresholdRef.current = directedThreshold;
+  }, [directedThreshold]);
+
+  useEffect(() => {
+    shadowSubModeRef.current = shadowSubMode;
+  }, [shadowSubMode]);
+
+  useEffect(() => {
+    directedQueueModeRef.current = directedQueueMode;
+  }, [directedQueueMode]);
+
+  useEffect(() => {
+    singleTargetRef.current = singleTarget;
+  }, [singleTarget]);
+
+  useEffect(() => {
+    healthRef.current = health;
+  }, [health]);
 
   // Auto-scroll active target row into view when capturing/recording
   useEffect(() => {
@@ -1033,6 +1092,111 @@ export default function TrainingStudio() {
     [apiBase, prependRepLog, room, triggerFlash, triggerRowSavedFlash, user],
   );
 
+  const pickNextDirectedTarget = useCallback(
+    (countsMap: Record<StudioTargetKey, number> | undefined, history: ShadowRecord[], current: StudioTargetKey): StudioTargetKey => {
+      if (directedQueueModeRef.current === 'single') return singleTargetRef.current;
+      const cap = repsPerClassRef.current;
+      const needing = DIRECTED_PRIORITY_ORDER.filter((g) => (countsMap?.[g] ?? 0) < cap);
+      const pool = needing.length > 0 ? needing : DIRECTED_PRIORITY_ORDER;
+      // Rotate cleanly to next gesture needing reps or with lowest recent agreement
+      const curIdx = pool.indexOf(current);
+      if (curIdx >= 0 && pool.length > 1) {
+        return pool[(curIdx + 1) % pool.length]!;
+      }
+      const scored = pool.map((g) => {
+        const recent = history.filter((h) => h.visionGesture === g).slice(0, 6);
+        const acc = recent.length > 0 ? recent.filter((h) => h.matched).length / recent.length : 0;
+        const cnt = countsMap?.[g] ?? 0;
+        return { g, score: cnt + acc * 10 };
+      });
+      scored.sort((a, b) => a.score - b.score);
+      return scored[0]!.g;
+    },
+    [],
+  );
+
+  const saveDirectedGoldClip = useCallback(
+    async (
+      target: StudioTargetKey,
+      visionScore: number,
+      sonarPick: SonarPredEvent,
+      matched: boolean,
+      frames: LandmarkFrame[],
+      source: 'directed_live_90' | 'shadow_gold_90',
+    ): Promise<boolean> => {
+      const vk = extractVisionKinematics(frames, 0, 40);
+      const res = await fetch(`${apiBase}/api/studio/save-live-directed`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          room,
+          user,
+          label: target,
+          predictedBefore: sonarPick.gesture,
+          wasCorrect: matched ? 1 : 0,
+          visionScore,
+          visionHandScale: 0.20,
+          visionVerified: true,
+          visionKinematics: vk,
+          source,
+          minConfidence: source === 'shadow_gold_90' ? Math.max(0.90, directedThresholdRef.current) : directedThresholdRef.current,
+          minSnrDb: 38.0,
+          burstId: sonarPick.lastBurstId ?? null,
+          peakOffsetMs: 0,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.saved) {
+        if (mountedRef.current) {
+          setBannerText(`Skipped auto-save · ${STUDIO_LABELS[target]}`);
+          setBannerSub(String(data.detail || data.error || data.reason || 'Acoustic gate'));
+        }
+        return false;
+      }
+
+      const savedClip = data.savedClip as SavedClipSummary | undefined;
+      setStats((prev) => ({
+        room: prev?.room ?? room,
+        user: prev?.user ?? user,
+        engineVersion: prev?.engineVersion ?? 'phase6_100hz',
+        counts: (data.counts as Record<StudioTargetKey, number> | undefined) ?? prev?.counts ?? {
+          idle: 0, hard_negative: 0, wave: 0, push: 0, pull: 0, hold: 0, double_tap: 0, orbit: 0, swipe: 0,
+        },
+        totalClips: typeof data.totalClips === 'number' ? data.totalClips : (prev?.totalClips ?? 0) + 1,
+        directedGoldCount: typeof data.directedGoldCount === 'number' ? data.directedGoldCount : prev?.directedGoldCount,
+        excludedShadowCount: prev?.excludedShadowCount,
+        excludedLowQualityCount: prev?.excludedLowQualityCount,
+        recentClips: data.recentClips ?? prev?.recentClips,
+        envTierCounts: prev?.envTierCounts,
+        userCounts: prev?.userCounts,
+        calibratedEnvTier: prev?.calibratedEnvTier,
+        calibratedNoiseDb: prev?.calibratedNoiseDb,
+        roomsPresent: prev?.roomsPresent ?? [room],
+        minPerClass: prev?.minPerClass ?? 6,
+        recommendedPerClass: prev?.recommendedPerClass ?? 15,
+        readyToTrain: prev?.readyToTrain ?? false,
+        canUndo: true,
+        readiness: prev?.readiness ?? null,
+      }));
+      setSavedCounter((c) => c + 1);
+      setDirectedSavedCount((c) => c + 1);
+      triggerRowSavedFlash(target);
+      if (savedClip) prependRepLog(clipToLogEntry(savedClip));
+      const pct = Math.round(visionScore * 100);
+      const fixLabel = matched
+        ? `Confirmed Sonar (${STUDIO_LABELS[target]})`
+        : `Fixed Sonar Miss (${STUDIO_LABELS[sonarPick.gesture]} → ${STUDIO_LABELS[target]})`;
+      setPhase('saved');
+      setBannerText(`✓ Auto-Saved Gold (${pct}% Vision) · ${fixLabel}`);
+      setBannerSub(
+        `${data.usedLiveBurst ? 'Exact live burst' : 'Peak-aligned ring'} · L ${data.leftSnrDb} / R ${data.rightSnrDb} dB · ${formatTierName(data.envTier || 'balanced')}`,
+      );
+      triggerFlash('saved', `✓ Auto-Saved Gold (${pct}%)`, fixLabel);
+      return true;
+    },
+    [apiBase, prependRepLog, room, triggerFlash, triggerRowSavedFlash, user],
+  );
+
   const gradeShadowTrial = useCallback(
     async (
       visionGesture: StudioTargetKey,
@@ -1048,7 +1212,6 @@ export default function TrainingStudio() {
       const recent = shadowRecentSonarRef.current.filter(
         (e) => e.tsMs >= winStart && e.tsMs <= winEnd,
       );
-      // Prefer the strongest non-idle sonar event inside [visionStart - 300ms, visionEnd + 700ms]
       let bestActive: SonarPredEvent | null = null;
       for (const e of recent) {
         if (e.gesture !== 'idle') {
@@ -1066,6 +1229,7 @@ export default function TrainingStudio() {
       const matched = sonarPick.gesture === visionGesture;
 
       if (mountedRef.current) {
+        setLastVisionConf(visionConfidence);
         if (sonarPick.gesture !== 'idle') {
           shadowHoldRef.current = { ev: sonarPick, untilMs: nowWall + 1200 };
           setShadowSonar(sonarPick);
@@ -1077,13 +1241,96 @@ export default function TrainingStudio() {
           sonarConf: sonarPick.confidence,
           matched,
         });
-        setShadowHistory((prev) =>
-          [{ visionGesture, sonarGesture: sonarPick.gesture, matched, tsMs: nowWall }, ...prev].slice(0, 40),
-        );
       }
 
+      const nextHistory: ShadowRecord[] = [
+        { visionGesture, sonarGesture: sonarPick.gesture, matched, tsMs: nowWall },
+        ...shadowHistory,
+      ].slice(0, 40);
+      if (mountedRef.current) setShadowHistory(nextHistory);
+
+      const h = healthRef.current;
+      const minSnr = h ? Math.min(h.leftSnrDb, h.rightSnrDb) : null;
       const cap = repsPerClassRef.current;
+
+      // Sub-Mode A: Hands-Free Directed Auto-Save (>= 90% double-lock)
+      if (shadowSubModeRef.current === 'directed') {
+        const tgt = directedTargetRef.current;
+        const evalFallback =
+          visionGesture !== tgt && (tgt === 'hold' || tgt === 'pull' || tgt === 'double_tap')
+            ? evaluateRep(tgt, frames)
+            : null;
+        const curCount = statsRef.current?.counts[tgt] ?? 0;
+        const gate = evaluateDirectedAutoSaveGate({
+          directedTarget: tgt,
+          visionGesture,
+          visionConfidence,
+          currentCount: curCount,
+          repsPerClass: cap,
+          minConfidence: directedThresholdRef.current,
+          minSnrDb: minSnr,
+          snrFloorDb: 38.0,
+          targetedEvalValid: evalFallback?.valid,
+          targetedEvalScore: evalFallback?.score,
+        });
+        if (gate.shouldSave) {
+          const savedOk = await saveDirectedGoldClip(
+            tgt,
+            gate.effectiveScore,
+            sonarPick,
+            sonarPick.gesture === tgt,
+            frames,
+            'directed_live_90',
+          );
+          if (savedOk && mountedRef.current) {
+            const nextTgt = pickNextDirectedTarget(statsRef.current?.counts, nextHistory, tgt);
+            setDirectedTarget(nextTgt);
+          }
+        } else if (mountedRef.current) {
+          const thPct = Math.round(directedThresholdRef.current * 100);
+          if (gate.reason === 'wrong_label') {
+            setBannerText(`Target ${STUDIO_LABELS[tgt]} — saw ${STUDIO_LABELS[visionGesture]} (${Math.round(visionConfidence * 100)}%)`);
+            setBannerSub('Not saved — perform the directed gesture to auto-save Gold data.');
+          } else if (gate.reason === 'low_confidence') {
+            setBannerText(`${STUDIO_LABELS[tgt]} ${Math.round(gate.effectiveScore * 100)}% < ${thPct}% threshold`);
+            setBannerSub('Not saved — repeat cleanly inside the sweet-spot box.');
+          } else if (gate.reason === 'cap_reached') {
+            setBannerText(`${STUDIO_LABELS[tgt]} full (${curCount}/${cap}) — skipped auto-save`);
+            setDirectedTarget(pickNextDirectedTarget(statsRef.current?.counts, nextHistory, tgt));
+          } else if (gate.reason === 'low_snr') {
+            setBannerText(`Low SNR (${Math.round(minSnr ?? 0)} dB < 38 dB) — skipped auto-save`);
+            setBannerSub('Raise speaker volume to ~70–80% or tilt laptop toward you.');
+          }
+        }
+        return;
+      }
+
+      // Sub-Mode B: Freeform Shadow (opt-in Gold >= 90% mismatches)
       const currentCount = statsRef.current?.counts[visionGesture] ?? 0;
+      if (freeformSaveGold90 && !matched) {
+        const gate = evaluateDirectedAutoSaveGate({
+          directedTarget: visionGesture,
+          visionGesture,
+          visionConfidence,
+          currentCount,
+          repsPerClass: cap,
+          minConfidence: Math.max(0.90, directedThresholdRef.current),
+          minSnrDb: minSnr,
+          snrFloorDb: 38.0,
+        });
+        if (gate.shouldSave) {
+          await saveDirectedGoldClip(
+            visionGesture,
+            visionConfidence,
+            sonarPick,
+            false,
+            frames,
+            'shadow_gold_90',
+          );
+        }
+        return;
+      }
+
       const wantsMismatchSave = !matched && shadowSaveMismatches;
       const wantsMatchSave = matched && shadowSaveMatches && shadowAutoMatchesSavedRef.current < 15;
       if ((wantsMismatchSave || wantsMatchSave) && currentCount >= cap) {
@@ -1114,7 +1361,15 @@ export default function TrainingStudio() {
         );
       }
     },
-    [saveVerifiedClip, shadowSaveMatches, shadowSaveMismatches],
+    [
+      freeformSaveGold90,
+      pickNextDirectedTarget,
+      saveDirectedGoldClip,
+      saveVerifiedClip,
+      shadowHistory,
+      shadowSaveMatches,
+      shadowSaveMismatches,
+    ],
   );
 
   useEffect(() => {
@@ -1607,6 +1862,28 @@ export default function TrainingStudio() {
                 {zoneLabel(liveZone)}
               </span>
             </div>
+            {studioMode === 'shadow' && shadowSubMode === 'directed' && (
+              <div className="directed-prompt-chip" data-testid="directed-prompt-chip">
+                <span className="directed-prompt-title">
+                  DO: {STUDIO_LABELS[directedTarget].toUpperCase()} · {stats?.counts[directedTarget] ?? 0}/{repsPerClass}
+                </span>
+                <span className="directed-prompt-cue">{STUDIO_TARGET_CUES[directedTarget]}</span>
+                <div className="directed-conf-wrap">
+                  <div className="directed-conf-track">
+                    <div
+                      className={`directed-conf-fill ${lastVisionConf >= directedThreshold ? 'is-gold' : ''}`}
+                      style={{ width: `${Math.round(Math.min(1, Math.max(0, lastVisionConf)) * 100)}%` }}
+                    />
+                    <div
+                      className="directed-conf-mark"
+                      style={{ left: `${Math.round(directedThreshold * 100)}%` }}
+                      title={`Auto-save threshold: ${Math.round(directedThreshold * 100)}%`}
+                    />
+                  </div>
+                  <span className="directed-conf-val">{Math.round(lastVisionConf * 100)}%</span>
+                </div>
+              </div>
+            )}
             {studioMode === 'shadow' && (
               <div className="shadow-inset" aria-label="Live Ping sonar prediction inset" data-testid="shadow-sonar-pill">
                 <img
@@ -1636,9 +1913,28 @@ export default function TrainingStudio() {
           {studioMode === 'shadow' && (
             <div className="shadow-panel" aria-label="Shadow Live Practice scorecard">
               <div className="studio-section-title">
-                <span data-testid="shadow-agreement">
-                  Live Agreement: {shadowMatched}/{shadowHistory.length}
-                </span>
+                <div className="studio-mode-switch" role="tablist" aria-label="Live trainer sub-mode">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={shadowSubMode === 'directed'}
+                    className={`studio-mode-btn ${shadowSubMode === 'directed' ? 'is-active' : ''}`}
+                    onClick={() => setShadowSubMode('directed')}
+                    data-testid="submode-directed-btn"
+                  >
+                    Directed Auto-Save (≥ {Math.round(directedThreshold * 100)}%)
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={shadowSubMode === 'freeform'}
+                    className={`studio-mode-btn ${shadowSubMode === 'freeform' ? 'is-active' : ''}`}
+                    onClick={() => setShadowSubMode('freeform')}
+                    data-testid="submode-freeform-btn"
+                  >
+                    Freeform Shadow
+                  </button>
+                </div>
                 <div className="studio-controls-row" style={{ gap: 6 }}>
                   <button
                     type="button"
@@ -1646,7 +1942,7 @@ export default function TrainingStudio() {
                     onClick={() => setShadowActive((a) => !a)}
                     data-testid="shadow-toggle-btn"
                   >
-                    {shadowActive ? 'Pause Shadow' : 'Start Shadow Practice'}
+                    {shadowActive ? 'Pause' : 'Start'}
                   </button>
                   <button
                     type="button"
@@ -1658,6 +1954,44 @@ export default function TrainingStudio() {
                   </button>
                 </div>
               </div>
+
+              <div className="studio-section-title">
+                <span data-testid="shadow-agreement">
+                  Live Agreement: {shadowMatched}/{shadowHistory.length}
+                </span>
+                {shadowSubMode === 'directed' && (
+                  <div className="studio-controls-row" style={{ gap: 8 }}>
+                    <select
+                      aria-label="Directed queue mode"
+                      className="studio-input"
+                      style={{ width: 'auto', padding: '3px 7px', fontSize: 11.5 }}
+                      value={directedQueueMode}
+                      onChange={(e) => {
+                        const qm = e.target.value as 'smart' | 'single';
+                        setDirectedQueueMode(qm);
+                        if (qm === 'single') setDirectedTarget(singleTarget);
+                      }}
+                    >
+                      <option value="smart">Smart Live-Focus Queue</option>
+                      <option value="single">Single Gesture</option>
+                    </select>
+                    <label className="studio-toggle-label" style={{ fontSize: 11.5, gap: 5 }}>
+                      <span>≥ {Math.round(directedThreshold * 100)}%</span>
+                      <input
+                        type="range"
+                        min={85}
+                        max={98}
+                        step={1}
+                        value={Math.round(directedThreshold * 100)}
+                        onChange={(e) => setDirectedThreshold(Number(e.target.value) / 100)}
+                        aria-label="Directed auto-save Vision confidence threshold"
+                        style={{ width: 72 }}
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+
               <div className="shadow-compare-strip" data-testid="shadow-compare-strip">
                 <span>
                   Vision saw:{' '}
@@ -1696,29 +2030,48 @@ export default function TrainingStudio() {
                       : 'Paused'}
                 </span>
               </div>
-              <div className="studio-controls-row" style={{ gap: 14 }}>
-                <label className="studio-toggle-label">
-                  <input
-                    type="checkbox"
-                    checked={shadowSaveMismatches}
-                    onChange={(e) => setShadowSaveMismatches(e.target.checked)}
-                    data-testid="shadow-save-mismatches-checkbox"
-                  />
-                  <span>Save Mismatches Automatically</span>
-                </label>
-                <label className="studio-toggle-label">
-                  <input
-                    type="checkbox"
-                    checked={shadowSaveMatches}
-                    onChange={(e) => setShadowSaveMatches(e.target.checked)}
-                    data-testid="shadow-save-matches-checkbox"
-                  />
-                  <span>Auto-save matches (cap 15)</span>
-                </label>
-              </div>
-              <div className="studio-muted" data-testid="shadow-autosave-note">
-                Off by default — use &apos;/&apos; (F key) or Guided Recording for verified training data.
-              </div>
+
+              {shadowSubMode === 'directed' ? (
+                <div className="studio-muted" data-testid="directed-help-note">
+                  Hands-free: saves exact live burst automatically when Vision matches <strong>{STUDIO_LABELS[directedTarget]}</strong> at ≥ {Math.round(directedThreshold * 100)}% and SNR ≥ 38 dB.
+                </div>
+              ) : (
+                <>
+                  <div className="studio-controls-row" style={{ gap: 14, flexWrap: 'wrap' }}>
+                    <label className="studio-toggle-label">
+                      <input
+                        type="checkbox"
+                        checked={freeformSaveGold90}
+                        onChange={(e) => setFreeformSaveGold90(e.target.checked)}
+                        data-testid="freeform-gold90-checkbox"
+                      />
+                      <span>Auto-save ≥ 90% confident mismatches (Gold, capped)</span>
+                    </label>
+                    <label className="studio-toggle-label">
+                      <input
+                        type="checkbox"
+                        checked={shadowSaveMismatches}
+                        onChange={(e) => setShadowSaveMismatches(e.target.checked)}
+                        data-testid="shadow-save-mismatches-checkbox"
+                      />
+                      <span>Save Mismatches Automatically</span>
+                    </label>
+                    <label className="studio-toggle-label">
+                      <input
+                        type="checkbox"
+                        checked={shadowSaveMatches}
+                        onChange={(e) => setShadowSaveMatches(e.target.checked)}
+                        data-testid="shadow-save-matches-checkbox"
+                      />
+                      <span>Auto-save matches (cap 15)</span>
+                    </label>
+                  </div>
+                  <div className="studio-muted" data-testid="shadow-autosave-note">
+                    Off by default — use &apos;/&apos; (F key) or Directed Auto-Save for verified training data.
+                  </div>
+                </>
+              )}
+
               {shadowPerGesture.length > 0 ? (
                 <div className="scorecard-chips">
                   {shadowPerGesture.map((row) => (
@@ -1730,13 +2083,24 @@ export default function TrainingStudio() {
                     </span>
                   ))}
                 </div>
-              ) : (
-                <div className="studio-muted">
-                  Click Start Shadow Practice first — paused by default so adjusting your laptop never saves junk clips.
-                </div>
+              ) : null}
+
+              {directedSavedCount >= 10 && (
+                <button
+                  type="button"
+                  className="studio-btn studio-btn-accent directed-retrain-cta"
+                  disabled={retrain.status === 'running'}
+                  onClick={() => {
+                    setDeepOptimize(true);
+                    void handleRetrain();
+                  }}
+                >
+                  Retrain Now (Deep M4) · {directedSavedCount} new Gold live clips
+                </button>
               )}
+
               {mockMode && (
-                <div className="studio-controls-row">
+                <div className="studio-controls-row" style={{ flexWrap: 'wrap', gap: 6 }}>
                   <button
                     type="button"
                     className="studio-btn"
@@ -1744,12 +2108,40 @@ export default function TrainingStudio() {
                     onClick={() =>
                       void gradeShadowTrial(
                         'wave',
-                        0.91,
+                        0.85,
                         generateSyntheticRep('wave', 1500, 32, false),
                       )
                     }
                   >
-                    Sim Shadow Trial (Wave)
+                    Sim 85% Wave
+                  </button>
+                  <button
+                    type="button"
+                    className="studio-btn"
+                    disabled={!shadowActive}
+                    onClick={() =>
+                      void gradeShadowTrial(
+                        'push',
+                        0.96,
+                        generateSyntheticRep('push', 1500, 32, false),
+                      )
+                    }
+                  >
+                    Sim 96% Push
+                  </button>
+                  <button
+                    type="button"
+                    className="studio-btn"
+                    disabled={!shadowActive}
+                    onClick={() =>
+                      void gradeShadowTrial(
+                        'wave',
+                        0.96,
+                        generateSyntheticRep('wave', 1500, 32, false),
+                      )
+                    }
+                  >
+                    Sim 96% Wave
                   </button>
                 </div>
               )}

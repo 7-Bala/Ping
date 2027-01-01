@@ -1013,3 +1013,63 @@ export function classifyVisionGesture(
   }
   return null;
 }
+
+export interface DirectedGateInput {
+  directedTarget: StudioTargetKey;
+  visionGesture: StudioTargetKey;
+  visionConfidence: number;
+  currentCount: number;
+  repsPerClass: number;
+  minConfidence?: number; // default 0.90
+  minSnrDb?: number | null; // optional acoustic SNR check (>= 38 dB)
+  snrFloorDb?: number; // default 38 dB
+  targetedEvalValid?: boolean; // optional evaluateRep fallback for hold/pull/double_tap
+  targetedEvalScore?: number;
+}
+
+export interface DirectedGateResult {
+  shouldSave: boolean;
+  matchedDirected: boolean;
+  effectiveScore: number;
+  reason: 'ok' | 'wrong_label' | 'low_confidence' | 'cap_reached' | 'low_snr';
+}
+
+/**
+ * Pure double-lock Gold auto-save gate for Phase 9.4 Directed Live Trainer.
+ * Auto-saves ONLY when Vision agrees with the directed target, confidence >= minConfidence
+ * (default 90%), current class count < repsPerClass, and acoustic SNR >= 38 dB (when provided).
+ */
+export function evaluateDirectedAutoSaveGate(input: DirectedGateInput): DirectedGateResult {
+  const minConf = input.minConfidence ?? 0.90;
+  const snrFloor = input.snrFloorDb ?? 38.0;
+  const isFallbackPose =
+    input.directedTarget === 'hold' ||
+    input.directedTarget === 'pull' ||
+    input.directedTarget === 'double_tap';
+  const directMatch = input.visionGesture === input.directedTarget;
+  const fallbackMatch =
+    !directMatch &&
+    isFallbackPose &&
+    Boolean(input.targetedEvalValid) &&
+    (input.targetedEvalScore ?? 0) >= minConf;
+  const matchedDirected = directMatch || fallbackMatch;
+  const effectiveScore = directMatch
+    ? input.visionConfidence
+    : fallbackMatch
+      ? (input.targetedEvalScore ?? 0)
+      : input.visionConfidence;
+
+  if (!matchedDirected) {
+    return { shouldSave: false, matchedDirected: false, effectiveScore, reason: 'wrong_label' };
+  }
+  if (effectiveScore < minConf) {
+    return { shouldSave: false, matchedDirected: true, effectiveScore, reason: 'low_confidence' };
+  }
+  if (input.currentCount >= input.repsPerClass) {
+    return { shouldSave: false, matchedDirected: true, effectiveScore, reason: 'cap_reached' };
+  }
+  if (typeof input.minSnrDb === 'number' && input.minSnrDb > 0 && input.minSnrDb < snrFloor) {
+    return { shouldSave: false, matchedDirected: true, effectiveScore, reason: 'low_snr' };
+  }
+  return { shouldSave: true, matchedDirected: true, effectiveScore, reason: 'ok' };
+}

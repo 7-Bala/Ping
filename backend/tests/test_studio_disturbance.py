@@ -300,3 +300,85 @@ def test_dataset_stats_gold_only_excludes_shadow_and_low_snr(tmp_path: Path) -> 
     # Files remain untouched on disk
     assert (mgr.recordings_dir / "rm/orbit/sh0.npz").is_file()
     assert (mgr.recordings_dir / "rm/wave/low0.npz").is_file()
+
+
+def test_save_live_directed_gold_gates_and_real_feedback_snr(tmp_path: Path) -> None:
+    rec_dir = tmp_path / "recordings"
+    cfg = SonarConfig(
+        warmup_frames=4,
+        lock_frames=4,
+        startup_calibration_sec=0.0,
+        mock_audio=True,
+        recordings_dir=str(rec_dir),
+        readiness_path=str(tmp_path / "readiness.json"),
+        live_room_profile_path=str(tmp_path / "live_room_profile.npz"),
+    )
+    app = create_app(cfg)
+    rt = app.state.runtime
+    rt.studio.set_calibration_baseline(-60.0, env_tier="quiet")
+    _push_synthetic_frames(rt.studio, count=45, ambient_db=-60.0, active_env="quiet", t0_ms=40_000.0)
+    # Seed non-zero live SNR values on engine/ring
+    rt.engine._last_left_snr_db = 54.2
+    rt.engine._last_right_snr_db = 58.6
+
+    vk = [[0.1, -0.05, 0.02, 0.21]] * 40
+    with TestClient(app) as client:
+        # 1. Rejects < 90% in directed_live_90
+        r_low = client.post(
+            "/api/studio/save-live-directed",
+            json={
+                "room": "rm_dir", "user": "bala", "label": "wave",
+                "visionScore": 0.85, "minConfidence": 0.90, "visionKinematics": vk,
+                "source": "directed_live_90", "predictedBefore": "orbit", "wasCorrect": 0,
+            },
+        )
+        assert r_low.status_code == 200 and r_low.json()["saved"] is False
+        assert r_low.json()["reason"] == "low_vision_confidence"
+
+        # 2. Rejects low SNR (< 38 dB)
+        rt.engine._last_left_snr_db = 31.0
+        r_snr = client.post(
+            "/api/studio/save-live-directed",
+            json={
+                "room": "rm_dir", "user": "bala", "label": "wave",
+                "visionScore": 0.96, "minConfidence": 0.90, "minSnrDb": 38.0,
+                "visionKinematics": vk, "source": "directed_live_90",
+            },
+        )
+        assert r_snr.status_code == 200 and r_snr.json()["saved"] is False
+        assert r_snr.json()["reason"] == "low_snr"
+
+        # 3. Clean >= 90% directed clip saves as Gold with real SNR + 3D kinematics
+        rt.engine._last_left_snr_db = 54.2
+        r_ok = client.post(
+            "/api/studio/save-live-directed",
+            json={
+                "room": "rm_dir", "user": "bala", "label": "wave",
+                "visionScore": 0.96, "minConfidence": 0.90, "minSnrDb": 38.0,
+                "visionKinematics": vk, "source": "directed_live_90",
+                "predictedBefore": "orbit", "wasCorrect": 0,
+            },
+        )
+        assert r_ok.status_code == 200, r_ok.text
+        d_ok = r_ok.json()
+        assert d_ok["saved"] is True
+        assert d_ok["source"] == "directed_live_90"
+        assert d_ok["leftSnrDb"] >= 38.0 and d_ok["rightSnrDb"] >= 38.0
+        assert d_ok["directedGoldCount"] == 1
+        assert d_ok["counts"]["wave"] == 1
+
+        saved_npz = np.load(rec_dir / d_ok["path"], allow_pickle=False)
+        assert str(np.asarray(saved_npz["source"]).reshape(-1)[0]) == "directed_live_90"
+        assert bool(np.asarray(saved_npz["has_vision_kinematics"]).reshape(-1)[0]) is True
+
+        # 4. Also verify live_feedback stores real non-zero SNR
+        if rt.onnx_classifier is not None:
+            src = MockSonarSource(cfg, scripted=False, noise_profile="quiet", seed=9)
+            for i in range(54):
+                rt._step_once(src.next_frame(), timestamp=i * cfg.chirp_dur)
+        fb = client.post(
+            "/api/feedback/save-live-burst",
+            json={"burstId": None, "isCorrect": False, "trueLabel": "push", "room": "rm_dir", "user": "bala", "missed": True},
+        )
+        assert fb.status_code == 200 and fb.json()["saved"] is True
+        assert fb.json()["leftSnrDb"] > 0.0 and fb.json()["rightSnrDb"] > 0.0

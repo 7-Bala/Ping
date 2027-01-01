@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   classifyVisionGesture,
   computeFrameMetrics,
+  evaluateDirectedAutoSaveGate,
   evaluateLiveProgress,
   evaluateRep,
   extractVisionKinematics,
@@ -218,5 +219,56 @@ describe('gestureCoach (Phase 7 / 7.6 Teacher-Student verifier & live coach)', (
       };
     });
     expect(classifyVisionGesture(jitter)?.gesture).not.toBe('orbit');
+  });
+
+  it('enforces strict >=90% double-lock gate in evaluateDirectedAutoSaveGate', () => {
+    // 96% matching wave -> SAVE
+    const ok = evaluateDirectedAutoSaveGate({
+      directedTarget: 'wave', visionGesture: 'wave', visionConfidence: 0.96,
+      currentCount: 4, repsPerClass: 15, minConfidence: 0.90, minSnrDb: 54,
+    });
+    expect(ok.shouldSave).toBe(true);
+    expect(ok.reason).toBe('ok');
+
+    // 89% matching wave -> REJECT
+    const lowConf = evaluateDirectedAutoSaveGate({
+      directedTarget: 'wave', visionGesture: 'wave', visionConfidence: 0.89,
+      currentCount: 4, repsPerClass: 15, minConfidence: 0.90, minSnrDb: 54,
+    });
+    expect(lowConf.shouldSave).toBe(false);
+    expect(lowConf.reason).toBe('low_confidence');
+
+    // Wrong gesture at 98% -> REJECT
+    const wrong = evaluateDirectedAutoSaveGate({
+      directedTarget: 'wave', visionGesture: 'push', visionConfidence: 0.98,
+      currentCount: 4, repsPerClass: 15, minConfidence: 0.90, minSnrDb: 54,
+    });
+    expect(wrong.shouldSave).toBe(false);
+    expect(wrong.reason).toBe('wrong_label');
+
+    // Cap reached -> REJECT
+    const cap = evaluateDirectedAutoSaveGate({
+      directedTarget: 'wave', visionGesture: 'wave', visionConfidence: 0.97,
+      currentCount: 15, repsPerClass: 15, minConfidence: 0.90, minSnrDb: 54,
+    });
+    expect(cap.shouldSave).toBe(false);
+    expect(cap.reason).toBe('cap_reached');
+
+    // Low SNR -> REJECT
+    const lowSnr = evaluateDirectedAutoSaveGate({
+      directedTarget: 'wave', visionGesture: 'wave', visionConfidence: 0.97,
+      currentCount: 4, repsPerClass: 15, minConfidence: 0.90, minSnrDb: 32,
+    });
+    expect(lowSnr.shouldSave).toBe(false);
+    expect(lowSnr.reason).toBe('low_snr');
+
+    // Targeted evaluateRep fallback works for hold/pull/double_tap >= 90%
+    const holdFallback = evaluateDirectedAutoSaveGate({
+      directedTarget: 'hold', visionGesture: 'idle', visionConfidence: 0.2,
+      currentCount: 2, repsPerClass: 15, minConfidence: 0.90, minSnrDb: 50,
+      targetedEvalValid: true, targetedEvalScore: 0.92,
+    });
+    expect(holdFallback.shouldSave).toBe(true);
+    expect(holdFallback.effectiveScore).toBeCloseTo(0.92, 4);
   });
 });
