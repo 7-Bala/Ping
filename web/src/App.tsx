@@ -320,6 +320,9 @@ export function App() {
         className={`chrome-top-right ${hudHidden || sonarOpen ? 'is-hidden' : ''}`}
         aria-label="Stage controls"
       >
+        <a className="flat-text-trigger studio-link" href="/?studio=1">
+          Training Studio <span aria-hidden="true">→</span>
+        </a>
         <div className="colour-trigger-wrap">
           <button
             ref={colourBtnRef}

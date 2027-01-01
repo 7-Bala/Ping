@@ -59,12 +59,7 @@ class PingPipelineRuntime:
                 "onnx" if isinstance(classifier, PingNetONNXClassifier) and classifier.available else "dsp"
             )
         else:
-            self.onnx_classifier = PingNetONNXClassifier(
-                model_path=self.cfg.model_path,
-                proto_path=self.cfg.proto_path,
-                hybrid_bundle_path=self.cfg.hybrid_bundle_path,
-                live_room_profile_path=self.cfg.live_room_profile_path,
-            )
+            self.onnx_classifier = self._load_model()
             want_onnx = (self.cfg.classifier_mode or "onnx") == "onnx"
             if want_onnx and self.onnx_classifier.available:
                 self._classifier_mode = "onnx"
@@ -86,16 +81,31 @@ class PingPipelineRuntime:
             on_retrain_complete=self.reload_artifacts,
         )
 
-    def reload_artifacts(self) -> bool:
-        """Hot-reloads freshly exported `pingnet.onnx`, `hybrid_bundle.npz` & `prototypes.npz`."""
-        fresh = PingNetONNXClassifier(
-            model_path=self.cfg.model_path,
-            proto_path=self.cfg.proto_path,
-            hybrid_bundle_path=self.cfg.hybrid_bundle_path,
-            live_room_profile_path=self.cfg.live_room_profile_path,
+    def _load_model(self, run=None):
+        from pathlib import Path
+        from .model_registry import active, FILES
+        paths = (self.cfg.model_path, self.cfg.proto_path, self.cfg.hybrid_bundle_path)
+        profile = self.cfg.live_room_profile_path
+        root = Path(self.cfg.readiness_path).resolve().parent.parent
+        if paths == tuple(str(root / "artifacts" / name) for name in FILES):
+            version = run or active(root)
+            paths = tuple(str(version / "artifacts" / name) for name in FILES)
+            # Room profiles include prototypes in a specific model's embedding space.
+            if profile == str(root / "artifacts/live_room_profile.npz"):
+                profile = str(version / "artifacts/live_room_profile.npz")
+        elif run is not None:
+            raise ValueError("Custom model paths prevent Studio deployment")
+        return PingNetONNXClassifier(
+            model_path=paths[0], proto_path=paths[1], hybrid_bundle_path=paths[2],
+            live_room_profile_path=profile,
         )
-        if not fresh.available:
+
+    def reload_artifacts(self, run=None, validate_only=False) -> bool:
+        fresh = self._load_model(run)
+        if not fresh.available or not fresh.hybrid_available or not fresh._has_bundle:
             return False
+        if validate_only:
+            return True
         self.onnx_classifier = fresh
         if self._classifier_mode == "onnx":
             self.classifier = fresh

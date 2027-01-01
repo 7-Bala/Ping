@@ -16,7 +16,7 @@
 .lab button:disabled{cursor:default;color:#9099a3}
 .lab :focus-visible{outline:3px solid var(--mint);outline-offset:2px}
 .lab header{border-bottom:1px solid #262c35}
-.lab :is(nav,main){width:min(1152px,92%);margin:auto}
+.lab :is(nav,main){width:min(1360px,94%);margin:auto}
 .lab :is(nav,nav strong,.setup,.prompt,.title,.undo,.tools section,form){display:flex;align-items:center;gap:14px}
 .lab nav{height:68px;color:var(--muted)}
 .lab nav strong{color:white;font-size:23px;letter-spacing:-1px;gap:8px}
@@ -29,10 +29,10 @@
 .lab h3{font-size:19px;letter-spacing:-.45px;font-weight:600}
 .lab i{display:inline-block;background:#8e98a7;width:8px;aspect-ratio:1;border-radius:50%;margin-right:8px}
 .lab i.on{background:var(--mint);box-shadow:0 0 10px #77f8bd66}
-.lab .work,.lab .tools{display:grid;grid-template-columns:1.75fr 1fr;gap:20px}
+.lab .work,.lab .tools{display:grid;grid-template-columns:minmax(0,1fr) clamp(320px,28vw,390px);gap:20px}
 .lab section,.lab form{border:1px solid #2a313b;background:#171c24;border-radius:21px;overflow:hidden}
 .lab .stage{display:flex;flex-direction:column}
-.lab .view{position:relative;isolation:isolate;min-height:clamp(295px,40vh,430px);flex:1;overflow:hidden;
+.lab .view{position:relative;isolation:isolate;min-height:clamp(350px,calc(100dvh - 340px),640px);flex:1;overflow:hidden;
  background:radial-gradient(ellipse at 50% 56%,#245650,#12292e 56%,#101c24 92%)}
 .lab .view:before{content:"";position:absolute;inset:0;background:radial-gradient(#b6ffdc33 .8px,transparent 1px) center/20px 20px}
 .lab .radar{position:absolute;inset:0;display:grid;place-items:center}
@@ -41,7 +41,7 @@
 .lab .radar img{position:absolute;height:50%;filter:drop-shadow(0 16px 18px #0005);z-index:1;animation:appear .35s ease-out}
 .lab .view :is(video,canvas){position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#10161d}
 .lab video{transform:scaleX(-1)}
-.lab .view canvas{background:transparent;object-fit:fill;max-width:calc(1.6 * 43vh);margin:auto}
+.lab .view canvas{background:transparent;object-fit:contain}
 .lab .badge,.lab .rep{position:absolute;top:16px;left:16px;padding:7px 12px;background:#091219cf;border-radius:30px;font-size:13px}
 .lab .rep{left:auto;right:16px}
 .lab .prompt{padding:20px 24px}
@@ -70,6 +70,7 @@
 @keyframes spin{to{transform:rotate(360deg)}}
 @media(max-width:960px){
  .lab .work,.lab .tools{grid-template-columns:1fr}
+ .lab .view{min-height:clamp(300px,59vw,560px)}
  .lab .queue{display:grid;grid-template-columns:1fr 1fr}
  .lab .queue :is(div,small){grid-column:1/-1}
 }
@@ -78,13 +79,12 @@
  .lab :is(h1,h2){font-size:25px}
  .lab .queue{display:flex}
  .lab .prompt,.lab .tools section,.lab .setup{flex-wrap:wrap}
- .lab .view{min-height:250px}
+ .lab .view{min-height:max(265px,59vw)}
  .lab .primary,.lab .tools section div{width:100%}
  .lab .setup button{font-size:13px;padding:9px}
  .lab .message,.lab .prompt,.lab .queue{padding:16px}
 }
 @media(prefers-reduced-motion:reduce){.lab *,.lab *:after{animation:none!important;transition:none!important}}
-.lab .view canvas{max-width:none;object-fit:contain}
 @media(min-width:961px) and (max-height:840px){
  .lab nav{height:60px}
  .lab .setup{margin:16px 0}
@@ -93,3 +93,9 @@
  .lab .tools section{padding:14px 20px}
  .lab .prompt{padding:16px 22px}
 }
+.lab .queue .idle-row{display:flex;align-items:center;justify-content:space-between;gap:10px;border-top:1px solid var(--border);padding-top:14px}
+.lab .idle-row p{font-size:13px;margin-top:4px}
+.lab .idle-row button{padding:10px 12px}
+.lab .camera-coach{display:flex;align-items:end;gap:10px;padding:5px 0 12px;border-bottom:1px solid var(--border)}
+.lab .camera-coach label{min-width:0}
+.lab .camera-coach button{color:var(--mint)}

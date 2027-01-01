@@ -18,9 +18,10 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import BaseModel, Field
 
+from . import model_registry
 from .recording_store import (
     ENGINE_VERSION, MANIFEST_FIELDS, append_locked, atomic_text,
-    read_quarantine, recording_lock, write_manifest,
+    read_quarantine, recording_lock, write_manifest, recover_locked, save_locked,
 )
 from .config import EnvironmentName
 from .features import WINDOW_FRAMES, clip_acoustic_quality
@@ -84,6 +85,7 @@ class BufferedSonarFrame:
     room_sigma: np.ndarray
     doppler_l_mu: float
     doppler_r_mu: float
+    clipped: bool = False
 
 
 class SaveClipRequest(BaseModel):
@@ -176,6 +178,7 @@ def _serialized(method):
         if isinstance(request, SaveClipRequest) and request.dryRun:
             return method(self, *args, **kwargs)
         with recording_lock(self.recordings_dir):
+            recover_locked(self.recordings_dir)
             return method(self, *args, **kwargs)
     return call
 
@@ -192,7 +195,10 @@ class StudioManager:
         on_retrain_complete: Any | None = None,
     ) -> None:
         self.recordings_dir = Path(recordings_dir)
-        self.readiness_path = Path(readiness_path)
+        if (self.recordings_dir / ".pending-save.json").exists():
+            with recording_lock(self.recordings_dir):
+                recover_locked(self.recordings_dir)
+        self._base_readiness = Path(readiness_path).resolve()
         self.ml_python_path = Path(ml_python_path)
         self.mock_audio = bool(mock_audio)
         self._on_retrain_complete = on_retrain_complete
@@ -228,8 +234,8 @@ class StudioManager:
         self._retrain_logs: deque[str] = deque(maxlen=40)
         self._retrain_error: str | None = None
         self._retrain_thread: threading.Thread | None = None
-        self.artifacts_dir = self.readiness_path.resolve().parent.parent / "artifacts"
-        self.reports_dir = self.readiness_path.resolve().parent
+        self.artifacts_dir = self._base_readiness.parent.parent / "artifacts"
+        self.reports_dir = self._base_readiness.parent
 
     @property
     def ring_len(self) -> int:
@@ -283,6 +289,7 @@ class StudioManager:
         amb_db = float(frame.ambient_noise_db)
         snap = BufferedSonarFrame(
             wall_time_ms=ts_ms,
+            clipped=not self.mock_audio and frame.tx_health.get("status") == "clipping_or_limiter",
             doppler_l=np.asarray(frame.doppler_spec_l, dtype=np.float32).copy(),
             doppler_r=np.asarray(frame.doppler_spec_r, dtype=np.float32).copy(),
             z_fast=np.asarray(frame.z_fast, dtype=np.complex64).copy(),
@@ -744,8 +751,7 @@ class StudioManager:
             last_ring = self._ring[-1] if self._ring else None
         l_snr = round(float(left_snr_db if left_snr_db is not None else (last_ring.left_snr_db if last_ring else 0.0)), 1)
         r_snr = round(float(right_snr_db if right_snr_db is not None else (last_ring.right_snr_db if last_ring else 0.0)), 1)
-        np.savez_compressed(
-            abs_path,
+        arrays = dict(
             doppler_l=dop_l,
             doppler_r=dop_r,
             complex_fast=z_fast,
@@ -768,7 +774,7 @@ class StudioManager:
             predicted_before=np.asarray(predicted_before),
             was_correct=np.asarray(was_correct),
         )
-        self._append_manifest_row(
+        save_locked(self.recordings_dir, arrays,
             {
                 "path": rel_path,
                 "label": eff_label,
@@ -874,10 +880,13 @@ class StudioManager:
             cal_tier = self._calibrated_env_tier
             cur_db = self._current_noise_db
             cur_gated = self._current_noise_gated
+            clipped = any(f.clipped for f in list(self._ring)[-WINDOW_FRAMES:])
 
+        if clipped:
+            return 200, {"saved": False, "reason": "clipping", "detail": "Lower speaker volume and repeat."}
         l_snr = float(left_snr_db if left_snr_db is not None else (last_ring.left_snr_db if last_ring else 0.0))
         r_snr = float(right_snr_db if right_snr_db is not None else (last_ring.right_snr_db if last_ring else 0.0))
-        if min(l_snr, r_snr) < float(req.minSnrDb):
+        if not np.isfinite([l_snr, r_snr]).all() or min(l_snr, r_snr) < float(req.minSnrDb):
             return 200, {
                 "saved": False,
                 "reason": "low_snr",
@@ -936,6 +945,14 @@ class StudioManager:
                 vk_arr = cand
                 has_vk = True
 
+        if not self.mock_audio and eff_label != "idle":
+            if not (req.visionVerified and req.handDetected and req.sweetSpotFrames >= 5 and has_vk):
+                return 200, {"saved": False, "detail": "Keep the whole hand in the camera guide."}
+            if eff_label != "hold" and np.ptp(vk_arr, axis=0).max() < 1e-5:
+                return 200, {"saved": False, "detail": "No visible motion. Repeat the full gesture."}
+            if not all(np.isfinite(a).all() for a in (dop_l, dop_r, z_fast)):
+                return 200, {"saved": False, "detail": "Invalid signal. Calibrate and retry."}
+
         room = _sanitize_token(req.room)
         user = _sanitize_token(req.user)
         sublabel = "hard_negative" if is_hn else eff_label
@@ -956,8 +973,7 @@ class StudioManager:
         )
         was_correct = int(req.wasCorrect) if req.wasCorrect is not None else (1 if predicted_before == eff_label else 0)
 
-        np.savez_compressed(
-            abs_path,
+        arrays = dict(
             doppler_l=dop_l,
             doppler_r=dop_r,
             complex_fast=z_fast,
@@ -983,7 +999,7 @@ class StudioManager:
             predicted_before=np.asarray(predicted_before),
             was_correct=np.asarray(was_correct),
         )
-        self._append_manifest_row(
+        save_locked(self.recordings_dir, arrays,
             {
                 "path": rel_path,
                 "label": eff_label,
@@ -1075,6 +1091,9 @@ class StudioManager:
                 "error": f"Ring buffer warming up ({len(frames)}/{WINDOW_FRAMES} frames). Wait ~2s and retry.",
             }
 
+        if any(f.clipped for f in frames):
+            return 200, {"saved": False, "reason": "clipping", "detail": "Lower speaker volume and retry."}
+
         dop_l = np.stack([f.doppler_l for f in frames], axis=0).astype(np.float32)
         dop_r = np.stack([f.doppler_r for f in frames], axis=0).astype(np.float32)
         z_fast = np.stack([f.z_fast for f in frames], axis=0).astype(np.complex64)
@@ -1158,8 +1177,7 @@ class StudioManager:
 
         if not req.dryRun:
             abs_path.parent.mkdir(parents=True, exist_ok=True)
-            np.savez_compressed(
-                abs_path,
+            arrays = dict(
                 doppler_l=dop_l,
                 doppler_r=dop_r,
                 complex_fast=z_fast,
@@ -1182,7 +1200,7 @@ class StudioManager:
                 vision_kinematics=vk_arr,
                 has_vision_kinematics=np.asarray(has_vk),
             )
-            self._append_manifest_row(
+            save_locked(self.recordings_dir, arrays,
                 {
                     "path": rel_path,
                     "label": eff_label,
@@ -1318,6 +1336,13 @@ class StudioManager:
                 "readiness": readiness,
             }
 
+    @property
+    def readiness_path(self) -> Path:
+        if self._base_readiness.parent.name != "reports":
+            return self._base_readiness
+        version = model_registry.active(self._base_readiness.parent.parent)
+        return version / "reports" / self._base_readiness.name
+
     def start_retrain(self, req: RetrainRequest) -> tuple[int, dict[str, Any]]:
         with self._retrain_lock:
             if self._retrain_status == "running":
@@ -1335,6 +1360,15 @@ class StudioManager:
             self._retrain_logs.clear()
 
         def _worker() -> None:
+            root = self.reports_dir.parent
+            try:
+                run = model_registry.stage(root, self.recordings_dir, req.quickRefresh)
+            except Exception as exc:
+                with self._retrain_lock:
+                    self._retrain_status = "error"
+                    self._retrain_error = str(exc)
+                    self._retrain_finished_at = time.time()
+                return
             cmd = [
                 str(self.ml_python_path),
                 "-m",
@@ -1342,9 +1376,9 @@ class StudioManager:
                 "--data-dir",
                 str(self.recordings_dir.resolve()),
                 "--artifacts-dir",
-                str(self.artifacts_dir.resolve()),
+                str(run / "artifacts"),
                 "--reports-dir",
-                str(self.reports_dir.resolve()),
+                str(run / "reports"),
                 "--engine-version",
                 req.engineVersion,
                 "--aug-factor",
@@ -1387,11 +1421,7 @@ class StudioManager:
                             self._retrain_stage = line
                 rc = proc.wait()
                 if rc == 0:
-                    if self._on_retrain_complete is not None:
-                        try:
-                            self._on_retrain_complete()
-                        except Exception as exc:
-                            logger.warning("Hot-reload callback failed: %s", exc)
+                    model_registry.promote(root, run, self.recordings_dir, self._on_retrain_complete)
                     with self._retrain_lock:
                         self._retrain_status = "done"
                         self._retrain_stage = "Done · Model hot-reloaded"
@@ -1402,6 +1432,11 @@ class StudioManager:
                         self._retrain_stage = f"Failed (exit {rc})"
                         self._retrain_error = f"Training subprocess exited with code {rc}"
                         self._retrain_finished_at = time.time()
+            except model_registry.Retained as exc:
+                with self._retrain_lock:
+                    self._retrain_status = "retained"
+                    self._retrain_stage = str(exc)
+                    self._retrain_finished_at = time.time()
             except Exception as exc:
                 with self._retrain_lock:
                     self._retrain_status = "error"

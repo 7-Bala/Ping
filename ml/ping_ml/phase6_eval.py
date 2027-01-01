@@ -13,6 +13,7 @@ Exports `pingnet.onnx`, `prototypes.npz`, `hybrid_bundle.npz` (< 1 MB), and Swis
 from __future__ import annotations
 
 import argparse
+import hashlib
 import copy
 import json
 import os
@@ -361,6 +362,22 @@ def _detect_flagged_bad_clips(
     return flagged
 
 
+def unique_windows(manifest: pd.DataFrame, root: Path) -> pd.DataFrame:
+    """Repeated feedback clicks can save one stereo burst under several paths."""
+    seen = {}
+    keep = []
+    for i, row in enumerate(manifest.itertuples(index=False)):
+        with np.load(root / row.path, allow_pickle=False) as clip:
+            key = hashlib.sha256(clip["doppler_l"].tobytes() + clip["doppler_r"].tobytes()).digest()
+        if key in seen:
+            if seen[key] != row.label:
+                raise ValueError(f"Conflicting labels for identical recording: {row.path}")
+            continue
+        seen[key] = row.label
+        keep.append(i)
+    return manifest.iloc[keep].reset_index(drop=True)
+
+
 def load_real_phase6_arrays(
     data_dir: str | Path,
     engine_version: str | None = None,
@@ -395,6 +412,8 @@ def load_real_phase6_arrays(
             manifest = manifest[tier_col.isin(allowed_tiers)].reset_index(drop=True)
 
     manifest, gold_stats = filter_gold_manifest(manifest, root, exclude_shadow=exclude_shadow)
+    # Keep pre-cap Studio counts intact, but never split duplicate windows across folds.
+    manifest = unique_windows(manifest, root)
     if len(manifest) == 0:
         raise ValueError(
             f"No Gold clips found in {root} matching engine_version={engine_version!r}, "
@@ -620,10 +639,25 @@ def _select_balanced_subset(
                 int(i) for i in idxs
                 if sources[i] != "live_feedback" and sublabels[i] not in ("hard_negative", "hostel_ambient_auto")
             ]
-            n_clean = min(len(clean_list), max(8, max_per_class // 3))
+            # Interleave rooms and prefer deliberate captures over incidental noise.
+            def rotate(rows):
+                buckets = {}
+                for i in rows:
+                    room = manifest.iloc[i].get("room", "")
+                    buckets.setdefault(room, []).append(i)
+                return [bucket[k] for k in range(len(rows)) for bucket in buckets.values() if k < len(bucket)]
+
+            # Reserve one deliberate eight-window session across rooms, keeping
+            # room for older quiet examples and challenging negatives.
+            explicit = rotate([i for i in reversed(clean_list) if sources[i] == "studio_idle"])
+            reserve = min(len(explicit), 8, max_per_class // 3)
+            other = rotate([i for i in reversed(clean_list) if sources[i] != "studio_idle"])
+            clean_list = explicit[:reserve] + other + explicit[reserve:]
+            hn_list = rotate(sorted(hn_list, key=lambda i: sublabels[i] == "hostel_ambient_auto"))
+            n_clean = min(len(clean_list), max(1, max_per_class // 3, reserve + max_per_class // 6))
             chosen = fb_list + hn_list + clean_list
             if len(chosen) > max_per_class:
-                n_fb = min(len(fb_list), max_per_class)
+                n_fb = min(len(fb_list), max_per_class - n_clean)
                 n_hn = min(len(hn_list), max(0, max_per_class - n_clean - n_fb))
                 chosen = fb_list[:n_fb] + hn_list[:n_hn] + clean_list[: max(0, max_per_class - n_fb - n_hn)]
             keep_idx.extend(chosen)

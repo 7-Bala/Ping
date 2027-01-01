@@ -1,132 +1,182 @@
 {
-  "overallMacroF1": 0.8186,
+  "overallMacroF1": 0.7445,
   "loroMacroF1": null,
-  "hardNegIdleFpr": 0.0,
-  "clipCount": 130,
-  "totalClips": 130,
+  "hardNegIdleFpr": 25.0,
+  "clipCount": 172,
+  "totalClips": 172,
   "goldByRoomUser": {
     "room1": {
-      "bala": 22
+      "bala": 100
     },
     "room_viva": {
       "bala": 153
     }
   },
-  "totalGoldClips": 175,
+  "totalGoldClips": 253,
   "clutterCount": 144,
-  "kinematicsCount": 20,
+  "kinematicsCount": 91,
   "excludedShadowCount": 82,
   "excludedLowQualityCount": 13,
   "quarantinedCount": 14,
   "flaggedBadClips": [
     {
-      "clipId": "room_viva_bala_fb_orbit_017_1798791842255",
-      "path": "room_viva/orbit/room_viva_bala_fb_orbit_017_1798791842255.npz",
-      "trueLabel": "orbit",
-      "predLabel": "double_tap",
-      "trueProb": 0.0028,
-      "predProb": 0.8126,
+      "clipId": "room1_bala_dirsn_pull_018_1798804953679",
+      "path": "room1/pull/room1_bala_dirsn_pull_018_1798804953679.npz",
+      "trueLabel": "pull",
+      "predLabel": "push",
+      "trueProb": 0.0,
+      "predProb": 0.9989,
+      "headVotes": 3,
+      "source": "directed_sonar_match"
+    },
+    {
+      "clipId": "room1_bala_dir90_wave_013_1798804803165",
+      "path": "room1/wave/room1_bala_dir90_wave_013_1798804803165.npz",
+      "trueLabel": "wave",
+      "predLabel": "pull",
+      "trueProb": 0.0001,
+      "predProb": 0.9986,
+      "headVotes": 3,
+      "source": "directed_live_90"
+    },
+    {
+      "clipId": "room1_bala_dir90_wave_003_1798804681286",
+      "path": "room1/wave/room1_bala_dir90_wave_003_1798804681286.npz",
+      "trueLabel": "wave",
+      "predLabel": "push",
+      "trueProb": 0.0085,
+      "predProb": 0.8942,
+      "headVotes": 3,
+      "source": "directed_live_90"
+    },
+    {
+      "clipId": "room_viva_bala_pull_015_1798713982412",
+      "path": "room_viva/pull/room_viva_bala_pull_015_1798713982412.npz",
+      "trueLabel": "pull",
+      "predLabel": "orbit",
+      "trueProb": 0.02,
+      "predProb": 0.877,
+      "headVotes": 3,
+      "source": "studio"
+    },
+    {
+      "clipId": "room_viva_bala_fb_wave_024_1798786924241",
+      "path": "room_viva/wave/room_viva_bala_fb_wave_024_1798786924241.npz",
+      "trueLabel": "wave",
+      "predLabel": "orbit",
+      "trueProb": 0.0203,
+      "predProb": 0.792,
       "headVotes": 3,
       "source": "live_feedback"
     },
     {
-      "clipId": "room_viva_bala_orbit_037_1798714102941",
-      "path": "room_viva/orbit/room_viva_bala_orbit_037_1798714102941.npz",
-      "trueLabel": "orbit",
-      "predLabel": "pull",
-      "trueProb": 0.0202,
-      "predProb": 0.9561,
-      "headVotes": 3,
-      "source": "studio"
-    },
-    {
-      "clipId": "room_viva_bala_idle_010_1798648000516",
-      "path": "room_viva/idle/room_viva_bala_idle_010_1798648000516.npz",
-      "trueLabel": "idle",
-      "predLabel": "hold",
-      "trueProb": 0.0328,
-      "predProb": 0.7495,
-      "headVotes": 3,
-      "source": "studio"
-    },
-    {
-      "clipId": "room_viva_bala_pull_009_1798645357253",
-      "path": "room_viva/pull/room_viva_bala_pull_009_1798645357253.npz",
+      "clipId": "room1_bala_dirsn_pull_012_1798804873541",
+      "path": "room1/pull/room1_bala_dirsn_pull_012_1798804873541.npz",
       "trueLabel": "pull",
       "predLabel": "wave",
-      "trueProb": 0.0554,
-      "predProb": 0.8746,
-      "headVotes": 2,
-      "source": "studio"
+      "trueProb": 0.0247,
+      "predProb": 0.8016,
+      "headVotes": 3,
+      "source": "directed_sonar_match"
     },
     {
-      "clipId": "room_viva_bala_pull_000_1798645208903",
-      "path": "room_viva/pull/room_viva_bala_pull_000_1798645208903.npz",
+      "clipId": "room1_bala_dir90_pull_019_1798804961814",
+      "path": "room1/pull/room1_bala_dir90_pull_019_1798804961814.npz",
       "trueLabel": "pull",
-      "predLabel": "swipe",
-      "trueProb": 0.0754,
-      "predProb": 0.8946,
-      "headVotes": 2,
-      "source": "studio"
+      "predLabel": "double_tap",
+      "trueProb": 0.0251,
+      "predProb": 0.8863,
+      "headVotes": 3,
+      "source": "directed_live_90"
+    },
+    {
+      "clipId": "room_viva_bala_fb_orbit_017_1798791842255",
+      "path": "room_viva/orbit/room_viva_bala_fb_orbit_017_1798791842255.npz",
+      "trueLabel": "orbit",
+      "predLabel": "pull",
+      "trueProb": 0.029,
+      "predProb": 0.4624,
+      "headVotes": 3,
+      "source": "live_feedback"
+    },
+    {
+      "clipId": "room1_bala_dir90_push_011_1798804818763",
+      "path": "room1/push/room1_bala_dir90_push_011_1798804818763.npz",
+      "trueLabel": "push",
+      "predLabel": "pull",
+      "trueProb": 0.0471,
+      "predProb": 0.6825,
+      "headVotes": 3,
+      "source": "directed_live_90"
     },
     {
       "clipId": "room_viva_bala_orbit_005_1798644925150",
       "path": "room_viva/orbit/room_viva_bala_orbit_005_1798644925150.npz",
       "trueLabel": "orbit",
       "predLabel": "swipe",
-      "trueProb": 0.0762,
-      "predProb": 0.58,
+      "trueProb": 0.0535,
+      "predProb": 0.8491,
+      "headVotes": 3,
+      "source": "studio"
+    },
+    {
+      "clipId": "room_viva_bala_pull_001_1798645221888",
+      "path": "room_viva/pull/room_viva_bala_pull_001_1798645221888.npz",
+      "trueLabel": "pull",
+      "predLabel": "idle",
+      "trueProb": 0.0563,
+      "predProb": 0.5475,
+      "headVotes": 3,
+      "source": "studio"
+    },
+    {
+      "clipId": "room_viva_bala_wave_021_1798713920291",
+      "path": "room_viva/wave/room_viva_bala_wave_021_1798713920291.npz",
+      "trueLabel": "wave",
+      "predLabel": "idle",
+      "trueProb": 0.0585,
+      "predProb": 0.4981,
+      "headVotes": 3,
+      "source": "studio"
+    },
+    {
+      "clipId": "room_viva_bala_orbit_009_1798644938552",
+      "path": "room_viva/orbit/room_viva_bala_orbit_009_1798644938552.npz",
+      "trueLabel": "orbit",
+      "predLabel": "wave",
+      "trueProb": 0.0958,
+      "predProb": 0.2582,
       "headVotes": 2,
       "source": "studio"
     },
     {
-      "clipId": "room1_bala_dir90_wave_000_1798791458940",
-      "path": "room1/wave/room1_bala_dir90_wave_000_1798791458940.npz",
+      "clipId": "room1_bala_dir90_wave_008_1798804727423",
+      "path": "room1/wave/room1_bala_dir90_wave_008_1798804727423.npz",
       "trueLabel": "wave",
-      "predLabel": "pull",
-      "trueProb": 0.0789,
-      "predProb": 0.5136,
+      "predLabel": "double_tap",
+      "trueProb": 0.1072,
+      "predProb": 0.4589,
       "headVotes": 2,
       "source": "directed_live_90"
     },
     {
-      "clipId": "room_viva_bala_pull_024_1798714060141",
-      "path": "room_viva/pull/room_viva_bala_pull_024_1798714060141.npz",
-      "trueLabel": "pull",
-      "predLabel": "orbit",
-      "trueProb": 0.1123,
-      "predProb": 0.5815,
-      "headVotes": 3,
-      "source": "studio"
-    },
-    {
-      "clipId": "room_viva_bala_wave_008_1798644463866",
-      "path": "room_viva/wave/room_viva_bala_wave_008_1798644463866.npz",
-      "trueLabel": "wave",
-      "predLabel": "orbit",
-      "trueProb": 0.1363,
-      "predProb": 0.4699,
-      "headVotes": 3,
-      "source": "studio"
-    },
-    {
-      "clipId": "room_viva_bala_wave_003_1798644440759",
-      "path": "room_viva/wave/room_viva_bala_wave_003_1798644440759.npz",
-      "trueLabel": "wave",
-      "predLabel": "swipe",
-      "trueProb": 0.1365,
-      "predProb": 0.4146,
+      "clipId": "room_viva_bala_idle_010_1798648000516",
+      "path": "room_viva/idle/room_viva_bala_idle_010_1798648000516.npz",
+      "trueLabel": "idle",
+      "predLabel": "hold",
+      "trueProb": 0.1236,
+      "predProb": 0.8094,
       "headVotes": 3,
       "source": "studio"
     }
   ],
   "goldClipCounts": {
     "idle": 70,
-    "wave": 20,
-    "push": 10,
-    "pull": 18,
+    "wave": 38,
+    "push": 30,
+    "pull": 38,
     "hold": 20,
-    "double_tap": 10,
+    "double_tap": 30,
     "orbit": 17,
     "swipe": 10
   },
@@ -144,17 +194,17 @@
     "room_viva"
   ],
   "engineVersion": "phase6_100hz",
-  "timestamp": "2027-01-01T09:46:53Z",
+  "timestamp": "2027-01-01T12:23:46Z",
   "envTierCounts": {
-    "quiet": 112,
-    "balanced": 18,
+    "quiet": 90,
+    "balanced": 82,
     "loud": 0
   },
   "userCounts": {
-    "bala": 130
+    "bala": 172
   },
   "perTierIdleFpr": {
-    "quiet": 16.67,
+    "quiet": 25.0,
     "balanced": 0.0
   },
   "conformalThresholds": [
@@ -172,58 +222,58 @@
   "perClass": [
     {
       "gesture": "idle",
-      "f1": 0.8364,
+      "f1": 0.7333,
       "count": 25,
       "status": "amber",
       "topConfusion": "hold"
     },
     {
       "gesture": "wave",
-      "f1": 0.7647,
-      "count": 20,
+      "f1": 0.6087,
+      "count": 25,
+      "status": "needs_more",
+      "topConfusion": "pull"
+    },
+    {
+      "gesture": "push",
+      "f1": 0.8235,
+      "count": 25,
       "status": "amber",
       "topConfusion": "idle"
     },
     {
-      "gesture": "push",
-      "f1": 1.0,
-      "count": 10,
-      "status": "ready",
-      "topConfusion": "none"
-    },
-    {
       "gesture": "pull",
-      "f1": 0.7879,
-      "count": 18,
-      "status": "amber",
-      "topConfusion": "orbit"
+      "f1": 0.5455,
+      "count": 25,
+      "status": "needs_more",
+      "topConfusion": "wave"
     },
     {
       "gesture": "hold",
-      "f1": 0.8421,
+      "f1": 0.7895,
       "count": 20,
       "status": "amber",
       "topConfusion": "idle"
     },
     {
       "gesture": "double_tap",
-      "f1": 0.9524,
-      "count": 10,
+      "f1": 0.9412,
+      "count": 25,
       "status": "ready",
-      "topConfusion": "none"
+      "topConfusion": "wave"
     },
     {
       "gesture": "orbit",
-      "f1": 0.625,
+      "f1": 0.6452,
       "count": 17,
       "status": "needs_more",
       "topConfusion": "swipe"
     },
     {
       "gesture": "swipe",
-      "f1": 0.7407,
+      "f1": 0.8696,
       "count": 10,
-      "status": "amber",
+      "status": "ready",
       "topConfusion": "none"
     }
   ]

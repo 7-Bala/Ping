@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   STUDIO_TARGET_CUES,
+  assessForm,
   classifyVisionGesture,
   computeFrameMetrics,
   countSweetSpotFrames,
@@ -102,6 +103,7 @@ interface ReadinessReport {
   flaggedBadClips?: FlaggedBadClip[];
   physicsFeatureVersion?: string;
   quickRefreshed?: boolean;
+  deepOptimized?: boolean;
   evaluationHeads?: string[];
   totalGoldClips?: number;
   goldByRoomUser?: Record<string, Record<string, number>>;
@@ -145,7 +147,7 @@ interface DatasetStats {
 }
 
 interface RetrainStatus {
-  status: 'idle' | 'running' | 'done' | 'error';
+  status: 'idle' | 'running' | 'done' | 'retained' | 'error';
   stage: string;
   elapsedSec: number;
   logs: string[];
@@ -290,7 +292,14 @@ export default function TrainingStudio() {
   const [deepOptimize] = useState(true);
   const [adaptCountdown, setAdaptCountdown] = useState<number>(0);
   const [shadowActive, setShadowActive] = useState(false);
-  const cameraOff = !shadowActive;
+  const [idleRunning, setIdleRunning] = useState(false);
+  const [coachCue, setCoachCue] = useState('');
+  const [coaching, setCoaching] = useState(false);
+  const [coachTarget, setCoachTarget] = useState<StudioTargetKey>('push');
+  const cameraOff = !shadowActive && !coaching && !idleRunning;
+  const clearSince = useRef<number | null>(null);
+  const lastFrame = useRef(0);
+  const guidedTarget = useRef<StudioTargetKey>('push');
   const [shadowSubMode] = useState<'directed' | 'freeform'>('directed');
   const [directedThreshold] = useState<number>(0.90);
   const [directedTarget, setDirectedTarget] = useState<StudioTargetKey>('push');
@@ -554,7 +563,7 @@ export default function TrainingStudio() {
         fetch(
           `${apiBase}/api/studio/dataset-stats?room=${encodeURIComponent(room)}&user=${encodeURIComponent(user)}&engine=phase6_100hz`,
         ),
-        fetch(`${apiBase}/api/studio/retrain-status`),
+        fetch(`${apiBase}/api/studio/retrain-status`, { cache: "no-store" }),
       ]);
       if (!mountedRef.current) return;
       if (!hRes.ok || !sRes.ok) throw Error();
@@ -582,6 +591,31 @@ export default function TrainingStudio() {
     return () => window.clearInterval(id);
   }, [refreshHealthAndStats]);
 
+  // Changing practice targets must discard the previous movement without
+  // reopening the camera or allowing preview frames into a saved repetition.
+  useEffect(() => {
+    const target = idleRunning ? 'idle' : coaching ? coachTarget : directedTarget;
+    guidedTarget.current = target;
+    setCoachCue('');
+    if (coaching || idleRunning) flashRef.current = null;
+    shadowFramesRef.current = [];
+    trailRef.current = [];
+    liveProgressRef.current = evaluateLiveProgress(target, []);
+    clearSince.current = null;
+    lastFrame.current = 0;
+  }, [coachTarget, coaching, directedTarget, idleRunning, shadowActive]);
+
+  useEffect(() => {
+    const hide = () => {
+      if (!document.hidden) return;
+      setCoaching(false);
+      setShadowActive(false);
+      setIdleRunning(false);
+    };
+    document.addEventListener('visibilitychange', hide);
+    return () => document.removeEventListener('visibilitychange', hide);
+  }, []);
+
   useEffect(() => {
     if (mockMode || cameraOff) {
       stopCamera();
@@ -603,6 +637,8 @@ export default function TrainingStudio() {
       setLiveZone('none');
       setModelReady(false);
       const msg = err instanceof Error ? err.message : 'Webcam or MediaPipe unavailable';
+      setCoaching(false);
+      setIdleRunning(false);
       setCameraError(msg);
       setShadowActive(false);
       landmarkerRef.current?.close?.();
@@ -621,6 +657,9 @@ export default function TrainingStudio() {
           return;
         }
         streamRef.current = stream;
+        stream.getVideoTracks().forEach(track => track.addEventListener('ended', () => {
+          failCamera(new Error('Camera disconnected. Reconnect and try again.'));
+        }, { once: true }));
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           await videoRef.current.play();
@@ -628,14 +667,19 @@ export default function TrainingStudio() {
 
         const mp = await import('@mediapipe/tasks-vision');
         const vision = await mp.FilesetResolver.forVisionTasks('/mediapipe/wasm');
-        const hl = await mp.HandLandmarker.createFromOptions(vision, {
+        if (cancelled) return;
+        const loadDetector = (delegate: 'GPU' | 'CPU') => mp.HandLandmarker.createFromOptions(vision, {
           baseOptions: {
             modelAssetPath:
               'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
-            delegate: 'GPU',
+            delegate,
           },
           runningMode: 'VIDEO',
           numHands: 1,
+        });
+        const hl = await loadDetector('GPU').catch(err => {
+          if (cancelled) throw err;
+          return loadDetector('CPU');
         });
         if (cancelled) {
           hl.close();
@@ -644,10 +688,13 @@ export default function TrainingStudio() {
         landmarkerRef.current = hl;
         setModelReady(true);
 
+        let lastCueAt = 0;
+        let videoTime = -1;
         const detectLoop = () => {
           if (cancelled) return;
           const v = videoRef.current;
-          if (v && v.readyState >= 2) {
+          if (v && v.readyState >= 2 && v.currentTime !== videoTime) {
+            videoTime = v.currentTime;
             const nowMs = performance.now();
             let res;
             try {
@@ -661,13 +708,24 @@ export default function TrainingStudio() {
             const metrics = computeFrameMetrics(lm);
             setLiveZone(metrics.zone);
 
-            if (studioModeRef.current === 'shadow' && shadowActiveRef.current) {
-              shadowFramesRef.current.push({ tsMs: nowMs, landmarks: lm });
-              if (shadowFramesRef.current.length > 42) shadowFramesRef.current.shift();
-              const frames = shadowFramesRef.current;
+            if (nowMs - lastFrame.current > 350) {
+              clearSince.current = null;
+              shadowFramesRef.current = [];
+            }
+            lastFrame.current = nowMs;
+            clearSince.current = lm ? null : clearSince.current ?? nowMs;
+            const frames = shadowFramesRef.current;
+            frames.push({ tsMs: nowMs, landmarks: lm });
+            while (nowMs - frames[0]!.tsMs > 1800) frames.shift();
+            const target = guidedTarget.current;
+            const form = assessForm(target, frames);
+            liveProgressRef.current = form.live;
+            if (nowMs - lastCueAt > 180) {
+              setCoachCue(form.live.liveCue);
+              lastCueAt = nowMs;
+            }
+            if (shadowActiveRef.current && form.valid && target === directedTargetRef.current) {
               const directed = shadowSubModeRef.current === 'directed';
-              const target = directedTargetRef.current;
-              liveProgressRef.current = evaluateLiveProgress(target, frames);
               const sonar = shadowLatestSonarRef.current;
               // A fresh acoustic hit can arrive before the vision classifier
               // has enough frames to identify a full gesture.
@@ -731,7 +789,7 @@ export default function TrainingStudio() {
       if (c) {
         const ctx = c.getContext('2d');
         if (ctx) {
-          const tgt = directedTargetRef.current;
+          const tgt = guidedTarget.current;
           const video = videoRef.current;
           if (video?.videoWidth && video.videoHeight) {
             const height = Math.round(c.width * video.videoHeight / video.videoWidth);
@@ -791,7 +849,7 @@ export default function TrainingStudio() {
     async (tag?: string) => {
       if (quickRefreshBusy || retrain.status === 'running') return;
       setQuickRefreshBusy(true);
-      setQuickRefreshNote(tag ? `Refreshing live model (${tag})…` : 'Refreshing live model (~12 s)…');
+      setQuickRefreshNote(tag ? `Evaluating preview (${tag})…` : 'Evaluating preview (~12 s)…');
       try {
         const res = await fetch(`${apiBase}/api/studio/quick-refresh`, {
           method: 'POST',
@@ -806,7 +864,7 @@ export default function TrainingStudio() {
         if (!res.ok) {
           setQuickRefreshNote(String(data.error || data.detail || 'Quick refresh failed'));
         } else {
-          setQuickRefreshNote(tag ? `Live model refreshed (${tag}) ✓` : 'Quick Refresh started ✓');
+          setQuickRefreshNote(null);
           await refreshHealthAndStats();
         }
       } catch {
@@ -846,7 +904,7 @@ export default function TrainingStudio() {
           predictedBefore: sonarPick.gesture,
           wasCorrect: matched ? 1 : 0,
           visionScore,
-          visionHandScale: 0.20,
+          visionHandScale: computeFrameMetrics(frames.at(-1)?.landmarks ?? null).handScale,
           visionVerified: true,
           visionKinematics: vk,
           source,
@@ -866,7 +924,7 @@ export default function TrainingStudio() {
           burstId: triggerSource === 'sonar_match' ||
             (sonarPick.gesture !== 'idle' && sonarPick.lastBurstId !== lastGradedBurst.current)
             ? sonarPick.lastBurstId ?? null : null,
-          peakOffsetMs: 0,
+          peakOffsetMs: Math.min(3800, Math.max(0, evaluateRep(target, frames).peakOffsetMs)),
         }),
       });
       const data = await res.json();
@@ -995,6 +1053,11 @@ export default function TrainingStudio() {
           sonarMinConfidence: sonarMinConfRef.current,
           handDetected,
         });
+        // A matching sonar prediction cannot independently verify its own label.
+        if (gate.shouldSave && (!handDetected || !evalFallback.valid)) {
+          setDirectedBlockReason(handDetected ? evalFallback.cue : 'Keep your full hand inside the guide.');
+          return;
+        }
         if (gate.shouldSave && gate.triggerSource !== 'none') {
           const nextCounts = {
             ...(statsRef.current?.counts ?? {
@@ -1009,7 +1072,7 @@ export default function TrainingStudio() {
           if (gate.triggerSource === 'sonar_match') lastGradedBurst.current = sonarPick.lastBurstId ?? null;
           const savedOk = await saveDirectedGoldClip(
             tgt,
-            gate.triggerSource === 'sonar_match' ? visionConfidence : gate.effectiveScore,
+            gate.triggerSource === 'sonar_match' ? evalFallback.score : gate.effectiveScore,
             sonarPick,
             sonarPick.gesture === tgt,
             frames,
@@ -1143,7 +1206,78 @@ export default function TrainingStudio() {
   const done = CORE.reduce((n, g) => n + Math.min(count(g), repsPerClass), 0);
   const total = CORE.length * repsPerClass;
   const training = retrain.status === 'running';
-  const busy = pending || training || quickRefreshBusy || adaptCountdown > 0;
+  const [idleNote, setIdleNote] = useState('');
+  const [savingIdle, setSavingIdle] = useState(false);
+  const idleCount = stats?.counts.idle ?? 0;
+  const idleGoal = 8;
+
+  // Only an explicit start schedules a capture. Wait for a fresh 1.6 s sonar
+  // window after every response, even on slow machines or background tabs.
+  useEffect(() => {
+    if (!idleRunning) return;
+    if (!health?.calibrated || training || shadowActive || idleCount >= idleGoal) {
+      setIdleRunning(false);
+      return;
+    }
+    let cancelled = false;
+    let timer: number;
+    const stop = () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+    const pauseHidden = () => {
+      if (document.hidden) {
+        stop();
+        setIdleRunning(false);
+        setIdleNote('Paused while Studio was hidden.');
+      }
+    };
+    const capture = async () => {
+      if (cancelled || document.hidden) return;
+      const now = performance.now();
+      if (clearSince.current === null || now - clearSince.current < 1600 || now - lastFrame.current > 350) {
+        timer = window.setTimeout(capture, 250);
+        return;
+      }
+      setSavingIdle(true);
+      try {
+        const response = await fetch(`${apiBase}/api/studio/save-clip`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ room, user, label: 'idle', source: 'studio_idle',
+            visionVerified: true, visionScore: 1, durationMs: 1600 }),
+        });
+        const result = await response.json();
+        if (cancelled) return;
+        if (!response.ok || !result.saved) {
+          setIdleNote(String(result.detail || result.error || 'Clip rejected. Try again.'));
+          setIdleRunning(false);
+          return;
+        }
+        await fetchDatasetStats();
+        if (cancelled) return;
+        if (result.counts.idle >= idleGoal) {
+          setIdleRunning(false);
+        } else {
+          timer = window.setTimeout(capture, 2100);
+        }
+      } catch {
+        if (!cancelled) {
+          setIdleRunning(false);
+          setIdleNote('Idle recording stopped. Check the backend.');
+        }
+      } finally {
+        setSavingIdle(false);
+      }
+    };
+    timer = window.setTimeout(capture, 2600);
+    document.addEventListener('visibilitychange', pauseHidden);
+    return () => {
+      stop();
+      document.removeEventListener('visibilitychange', pauseHidden);
+    };
+  }, [idleRunning, health?.calibrated, training, shadowActive, idleCount, apiBase, room, user, fetchDatasetStats]);
+
+  const busy = coaching || idleRunning || savingIdle || pending || training || quickRefreshBusy || adaptCountdown > 0;
   const locked = busy || shadowActive || directedBlockReason === 'Saving Gold…';
   const run = async (action: () => Promise<void>) => {
     setPending(true);
@@ -1152,9 +1286,28 @@ export default function TrainingStudio() {
     finally { setPending(false); }
   };
   const status = !health ? 'Offline' : !health.calibrated ? 'Calibrating' : 'Connected';
-  const active = shadowActive && modelReady;
-  const prompt = queueFull ? 'Session complete' : STUDIO_LABELS[directedTarget];
-  const hint = queueFull ? 'Change the room or increase your goal to continue.' : STUDIO_TARGET_CUES[directedTarget];
+  const active = !cameraOff && modelReady;
+  // The worker resets to idle after a restart. Its last report survives on disk.
+  const report = retrain.readiness ?? stats?.readiness;
+  // Compare room/user totals before balancing, never the capped training count.
+  const scopes = report?.goldByRoomUser;
+  const newClips = stats && scopes && Object.keys(scopes).length
+    ? Math.max(0, stats.totalClips - (scopes[room]?.[user] ?? 0)) : 0;
+  const retained = retrain.status === 'retained';
+  const failed = retrain.status === 'error';
+  const complete = !training && !failed && (retrain.status === 'done' || !!report);
+  const modelTitle = retained ? 'Current model kept' : training ? 'Training…' : failed ? 'Training failed'
+    : newClips ? 'New recordings' : complete ? 'Training complete' : 'Ready to train';
+  const method = report?.quickRefreshed ? 'Quick refresh' : report?.deepOptimized ? 'Deep train' : 'Training';
+  const finished = report?.timestamp && Number.isFinite(Date.parse(report.timestamp))
+    ? new Date(report.timestamp).toLocaleString(undefined, {dateStyle:'medium', timeStyle:'short'}) : '';
+  const scoreLabel = report?.evaluationHeads?.length === 3 ? 'Fast heads macro-F1' : 'Macro-F1';
+  const modelDetail = training || retained ? retrain.stage : failed ? retrain.error || retrain.stage
+    : newClips ? `${newClips} new since the last run · Deep train to update`
+    : report ? [method, finished, `${report.clipCount} clips`, `${scoreLabel} ${(report.overallMacroF1 * 100).toFixed(1)}%`].filter(Boolean).join(' · ')
+    : complete ? 'Results pending' : 'All rooms and gestures';
+  const prompt = coaching ? STUDIO_LABELS[coachTarget] : idleRunning ? 'Recording Idle' : queueFull ? 'Recording complete' : STUDIO_LABELS[directedTarget];
+  const hint = active && coachCue ? coachCue : coaching ? STUDIO_TARGET_CUES[coachTarget] : idleRunning ? 'Keep your hands still and let the room sound normal.' : queueFull ? `${total} reps saved for ${user} in ${room}.` : STUDIO_TARGET_CUES[directedTarget];
   const last = stats?.recentClips?.[0];
   const signal = health ? Math.min(health.leftSnrDb, health.rightSnrDb) : 0;
 
@@ -1177,7 +1330,7 @@ export default function TrainingStudio() {
         const data = new FormData(e.currentTarget);
         setRoom(String(data.get('room'))); setUser(String(data.get('user')));
         setRepsPerClass(Number(data.get('reps'))); setEditing(false);
-        setShadowHistory([]); setCameraError(null); setNotice(''); setBannerText('');
+        setShadowHistory([]); setIdleNote(''); setCameraError(null); setNotice(''); setBannerText('');
       }}>
         <label>Room<input name="room" defaultValue={room} required pattern="[a-zA-Z0-9_\-]+" maxLength={48}/></label>
         <label>User<input name="user" defaultValue={user} required pattern="[a-zA-Z0-9_\-]+" maxLength={48}/></label>
@@ -1192,40 +1345,65 @@ export default function TrainingStudio() {
             {!active && <div className="radar" key={directedTarget}>
               <img className={directedTarget} src={EMOJI_ASSETS[queueFull?'idle':directedTarget === 'hard_negative'?'idle':directedTarget].src} alt=""/>
             </div>}
-            <span className="badge"><i className={active?'on':''}/>{active?'Recording':shadowActive?'Starting camera':'Camera off'}</span>
-            <span className="rep">{queueFull?'Done':`Rep ${Math.min(count(directedTarget)+1,repsPerClass)} / ${repsPerClass}`}</span>
+            <span className="badge"><i className={active?'on':''}/>{active?(coaching?'Camera coach':'Recording'):!cameraOff?'Starting camera':'Camera off'}</span>
+            <span className="rep">{coaching?'Practice only':idleRunning?`Idle ${idleCount}/8`:queueFull?'Done':`Rep ${Math.min(count(directedTarget)+1,repsPerClass)} / ${repsPerClass}`}</span>
           </div>
           <div className="prompt">
             <div><h2>{prompt}</h2><p>{hint}</p></div>
+            {coaching ? <button className="primary" onClick={()=>setCoaching(false)}>Stop coach</button> : idleRunning ? <b>{idleCount} / {idleGoal}</b> : queueFull && complete ? <button className="primary" onClick={handleExitToDemo}>Test model →</button> :
             <button className="primary" disabled={!shadowActive && (editing || busy || queueFull || !health?.calibrated || !stats)}
               onClick={()=>{setCameraError(null);setNotice('');setDirectedBlockReason(null);setBannerText('');setShadowActive(!shadowActive);}}>
-              {shadowActive?'Ⅱ  Pause':queueFull?'Complete':'▶  Start practice'}
-            </button>
+              {shadowActive?'Ⅱ  Pause':queueFull?'Saved':'▶  Start practice'}
+            </button>}
           </div>
-          <div className="message" role="status">{cameraError || notice || directedBlockReason ||
+          <div className="message" role="status">{coaching ? 'Practice only · No clips saved' : idleRunning ? 'Camera checks for a clear frame before each sonar capture.' : cameraError || notice || (queueFull && !adaptCountdown ? (training || failed || complete ? `${modelTitle} · ${modelDetail}` : 'Use Deep train below to train the model.') : directedBlockReason) ||
             (adaptCountdown ? `Stay still for ${adaptCountdown}s` : bannerText ||
             (active ? (liveZone==='sweet_spot'?'Hand in range · Perform the gesture':'Center your hand in the guide') : 'Starting practice turns on the camera for verification.'))}</div>
         </section>
         <section className="queue">
           <div className="title"><h3>Session progress</h3><b>{stats ? `${done} / ${total}` : '—'}</b></div>
           <div className="meter"><div style={{width:`${done/total*100}%`}}/></div>
+          <div className="camera-coach">
+            <label>Camera coach
+              <select aria-label="Coach gesture" value={coachTarget}
+                disabled={!coaching && (locked || editing)}
+                onChange={e=>setCoachTarget(e.target.value as StudioTargetKey)}>
+                {STUDIO_KEYS.filter(g=>g!=='hard_negative').map(g=>
+                  <option key={g} value={g}>{STUDIO_LABELS[g]}</option>)}
+              </select>
+            </label>
+            <button disabled={!coaching && (locked || editing)} onClick={()=>{
+              setCameraError(null);setCoaching(!coaching);
+            }}>{coaching?'Stop':'Start coach'}</button>
+          </div>
           <small>Practice queue</small>
           {CORE.map(g=><button key={g} aria-pressed={!queueFull && directedTarget===g} disabled={locked || count(g)>=repsPerClass}
             onClick={()=>{setDirectedTarget(g);setDirectedBlockReason(null);setBannerText('');}}>
             <img src={EMOJI_ASSETS[g].src} alt=""/><strong>{STUDIO_LABELS[g]}</strong>
             <span>{count(g)>=repsPerClass?'✓ Done':stats?`${count(g)} / ${repsPerClass}`:'—'}</span>
           </button>)}
-          <div className="undo"><p>{last && CORE.some(g=>g===last.label)?`Last saved · ${last.label.replace('_',' ')}`:'No recent practice clip'}</p>
-          <button disabled={locked || !last || !CORE.some(g=>g===last.label)} onClick={()=>{if(window.confirm(`Undo last ${last?.label} in ${room}?`)) void run(handleUndo);}}>Undo</button></div>
+          <div className="idle-row">
+            <div aria-live="polite">
+              <strong>Idle · {stats ? `${Math.min(idleCount, idleGoal)} / ${idleGoal}` : '—'}</strong>
+              <p>{idleRunning ? 'Rest your hands. Stay still until finished.' :
+                idleNote || (idleCount >= idleGoal ? 'Idle goal reached' : 'Hands out of view · Camera on · ~21 s')}</p>
+            </div>
+            <button disabled={savingIdle || (!idleRunning && (locked || editing || !stats || !health?.calibrated || idleCount >= idleGoal))}
+              onClick={() => {setIdleNote(''); setIdleRunning(!idleRunning);}}>
+              {savingIdle ? 'Saving…' : idleRunning ? 'Pause' : idleCount >= idleGoal ? '✓ Done' : 'Record Idle'}
+            </button>
+          </div>
+          <div className="undo"><p>{last && (last.label==='idle'||CORE.some(g=>g===last.label))?`Last saved · ${last.label.replace('_',' ')}`:'No recent practice clip'}</p>
+          <button disabled={locked || !last || !(last.label==='idle'||CORE.some(g=>g===last.label))} onClick={()=>{if(window.confirm(`Undo last ${last?.label} in ${room}?`)) void run(handleUndo);}}>Undo</button></div>
         </section>
       </div>
       <div className="tools">
         <section><div><small>Sonar</small><h3>{!health?'No signal':shadowSonar.gesture==='idle'?'Waiting for motion':`${STUDIO_LABELS[shadowSonar.gesture]} · ${Math.round(shadowSonar.confidence*100)}%`}</h3>
           <p>{health?`L ${health.leftSnrDb.toFixed(0)} / R ${health.rightSnrDb.toFixed(0)} dB${signal<38?' · Need 38 dB':''}`:'Start the Ping backend'}</p></div>
           <button disabled={locked || !health} onClick={()=>void run(handleAdaptRoom)}>Calibrate</button></section>
-        <section><div><small>Model</small><h3>{training?'Training…':'Full dataset'}</h3>
-          <p>{quickRefreshNote || retrain.error || (training?retrain.stage:retrain.status==='done'?'Training complete':'All rooms and gestures')}</p></div>
-          <button disabled={locked || !health} onClick={()=>void run(()=>handleQuickRefresh())}>Refresh</button>
+        <section><div role="status"><small>Model</small><h3>{modelTitle}</h3>
+          <p>{quickRefreshNote || modelDetail}</p></div>
+          <button disabled={locked || !health} onClick={()=>void run(()=>handleQuickRefresh())}>Preview</button>
           <button disabled={locked || !health} onClick={()=>void run(handleRetrain)}>Deep train</button></section>
       </div>
     </main>

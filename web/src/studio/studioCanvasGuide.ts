@@ -372,9 +372,9 @@ export function drawStudioCanvasOverlay(
   ctx.setLineDash([]);
   ctx.restore();
 
-  // 2. Animated Ghost Gesture Guide (hidden cleanly in Shadow Live Practice!)
-  if (!state.shadowMode) {
-    const guideAlpha = state.phase === 'capture' ? 0.30 : state.phase === 'ready' ? 0.90 : 0.62;
+  // Keep the demo motion faint once a real palm is visible.
+  {
+    const guideAlpha = state.landmarks ? 0.20 : 0.68;
     drawGhostGuide(ctx, spec.guideArchetype, w, h, state.nowMs, guideAlpha, state.live.progress);
   }
 
@@ -508,10 +508,7 @@ export function drawStudioCanvasOverlay(
     ctx.restore();
   }
 
-  // 7. Bottom-center compact coaching strip + live progress bar + checklist pills (Guided mode only!)
-  if (state.shadowMode) {
-    return;
-  }
+  // Show corrections and progress in both practice and recording modes.
   const stripW = Math.min(w - 28, 470);
   const stripH = 66;
   const sx = (w - stripW) / 2;

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from ping_backend.recording_store import ENGINE_VERSION, append_locked, recording_lock
+from ping_backend.recording_store import ENGINE_VERSION, append_locked, recording_lock, save_locked
 import time
 from pathlib import Path
 
@@ -23,13 +23,17 @@ HARD_NEGATIVE_PROMPTS: tuple[str, ...] = (
 )
 
 
-def _append_manifest(manifest_path: Path, row: dict[str, object]) -> None:
+def _append_manifest(manifest_path: Path, row: dict[str, object], arrays=None) -> None:
     with recording_lock(manifest_path.parent):
-        append_locked(manifest_path, {
+        metadata = {
             **row, "engine_version": ENGINE_VERSION, "source": "cli",
             "env_tier": row["active_environment"], "disturbance_auto": 0,
             "vision_verified": 0,
-        })
+        }
+        if arrays is None:
+            append_locked(manifest_path, metadata)
+        else:
+            save_locked(manifest_path.parent, arrays, metadata)
 
 
 def _collect_frames(engine: SonarEngine, n_frames: int) -> tuple[list[SonarFrame], list[np.ndarray]]:
@@ -151,8 +155,7 @@ def record_gestures(
                         return saved
                 ts = int(time.time() * 1000)
                 rel_path = f"clips/{room}_{user}_{sublabel}_{idx:03d}_{ts}.npz"
-                np.savez_compressed(
-                    out_dir / rel_path,
+                arrays = dict(
                     doppler_l=np.stack([f.doppler_spec_l for f in frames], axis=0).astype(np.float32),
                     doppler_r=np.stack([f.doppler_spec_r for f in frames], axis=0).astype(np.float32),
                     complex_fast=np.stack([f.z_fast for f in frames], axis=0).astype(np.complex64),
@@ -178,7 +181,7 @@ def record_gestures(
                     "rep": idx,
                     "left_snr_db": frames[-1].left_snr_db,
                     "right_snr_db": frames[-1].right_snr_db,
-                })
+                }, arrays)
                 saved += 1
                 if auto_pace:
                     print("  ✓ Auto-saved (resting 0.8s)...\n")
@@ -231,8 +234,7 @@ def record_breathing(
                     print(f"  [{len(frames) / cfg.fps:4.1f}s] {cue}")
             ts = int(time.time() * 1000)
             rel_path = f"clips/breath_{room}_{user}_{int(bpm)}bpm_{rep:02d}_{ts}.npz"
-            np.savez_compressed(
-                out_dir / rel_path,
+            arrays = dict(
                 doppler_l=np.stack([f.doppler_spec_l for f in frames], axis=0).astype(np.float32),
                 doppler_r=np.stack([f.doppler_spec_r for f in frames], axis=0).astype(np.float32),
                 complex_fast=np.stack([f.z_fast for f in frames], axis=0).astype(np.complex64),
@@ -258,7 +260,7 @@ def record_breathing(
                 "rep": rep,
                 "left_snr_db": frames[-1].left_snr_db,
                 "right_snr_db": frames[-1].right_snr_db,
-            })
+            }, arrays)
             print(f"  Saved {rel_path}\n")
     finally:
         engine.stop()

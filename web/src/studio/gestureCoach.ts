@@ -833,7 +833,8 @@ export function extractVisionKinematics(
   const endTs = frames[frames.length - 1]!.tsMs;
   const peakTs = endTs - Math.max(0, peakOffsetMs);
   const windowMs = 1600;
-  const tStart = peakTs - windowMs * 0.5;
+  // Match the sonar ring's latest-tail clamp. Never extrapolate future frames.
+  const tStart = Math.min(peakTs - windowMs * 0.5, endTs - windowMs);
   const srcTs = present.map((p) => p.tsMs);
   const srcX = present.map((p) => p.m.palmX);
   const srcY = present.map((p) => p.m.palmY);
@@ -1228,4 +1229,24 @@ export function selectNextConfusionQueueTarget(
     return { target: pick.g, reason: `Needs Reps (${pick.cnt}/${repsPerClass})` };
   }
   return { target: pick.g, reason: 'Balanced Rotation' };
+}
+
+// A valid movement and a high-confidence acoustic match are separate checks.
+// Do not let a stale movement count after the hand has left the frame.
+export function assessForm(target: StudioTargetKey, frames: LandmarkFrame[]) {
+  const live = evaluateLiveProgress(target, frames);
+  const rep = evaluateRep(target, frames);
+  const idle = target === 'idle';
+  const present = computeFrameMetrics(frames.at(-1)?.landmarks ?? null).handPresent;
+  const valid = idle
+    ? frames.length >= 24 && frames.every(f => !computeFrameMetrics(f.landmarks).handPresent)
+    : present && rep.valid && countSweetSpotFrames(frames) >= 5 && live.flagSeverity !== 'fail';
+  if (valid) return { valid, live: { ...live, progress: 1, flagSeverity: 'ok' as const,
+    liveCue: idle ? 'Frame clear · Stay still' : 'Correct · ' + rep.cue } };
+  const cue = idle ? (frames.some(f => f.landmarks) ? 'Keep both hands out of view' : 'Stay still')
+    : !present ? 'Raise your palm inside the guide'
+    : live.flagSeverity === 'warn' || live.flagSeverity === 'fail' ? live.liveCue
+    : rep.valid ? 'Keep your palm in range' : rep.cue;
+  return { valid, live: { ...live, liveCue: cue, progress: Math.min(.99, live.progress),
+    flagSeverity: live.flagSeverity === 'ok' ? 'neutral' as const : live.flagSeverity } };
 }

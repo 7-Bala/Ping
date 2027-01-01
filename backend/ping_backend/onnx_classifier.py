@@ -169,6 +169,9 @@ class PingNetONNXClassifier(BaseGestureClassifier):
         self._burst_state: str = "idle_watch"  # "idle_watch" | "capturing_burst"
         self._burst_start_ts: float = 0.0
         self._burst_quiet_since: float | None = None
+        self._hold_anchor = 0.0
+        self._hold_last = -1.0
+        self._hold_consumed = False
         self._hold_since: float | None = None
         self.min_burst_sec: float = 0.28
         self.quiet_tail_sec: float = 0.16
@@ -567,6 +570,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
         self._burst_state = "idle_watch"
         self._burst_quiet_since = None
         self._hold_since = None
+        self._hold_consumed = False
         self._hold_phys_streak = 0
         self._fused_probs = self._idle_vec()
         self._last_probs = _softmax({g: (3.8 if g == "idle" else 0.0) for g in PING_GESTURES})
@@ -1106,10 +1110,13 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             self._burst_state = "idle_watch"
             self._burst_quiet_since = None
             self._hold_since = None
+            self._hold_phys_streak = 0
             self._gate_status = "Gated: veto"
             return self._idle_result()
 
         if sample.noise_gated:
+            self._hold_since = None
+            self._hold_phys_streak = 0
             self._gate_status = "Gated: noise"
             return ClassificationResult(
                 gesture=self._active_gesture,
@@ -1172,7 +1179,10 @@ class PingNetONNXClassifier(BaseGestureClassifier):
         has_live_room = self._dtw_bank.live_count > 0 or any(self._live_kin_templates.values())
         if classify_now:
             out = self._run_hybrid_inference(include_dtw=True)
-            if out is not None:
+            if out is None:
+                classify_now = False
+                self._fused_probs = self._idle_vec()
+            else:
                 inst_probs, emb, traj6, depth_cm = out
                 self._last_embedding = emb
                 self._last_traj6 = traj6
@@ -1247,13 +1257,15 @@ class PingNetONNXClassifier(BaseGestureClassifier):
 
         # 3. Sustained gesture stays active while evidence continues (~400 ms release)
         if self._active_gesture in SUSTAINED_GESTURES:
-            keep_hold = self._active_gesture == "hold" and (als_hold_assist or sample.fmcw_locked)
+            keep_hold = (self._active_gesture == "hold" and sample.fmcw_locked
+                         and sample.hand_cm is not None and 15 <= sample.hand_cm <= 55
+                         and probs["hold"] > probs["idle"])
             if (best_gesture == self._active_gesture and (sample.hand_locked or motion_active)) or keep_hold:
                 self._sustained_missing_since = None
                 self._gate_status = f"Matched: {self._active_gesture.replace('_', ' ').title()}"
                 return ClassificationResult(
                     gesture=self._active_gesture,
-                    confidence=max(float(probs[self._active_gesture]), 0.78 if keep_hold else 0.0),
+                    confidence=float(probs[self._active_gesture]),
                     class_probabilities=probs,
                 )
             if self._sustained_missing_since is None:
@@ -1279,30 +1291,20 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             self._gate_status = "Cooldown"
             return ClassificationResult("idle", float(probs["idle"]), probs)
 
-        # 5. Static HOLD path (ALS shadow >= 450 ms, calm FMCW >= 700 ms, OR sustained calm hold head)
+        # Static Hold needs sustained evidence. A shadow or stationary reflector
+        # by itself cannot establish that the user performed a gesture.
         if not motion_active:
-            if als_hold_assist:
-                self._active_gesture = "hold"
-                self._latch_until = now + (prof.latch_ms / 1000.0)
-                hold_probs = dict(probs)
-                hold_probs["hold"] = max(hold_probs["hold"], 0.85)
-                s = sum(hold_probs.values()) or 1.0
-                hold_probs = {g: v / s for g, v in hold_probs.items()}
-                self._gate_status = "Matched: Hold"
-                self._record_live_burst("hold", hold_probs["hold"], hold_probs, prof.name)
-                return ClassificationResult("hold", hold_probs["hold"], hold_probs)
-            if sample.fmcw_locked and sample.hand_cm is not None and 15.0 <= sample.hand_cm <= 55.0:
-                if self._hold_since is None:
-                    self._hold_since = now
-                elif now - self._hold_since >= max(0.65, self.static_hold_sec):
-                    self._active_gesture = "hold"
-                    self._latch_until = now + (prof.latch_ms / 1000.0)
-                    self._hold_since = None
-                    self._gate_status = "Matched: Hold"
-                    self._record_live_burst("hold", max(best_conf, 0.78), probs, prof.name, abstained=False)
-                    return ClassificationResult("hold", max(best_conf, 0.78), probs)
-            else:
+            near = sample.fmcw_locked and sample.hand_cm is not None and 15 <= sample.hand_cm <= 55
+            if not near:
                 self._hold_since = None
+                if sample.energy_z < 3.5:
+                    self._hold_consumed = False
+            elif (self._hold_since is None or not 0 <= now - self._hold_last <= .15
+                  or abs(sample.hand_cm - self._hold_anchor) > 3):
+                self._hold_since = now
+                self._hold_anchor = sample.hand_cm
+            self._hold_last = now
+            steady = near and now - self._hold_since >= max(.65, self.static_hold_sec)
             hold_conf_cut = (
                 float(self._conformal_thresholds[_HOLD_IDX])
                 if self._conformal_thresholds is not None
@@ -1312,9 +1314,10 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             if (
                 self._burst_state == "idle_watch"
                 and self._bundle_engine_version == "phase6_100hz"
-                and (sample.fmcw_locked or sample.energy_z >= 3.5)
+                and not self._hold_consumed
+                and (steady or (not near and sample.energy_z >= 3.5))
                 and (prof.name != "loud" or sample.fmcw_locked)
-                and probs["hold"] >= eff_hold_cut
+                and probs["hold"] >= (eff_hold_cut - .04 if steady and als_hold_assist else eff_hold_cut)
                 and probs["hold"] > probs["idle"] * 1.45
                 and (self._frame_tick % max(8, self.infer_every_n * 4) == 0)
             ):
@@ -1323,12 +1326,14 @@ class PingNetONNXClassifier(BaseGestureClassifier):
                     self._active_gesture = "hold"
                     self._latch_until = now + (prof.latch_ms / 1000.0)
                     self._hold_phys_streak = 0
+                    self._hold_consumed = True
                     self._gate_status = f"Matched: Hold ({int(round(probs['hold'] * 100))}%)"
                     self._record_live_burst("hold", float(probs["hold"]), probs, prof.name, abstained=False)
                     return ClassificationResult("hold", float(probs["hold"]), probs)
-            elif probs["hold"] < 0.45:
+            elif self._frame_tick % max(8, self.infer_every_n * 4) == 0:
                 self._hold_phys_streak = 0
         else:
+            self._hold_consumed = False
             self._hold_since = None
             self._hold_phys_streak = 0
 
@@ -1362,29 +1367,15 @@ class PingNetONNXClassifier(BaseGestureClassifier):
         # Never fire `hold` on empty calm room air (no FMCW palm presence and weak Doppler)
         if best_gesture == "hold" and not (sample.fmcw_locked or sample.energy_z >= 3.5 or sample.doppler_ratio >= 1.5):
             energy_ok = False
-        if best_gesture != "idle" and energy_ok and margin_ok and conformal_ok:
-            if classify_now:
-                self._active_gesture = best_gesture
-                self._latch_until = now + (prof.latch_ms / 1000.0)
-                self._sustained_missing_since = None
-                self._pending_count = 0
-                self._pending_gesture = "idle"
-                self._gate_status = f"Matched: {best_gesture.replace('_', ' ').title()} ({int(round(best_conf * 100))}%)"
-                self._record_live_burst(best_gesture, best_conf, probs, prof.name, abstained=False)
-            elif not has_live_room:
-                if best_gesture == self._pending_gesture:
-                    self._pending_count += 1
-                else:
-                    self._pending_gesture = best_gesture
-                    self._pending_count = 1
-                if self._pending_count >= prof.min_confirm_frames:
-                    self._active_gesture = best_gesture
-                    self._latch_until = now + (prof.latch_ms / 1000.0)
-                    self._sustained_missing_since = None
-                    self._pending_count = 0
-                    self._pending_gesture = "idle"
-                    self._gate_status = f"Matched: {best_gesture.replace('_', ' ').title()} ({int(round(best_conf * 100))}%)"
-                    self._record_live_burst(best_gesture, best_conf, probs, prof.name, abstained=False)
+        # A heartbeat refresh or stale score is not another completed movement.
+        if classify_now and best_gesture != "idle" and energy_ok and margin_ok and conformal_ok:
+            self._active_gesture = best_gesture
+            self._latch_until = now + (prof.latch_ms / 1000.0)
+            self._sustained_missing_since = None
+            self._pending_count = 0
+            self._pending_gesture = "idle"
+            self._gate_status = f"Matched: {best_gesture.replace('_', ' ').title()} ({int(round(best_conf * 100))}%)"
+            self._record_live_burst(best_gesture, best_conf, probs, prof.name, abstained=False)
         else:
             self._pending_gesture = "idle"
             self._pending_count = 0

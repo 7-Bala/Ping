@@ -325,7 +325,9 @@ def test_save_live_directed_gold_gates_and_real_feedback_snr(tmp_path: Path) -> 
     rt.engine._last_right_snr_db = 58.6
 
     vk = [[0.1, -0.05, 0.02, 0.21]] * 40
-    with TestClient(app) as client:
+    # Do not run the background producer over these manually seeded frames.
+    from contextlib import closing
+    with closing(TestClient(app)) as client:
         # 1. Rejects < 90% in directed_live_90
         r_low = client.post(
             "/api/studio/save-live-directed",
@@ -386,6 +388,12 @@ def test_save_live_directed_gold_gates_and_real_feedback_snr(tmp_path: Path) -> 
         assert fb.status_code == 200 and fb.json()["saved"] is True
         assert fb.json()["leftSnrDb"] > 0.0 and fb.json()["rightSnrDb"] > 0.0
 
+        # Feedback playback just changed the noise floor. Restore the quiet
+        # fixture for the independent dual-trigger assertions.
+        rt.studio.set_calibration_baseline(-60.0, env_tier="quiet")
+        _push_synthetic_frames(rt.studio, count=45, ambient_db=-60.0, active_env="quiet", t0_ms=50_000.0)
+        rt.engine._last_left_snr_db = 54.2
+        rt.engine._last_right_snr_db = 58.6
         # 5. Phase 10.1 dual-trigger sonar_match validation
         r_sm_no_hand = client.post(
             "/api/studio/save-live-directed",
@@ -480,3 +488,17 @@ def test_concurrent_quarantine_updates(tmp_path):
     with ThreadPoolExecutor(4) as pool:
         list(pool.map(mgr.update_quarantine, requests))
     assert mgr.load_quarantine_ids() == {str(i) for i in range(10)}
+
+
+def test_clipping_blocks_directed_and_idle(tmp_path):
+    from ping_backend.studio import SaveClipRequest, SaveLiveDirectedRequest
+
+    mgr = _make_manager(tmp_path)
+    _push_synthetic_frames(mgr)
+    mgr._ring[-1].clipped = True
+    _, idle = mgr.save_clip(SaveClipRequest(room="test", label="idle"))
+    _, directed = mgr.save_live_directed(
+        SaveLiveDirectedRequest(room="test", label="wave", visionScore=.95), None, 55, 55
+    )
+    assert idle["reason"] == directed["reason"] == "clipping"
+    assert not (mgr.recordings_dir / "manifest.csv").exists()

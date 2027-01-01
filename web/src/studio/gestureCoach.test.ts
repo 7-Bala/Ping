@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  assessForm,
   classifyVisionGesture,
   computeFrameMetrics,
   countSweetSpotFrames,
@@ -391,4 +392,25 @@ it('keeps practice within the selected gestures even when the model confuses exc
   expect(selectNextConfusionQueueTarget(input).target).toBe('pull');
   input.counts.pull++;
   expect(selectNextConfusionQueueTarget(input).target).toBeNull();
+});
+
+it('preserves late motion instead of extending the last pose into the future', () => {
+  const motion = extractVisionKinematics(generateSyntheticRep('push', 1600, 40), 0, 40);
+  expect(motion.slice(-10).every(row => row[2]! > 0)).toBe(true);
+});
+
+it('coaches all seven gestures, rejects a reversed push and verifies clear Idle', () => {
+  for (const key of ALL_KEYS.filter(k=>k!=='hard_negative')) {
+    const frames = generateSyntheticRep(key, 1600, 40);
+    expect(assessForm(key, frames).valid, key).toBe(true);
+  }
+  expect(assessForm('push', generateSyntheticRep('pull')).valid).toBe(false);
+  expect(assessForm('idle', generateSyntheticRep('wave')).valid).toBe(false);
+});
+
+it('recognizes a full double tap at low and high frame rates', () => {
+  for (const fps of [20, 30, 60, 90]) {
+    const frames = generateSyntheticRep('double_tap', 1400, Math.round(1.4 * fps));
+    expect(assessForm('double_tap', frames).valid).toBe(true);
+  }
 });

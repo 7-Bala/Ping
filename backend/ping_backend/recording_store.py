@@ -93,3 +93,45 @@ def append_locked(path: Path, row: dict):
         old["disturbance_auto"] = old.get("disturbance_auto") or "0"
         old["source"] = old.get("source") or "studio"
     write_manifest(path, [*rows, row])
+
+
+def recover_locked(root: Path):
+    """Finish an interrupted save under recording_lock without guessing any labels."""
+    journal = root / ".pending-save.json"
+    if not journal.exists():
+        return
+    row = json.loads(journal.read_text())
+    clip = root / row["path"]
+    manifest = root / "manifest.csv"
+    if clip.is_file():
+        indexed = False
+        if manifest.exists():
+            with manifest.open(newline="", encoding="utf-8") as src:
+                indexed = any(r["path"] == row["path"] for r in csv.DictReader(src, strict=True))
+        if not indexed:
+            append_locked(manifest, row)
+    journal.unlink()
+
+
+def save_locked(root: Path, arrays: dict, row: dict):
+    """Journal metadata before publishing the complete NPZ, then index it."""
+    import numpy as np
+    recover_locked(root)
+    clip = root / row["path"]
+    if clip.exists():
+        raise FileExistsError(clip)
+    journal = root / ".pending-save.json"
+    with atomic_text(journal) as out:
+        json.dump(row, out, default=lambda value: value.item())
+    with NamedTemporaryFile(dir=clip.parent, delete=False) as out:
+        tmp = Path(out.name)
+        try:
+            np.savez_compressed(out, **arrays)
+            out.flush()
+            os.fsync(out.fileno())
+            out.close()
+            tmp.replace(clip)
+        finally:
+            tmp.unlink(missing_ok=True)
+    append_locked(root / "manifest.csv", row)
+    journal.unlink()
