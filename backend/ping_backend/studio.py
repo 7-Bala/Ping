@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+from functools import wraps
 import json
 import logging
 import os
@@ -17,6 +18,10 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import BaseModel, Field
 
+from .recording_store import (
+    ENGINE_VERSION, MANIFEST_FIELDS, append_locked, atomic_text,
+    read_quarantine, recording_lock, write_manifest,
+)
 from .config import EnvironmentName
 from .features import WINDOW_FRAMES, clip_acoustic_quality
 from .schemas import PING_GESTURES
@@ -24,7 +29,7 @@ from .sonar_engine import SonarFrame
 
 logger = logging.getLogger(__name__)
 
-ENGINE_VERSION = "phase6_100hz"
+
 
 DISTURBANCE_DELTA_DB: dict[str, float] = {
     "quiet": 6.0,
@@ -33,28 +38,6 @@ DISTURBANCE_DELTA_DB: dict[str, float] = {
 }
 NOISE_GATED_RATIO_MAX = 0.15
 SETTLE_CALM_MS = 1500.0
-
-MANIFEST_FIELDS: tuple[str, ...] = (
-    "path",
-    "label",
-    "sublabel",
-    "room",
-    "user",
-    "active_environment",
-    "ambient_noise_db",
-    "hand_cm",
-    "rep",
-    "left_snr_db",
-    "right_snr_db",
-    "engine_version",
-    "vision_verified",
-    "vision_score",
-    "env_tier",
-    "disturbance_auto",
-    "source",
-    "predicted_before",
-    "was_correct",
-)
 
 ALL_STUDIO_KEYS: tuple[str, ...] = (
     "idle",
@@ -183,6 +166,18 @@ def _row_env_tier(row: dict[str, str]) -> str:
     if raw in ("quiet", "balanced", "loud"):
         return raw
     return "balanced"
+
+
+def _serialized(method):
+    # Keep cap checks, save and undo in one transaction without locking the audio ring.
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        request = args[0] if args else kwargs.get("req")
+        if isinstance(request, SaveClipRequest) and request.dryRun:
+            return method(self, *args, **kwargs)
+        with recording_lock(self.recordings_dir):
+            return method(self, *args, **kwargs)
+    return call
 
 
 class StudioManager:
@@ -402,31 +397,10 @@ class StudioManager:
             return rows
 
     def _write_manifest_rows(self, rows: list[dict[str, Any]]) -> None:
-        self.recordings_dir.mkdir(parents=True, exist_ok=True)
-        m_path = self.recordings_dir / "manifest.csv"
-        with m_path.open("w", newline="", encoding="utf-8") as fh:
-            writer = csv.DictWriter(fh, fieldnames=list(MANIFEST_FIELDS))
-            writer.writeheader()
-            for r in rows:
-                writer.writerow({k: r.get(k, "") for k in MANIFEST_FIELDS})
+        write_manifest(self.recordings_dir / "manifest.csv", rows)
 
     def _append_manifest_row(self, row: dict[str, Any]) -> None:
-        self.recordings_dir.mkdir(parents=True, exist_ok=True)
-        m_path = self.recordings_dir / "manifest.csv"
-        if not m_path.exists():
-            self._write_manifest_rows([row])
-            return
-        with m_path.open("r", newline="", encoding="utf-8") as fh:
-            first_line = fh.readline().strip()
-        existing_cols = [c.strip() for c in first_line.split(",")] if first_line else []
-        if existing_cols != list(MANIFEST_FIELDS):
-            rows = self._read_manifest_rows()
-            rows.append({k: str(row.get(k, "")) for k in MANIFEST_FIELDS})
-            self._write_manifest_rows(rows)
-            return
-        with m_path.open("a", newline="", encoding="utf-8") as fh:
-            writer = csv.DictWriter(fh, fieldnames=list(MANIFEST_FIELDS))
-            writer.writerow({k: row.get(k, "") for k in MANIFEST_FIELDS})
+        append_locked(self.recordings_dir / "manifest.csv", row)
 
     def _build_recent_clip_summary(self, row: dict[str, str]) -> dict[str, Any]:
         rel_path = (row.get("path") or "").strip()
@@ -477,22 +451,16 @@ class StudioManager:
         return self.recordings_dir / "quarantine.json"
 
     def load_quarantine_ids(self) -> set[str]:
-        qp = self.quarantine_path
-        if not qp.is_file():
-            return set()
-        try:
-            raw = json.loads(qp.read_text(encoding="utf-8"))
-            items = raw.get("clipIds", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
-            return {str(x).strip() for x in items if str(x).strip()}
-        except (OSError, json.JSONDecodeError):
-            return set()
+        return read_quarantine(self.quarantine_path)
 
     def save_quarantine_ids(self, ids: set[str]) -> list[str]:
         self.recordings_dir.mkdir(parents=True, exist_ok=True)
         ordered = sorted(ids)
-        self.quarantine_path.write_text(json.dumps({"clipIds": ordered}, indent=2), encoding="utf-8")
+        with atomic_text(self.quarantine_path) as out:
+            json.dump({"clipIds": ordered}, out, indent=2)
         return ordered
 
+    @_serialized
     def update_quarantine(self, req: QuarantineRequest) -> dict[str, Any]:
         action = req.action.strip().lower()
         current = self.load_quarantine_ids()
@@ -735,6 +703,7 @@ class StudioManager:
             "clutterClips": self.count_clutter_clips(room=room),
         }
 
+    @_serialized
     def save_live_burst(
         self,
         req: LiveFeedbackRequest,
@@ -841,6 +810,7 @@ class StudioManager:
             "totalClips": stats_after["totalClips"],
         }
 
+    @_serialized
     def save_live_directed(
         self,
         req: SaveLiveDirectedRequest,
@@ -1076,6 +1046,7 @@ class StudioManager:
             "recentClips": stats_after["recentClips"],
         }
 
+    @_serialized
     def save_clip(self, req: SaveClipRequest) -> tuple[int, dict[str, Any]]:
         is_hard_neg_alias = req.label == "hard_negative"
         eff_label = "idle" if is_hard_neg_alias else req.label
@@ -1268,6 +1239,7 @@ class StudioManager:
             "recentClips": stats_after["recentClips"],
         }
 
+    @_serialized
     def delete_last_clip(
         self,
         room: str | None = None,
@@ -1281,7 +1253,7 @@ class StudioManager:
             for idx in range(len(self._saved_stack) - 1, -1, -1):
                 item = self._saved_stack[idx]
                 if (room_f is None or item[2] == room_f) and (user_f is None or item[3] == user_f):
-                    target = self._saved_stack.pop(idx)
+                    target = self._saved_stack[idx]
                     break
 
         rows = self._read_manifest_rows()
@@ -1297,23 +1269,23 @@ class StudioManager:
             last_row = rows.pop(match_idx)
             rel_path = str(last_row.get("path", ""))
             abs_path = self.recordings_dir / rel_path
-            if abs_path.is_file():
-                try:
-                    abs_path.unlink()
-                except OSError:
-                    pass
-            self._write_manifest_rows(rows)
         else:
             abs_path, rel_path, _, _ = target
-            if abs_path.is_file():
-                try:
-                    abs_path.unlink()
-                except OSError:
-                    pass
-            new_rows = [r for r in rows if r.get("path") != rel_path]
-            self._write_manifest_rows(new_rows)
+            rows = [r for r in rows if r.get("path") != rel_path]
+
+        # Commit metadata first. A failed rewrite must leave the original clip usable.
+        self._write_manifest_rows(rows)
+        if abs_path.is_file():
+            try:
+                archive = self.recordings_dir / ".undone"
+                archive.mkdir(exist_ok=True)
+                abs_path.replace(archive / f"{time.time_ns()}_{abs_path.name}")
+            except OSError:
+                logger.warning("Undo kept unindexed clip %s", abs_path, exc_info=True)
 
         with self._lock:
+            if target is not None:
+                self._saved_stack.remove(target)
             self._clip_meta_by_path.pop(rel_path, None)
         stats = self.get_dataset_stats(room=room_f, user=user_f, engine=ENGINE_VERSION)
         return 200, {

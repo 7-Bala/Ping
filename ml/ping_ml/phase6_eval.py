@@ -48,6 +48,7 @@ from ping_backend.rocket_dtw import (
     extract_rich_kinematics,
     extract_v2_physics_features,
 )
+from ping_backend.recording_store import read_quarantine
 from ping_backend.schemas import PING_GESTURES
 
 from .adapt import PrototypeHeadAdapter, TemperatureScaler, save_adaptation_bundle
@@ -178,15 +179,7 @@ def filter_gold_manifest(
         AND `self_pk_med < 3.0` (protects valid clips recorded during elevated noise-floor cal).
     """
     root = Path(data_dir)
-    quarantine_ids: set[str] = set()
-    q_path = root / "quarantine.json"
-    if q_path.is_file():
-        try:
-            q_doc = json.loads(q_path.read_text(encoding="utf-8"))
-            raw_ids = q_doc.get("clipIds", []) if isinstance(q_doc, dict) else []
-            quarantine_ids = {str(x).strip() for x in raw_ids if str(x).strip()}
-        except Exception:
-            quarantine_ids = set()
+    quarantine_ids = read_quarantine(root / "quarantine.json")
 
     keep_idx: list[int] = []
     qual_scores: list[float] = []
@@ -381,11 +374,9 @@ def load_real_phase6_arrays(
     manifest = pd.read_csv(root / "manifest.csv")
     manifest = manifest[manifest["label"].isin(PING_GESTURES)].reset_index(drop=True)
     if engine_version and engine_version != "all":
-        if "engine_version" in manifest.columns:
-            eng_col = manifest["engine_version"].fillna("phase5_legacy").astype(str)
-            filtered = manifest[eng_col == engine_version].reset_index(drop=True)
-            if len(filtered) > 0:
-                manifest = filtered
+        # A missing tag identifies legacy data, never a match for the current engine.
+        versions = manifest.get("engine_version", pd.Series(index=manifest.index, dtype=object))
+        manifest = manifest[versions.fillna("phase5_legacy").astype(str) == engine_version].reset_index(drop=True)
     if room_filter:
         allowed = {r.strip() for r in room_filter.split(",") if r.strip()}
         if allowed:

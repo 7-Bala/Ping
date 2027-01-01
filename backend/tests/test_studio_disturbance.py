@@ -443,3 +443,40 @@ def test_directed_sonar_requires_fresh_matching_burst_and_hand(tmp_path: Path) -
         _, response = manager.save_live_directed(request.model_copy(update=changes), candidate, 55, 48)
         assert not response["saved"]
     assert not (manager.recordings_dir / "manifest.csv").exists()
+
+
+def test_failed_manifest_write_preserves_clip_and_undo(tmp_path, monkeypatch):
+    import pytest
+    from ping_backend import recording_store
+
+    mgr = _make_manager(tmp_path)
+    root = mgr.recordings_dir
+    root.mkdir(exist_ok=True)
+    clip = root / "example.npz"
+    clip.write_bytes(b"original")
+    mgr._append_manifest_row({"path": clip.name, "label": "idle", "extra": "keep"})
+    mgr._saved_stack.append((clip, clip.name, "room", "user"))
+    manifest = root / "manifest.csv"
+    before = manifest.read_bytes()
+    with monkeypatch.context() as patch:
+        def fail_sync(fd):
+            raise OSError("disk full")
+        patch.setattr(recording_store.os, "fsync", fail_sync)
+        with pytest.raises(OSError, match="disk full"):
+            mgr.delete_last_clip()
+    assert manifest.read_bytes() == before and clip.read_bytes() == b"original"
+    assert mgr._saved_stack and mgr._read_manifest_rows()[0]["extra"] == "keep"
+    assert mgr.delete_last_clip()[0] == 200
+    assert next((root / ".undone").iterdir()).read_bytes() == b"original"
+    assert not mgr._read_manifest_rows()
+
+
+def test_concurrent_quarantine_updates(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from ping_backend.studio import QuarantineRequest
+
+    mgr = _make_manager(tmp_path)
+    requests = [QuarantineRequest(clipIds=[str(i)]) for i in range(10)]
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(mgr.update_quarantine, requests))
+    assert mgr.load_quarantine_ids() == {str(i) for i in range(10)}

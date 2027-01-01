@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import anyio
 import json
 import logging
 import time
@@ -72,7 +73,7 @@ class PingPipelineRuntime:
                 self._classifier_mode = "dsp"
                 self.classifier = self.dsp_classifier
 
-        self._clients: set[WebSocket] = set()
+        self._clients: dict[WebSocket, asyncio.Queue[str]] = {}
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._latest_json: str | None = None
@@ -171,15 +172,18 @@ class PingPipelineRuntime:
 
     async def register_client(self, ws: WebSocket) -> None:
         await ws.accept()
-        self._clients.add(ws)
+        queue: asyncio.Queue[str] = asyncio.Queue(maxsize=1)
+        self._clients[ws] = queue
         if self._latest_json is not None:
-            try:
-                await ws.send_text(self._latest_json)
-            except Exception:
-                self._clients.discard(ws)
+            queue.put_nowait(self._latest_json)
+
+    async def send_frames(self, ws: WebSocket) -> None:
+        queue = self._clients[ws]
+        while True:
+            await ws.send_text(await queue.get())
 
     def unregister_client(self, ws: WebSocket) -> None:
-        self._clients.discard(ws)
+        self._clients.pop(ws, None)
 
     def handle_command(self, raw_text: str) -> None:
         try:
@@ -423,16 +427,11 @@ class PingPipelineRuntime:
         )
 
     async def _broadcast(self, text: str) -> None:
-        if not self._clients:
-            return
-        dead: list[WebSocket] = []
-        for ws in list(self._clients):
-            try:
-                await ws.send_text(text)
-            except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self._clients.discard(ws)
+        # A stalled browser must never block audio processing or build up stale frames.
+        for queue in self._clients.values():
+            if queue.full():
+                queue.get_nowait()
+            queue.put_nowait(text)
 
     async def _run_loop(self) -> None:
         interval = self.cfg.chirp_dur
@@ -674,12 +673,27 @@ def create_app(
     @app.websocket("/ws/ping")
     async def ws_ping(websocket: WebSocket) -> None:
         await runtime.register_client(websocket)
-        try:
+
+        async def receive_commands() -> None:
             while True:
-                msg = await websocket.receive_text()
-                runtime.handle_command(msg)
-        except WebSocketDisconnect:
-            pass
+                runtime.handle_command(await websocket.receive_text())
+
+        # Tie both workers to the ASGI connection, including cancellation on disconnect.
+        try:
+            async with anyio.create_task_group() as group:
+                async def send() -> None:
+                    try:
+                        await runtime.send_frames(websocket)
+                    except (WebSocketDisconnect, OSError):
+                        group.cancel_scope.cancel()
+
+                group.start_soon(send)
+                try:
+                    await receive_commands()
+                except WebSocketDisconnect:
+                    pass
+                finally:
+                    group.cancel_scope.cancel()
         finally:
             runtime.unregister_client(websocket)
 

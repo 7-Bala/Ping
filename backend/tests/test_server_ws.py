@@ -71,3 +71,19 @@ def test_health_and_websocket_stream_and_calibration() -> None:
 
             assert saw_calibrating
             assert saw_complete
+
+
+def test_slow_client_does_not_block_or_accumulate_audio_frames():
+    import asyncio
+    from ping_backend.server import PingPipelineRuntime
+
+    async def check():
+        runtime = PingPipelineRuntime(SonarConfig(mock_audio=True))
+        slow, fast = asyncio.Queue(maxsize=1), asyncio.Queue(maxsize=1)
+        runtime._clients = {object(): slow, object(): fast}
+        for i in range(50):
+            await runtime._broadcast(str(i))
+            assert fast.get_nowait() == str(i)
+        assert slow.qsize() == 1 and slow.get_nowait() == "49"
+
+    asyncio.run(check())

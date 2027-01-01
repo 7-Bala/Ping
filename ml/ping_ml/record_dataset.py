@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import csv
+from ping_backend.recording_store import ENGINE_VERSION, append_locked, recording_lock
 import time
 from pathlib import Path
 
@@ -24,26 +24,12 @@ HARD_NEGATIVE_PROMPTS: tuple[str, ...] = (
 
 
 def _append_manifest(manifest_path: Path, row: dict[str, object]) -> None:
-    manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    write_header = not manifest_path.exists()
-    fieldnames = [
-        "path",
-        "label",
-        "sublabel",
-        "room",
-        "user",
-        "active_environment",
-        "ambient_noise_db",
-        "hand_cm",
-        "rep",
-        "left_snr_db",
-        "right_snr_db",
-    ]
-    with manifest_path.open("a", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=fieldnames)
-        if write_header:
-            writer.writeheader()
-        writer.writerow({k: row.get(k, "") for k in fieldnames})
+    with recording_lock(manifest_path.parent):
+        append_locked(manifest_path, {
+            **row, "engine_version": ENGINE_VERSION, "source": "cli",
+            "env_tier": row["active_environment"], "disturbance_auto": 0,
+            "vision_verified": 0,
+        })
 
 
 def _collect_frames(engine: SonarEngine, n_frames: int) -> tuple[list[SonarFrame], list[np.ndarray]]:

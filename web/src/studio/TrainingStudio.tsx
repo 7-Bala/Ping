@@ -869,6 +869,19 @@ export default function TrainingStudio() {
     let cancelled = false;
     let rafId = 0;
 
+    const failCamera = (err: unknown) => {
+      // A stale startup must never close the next session's camera.
+      if (cancelled) return;
+      stopCamera();
+      currentLandmarksRef.current = null;
+      setLiveZone('none');
+      setModelReady(false);
+      const msg = err instanceof Error ? err.message : 'Webcam or MediaPipe unavailable';
+      setCameraError(`${msg} — use Camera Off (Manual Pace) to continue.`);
+      landmarkerRef.current?.close?.();
+      landmarkerRef.current = null;
+    };
+
     const boot = async () => {
       try {
         setCameraError(null);
@@ -909,7 +922,13 @@ export default function TrainingStudio() {
           const v = videoRef.current;
           if (v && v.readyState >= 2) {
             const nowMs = performance.now();
-            const res = hl.detectForVideo(v, nowMs);
+            let res;
+            try {
+              res = hl.detectForVideo(v, nowMs);
+            } catch (err) {
+              failCamera(err);
+              return;
+            }
             const lm = res.landmarks?.[0] ?? null;
             currentLandmarksRef.current = lm;
             const metrics = computeFrameMetrics(lm);
@@ -975,9 +994,7 @@ export default function TrainingStudio() {
         };
         rafId = window.requestAnimationFrame(detectLoop);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Webcam or MediaPipe unavailable';
-        setCameraError(`${msg} — use Camera Off (Manual Pace) to continue.`);
-        setModelReady(false);
+        failCamera(err);
       }
     };
 

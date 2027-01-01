@@ -273,3 +273,30 @@ def test_active_gate_never_promotes_idle_to_a_gesture() -> None:
     gated = _apply_active_gate(raw, np.array([0.99, 0.91]))
     np.testing.assert_allclose(gated, [[0.97, 0.03], [0.09, 0.91]], atol=1e-6)
     np.testing.assert_allclose(gated.sum(axis=1), 1.0)
+
+
+def test_cli_preserves_manifest_and_engine_selection(tmp_path):
+    import csv
+    from concurrent.futures import ThreadPoolExecutor
+    from ping_ml.record_dataset import _append_manifest
+    from ping_ml.phase6_eval import load_real_phase6_arrays
+    from ping_backend.recording_store import ENGINE_VERSION, read_quarantine
+
+    path = tmp_path / "manifest.csv"
+    path.write_text("path,label,custom\nold.npz,idle,retain\n")
+    def save(i):
+        _append_manifest(path, {"path": f"{i}.npz", "label": "idle", "active_environment": "quiet"})
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(save, range(10)))
+    with path.open() as src:
+        rows = list(csv.DictReader(src))
+    assert len(rows) == 11 and rows[0]["custom"] == "retain"
+    assert all(r["engine_version"] == ENGINE_VERSION for r in rows[1:])
+    with pytest.raises(ValueError, match="No Gold clips"):
+        load_real_phase6_arrays(tmp_path, engine_version="missing")
+    q = tmp_path / "quarantine.json"
+    q.write_text('["old"]')
+    assert read_quarantine(q) == {"old"}
+    q.write_text('{"clipIds":"old"}')
+    with pytest.raises(ValueError, match="quarantine"):
+        load_real_phase6_arrays(tmp_path, engine_version=ENGINE_VERSION)
