@@ -239,3 +239,37 @@ def test_phase101_logprob_fusion_sharpening_and_sonar_match_gold_filter(tmp_path
     assert len(filt) == 1
     assert stats["excluded_shadow_count"] == 0
     assert stats["excluded_low_quality_count"] == 0
+
+
+def test_fold_calibration_is_independent_of_test_batch() -> None:
+    from ping_ml.phase6_eval import _calibrate_fold
+
+    rng = np.random.default_rng(72)
+    y = np.tile(np.arange(8), 3)
+    calibration = rng.normal(size=(24, 8)).astype(np.float32)
+    test = rng.normal(size=(10, 8)).astype(np.float32)
+    args = (calibration, rng.random(24), y, y == 0, 0.06)
+    probs, labels, temp = _calibrate_fold(*args, test, np.ones(10))
+    one, label, same_temp = _calibrate_fold(*args, test[:1], np.ones(1))
+    np.testing.assert_allclose(probs[:1], one)
+    assert labels[0] == label[0] and temp == same_temp
+
+
+def test_hard_negative_is_rejected_even_with_remaining_idle_budget() -> None:
+    from ping_ml.phase6_eval import calibrate_conformal_thresholds, apply_conformal_abstention
+
+    y = np.zeros(30, dtype=int)
+    probs = np.eye(8, dtype=np.float32)[y]
+    probs[0, :2] = [0.06, 0.94]
+    cuts, fpr = calibrate_conformal_thresholds(probs, y, hn_mask=np.arange(30) == 0)
+    assert apply_conformal_abstention(probs, cuts)[0] == 0
+    assert fpr == 0
+
+
+def test_active_gate_never_promotes_idle_to_a_gesture() -> None:
+    from ping_ml.phase6_eval import _apply_active_gate
+
+    raw = np.array([[0.97, 0.03], [0.04, 0.96]], dtype=np.float32)
+    gated = _apply_active_gate(raw, np.array([0.99, 0.91]))
+    np.testing.assert_allclose(gated, [[0.97, 0.03], [0.09, 0.91]], atol=1e-6)
+    np.testing.assert_allclose(gated.sum(axis=1), 1.0)

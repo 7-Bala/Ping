@@ -588,16 +588,15 @@ def create_app(
 
     @app.post("/api/studio/save-live-directed")
     async def studio_save_live_directed(req: SaveLiveDirectedRequest) -> JSONResponse:
+        # A missed vision-confirmed rep may use the ring. Never substitute a
+        # previous cached gesture for an unknown or expired burst identifier.
         burst = None
-        if runtime.onnx_classifier is not None:
-            if req.burstId:
-                burst = runtime.onnx_classifier.get_burst(req.burstId)
-            if burst is None:
-                burst = runtime.onnx_classifier.get_burst()
-            if burst is not None:
-                # Only reuse the cached live burst if it happened within the last 2.0 s
-                if (time.time() * 1000.0 - float(burst.get("timestampMs", 0))) > 2000.0:
-                    burst = None
+        if runtime.onnx_classifier is not None and req.burstId:
+            candidate = runtime.onnx_classifier.get_burst(req.burstId)
+            if candidate is not None and candidate.get("burstId") == req.burstId:
+                age_ms = time.time() * 1000.0 - float(candidate.get("timestampMs", 0))
+                if 0 <= age_ms <= 2000:
+                    burst = candidate
         code, payload = runtime.studio.save_live_directed(
             req,
             burst,

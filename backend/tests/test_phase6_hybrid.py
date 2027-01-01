@@ -545,3 +545,49 @@ def test_phase8_no_wave_collapse_bundle_metadata_and_sync_room_lock(tmp_path: Pa
     assert (idle_fp / max(1, idle_tot)) <= 0.15, f"Idle/HN FP too high: {idle_fp}/{idle_tot}"
 
 
+
+
+def test_batched_dtw_matches_scalar_across_base_and_live_templates() -> None:
+    from ping_backend.rocket_dtw import banded_dtw_distance, downsample_dtw_20
+
+    rng = np.random.default_rng(310)
+    query = rng.normal(size=(6, 40)).astype(np.float32)
+    q = downsample_dtw_20(query)
+    for band in (0, 3, 4, 20):
+        bank = DTWTemplateBank(band=band)
+        expected = np.full(len(PING_GESTURES), -4.0)
+        for i, gesture in enumerate(PING_GESTURES):
+            scores = []
+            for j in range(i % 4):
+                tmpl = rng.normal(size=(6, 40)).astype(np.float32)
+                live = j % 2 == 1
+                (bank.live_templates if live else bank.base_templates)[gesture].append(tmpl)
+                d = banded_dtw_distance(q, downsample_dtw_20(tmpl), band)
+                scores.append(d * (0.85 if live else 1.0))
+            if scores:
+                expected[i] = -min(scores) / bank.temperature
+        np.testing.assert_allclose(bank.predict_logits(query), expected, rtol=1e-6, atol=1e-6)
+
+
+def test_logprob_inference_uses_training_guard_proxy(tmp_path: Path) -> None:
+    from ping_backend.config import DEFAULT_MODEL_PATH, DEFAULT_PROTO_PATH, DEFAULT_HYBRID_BUNDLE_PATH
+
+    clf = PingNetONNXClassifier(DEFAULT_MODEL_PATH, DEFAULT_PROTO_PATH, DEFAULT_HYBRID_BUNDLE_PATH,
+                                 tmp_path / "unused.npz")
+    assert clf.available
+    rng = np.random.default_rng(901)
+    clf._room_mu = np.zeros(64, np.float32)
+    clf._room_sigma = np.ones(64, np.float32)
+    clf._doppler_l_mu = clf._doppler_r_mu = 0.5
+    clf._dop_l_buf.extend(rng.random((40, 32), dtype=np.float32))
+    clf._dop_r_buf.extend(rng.random((40, 32), dtype=np.float32))
+    clf._z_fast_buf.extend(np.zeros((40, 64), dtype=np.complex64))
+    clf._guard_buf.extend(np.ones(40))
+    clf._fusion_mode = "logprob"
+    first = clf._run_hybrid_inference()
+    clf._guard_buf.extend(np.full(40, 42.0))
+    second = clf._run_hybrid_inference()
+    assert first is not None and second is not None
+    np.testing.assert_allclose(first[0], second[0], atol=1e-6)
+    clf._fusion_mode = "logit"
+    assert clf._feature_guard(np.ones(40)) is not None

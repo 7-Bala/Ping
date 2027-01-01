@@ -267,3 +267,17 @@ def test_baseline_relative_far_field_gate_allows_static_nf_room() -> None:
     )
     clf.update(sample_ff, profile=ENVIRONMENT_PROFILES["balanced"])
     assert clf.gate_status == "Gated: far-field"
+
+    # A real hand can arrive with a far-field spike. Remember its evidence
+    # until classification, even when the last frame is quiet.
+    from dataclasses import replace
+
+    for evidence in ({"doppler_ratio": 4.0}, {"fmcw_locked": True}, {"energy_z": 4.0}):
+        clf.reset_pending_state()
+        clf.update(replace(sample_ff, timestamp=3.0, **evidence), profile=ENVIRONMENT_PROFILES["balanced"])
+        assert clf.gate_status != "Gated: far-field"
+        clf.update(replace(sample_ff, timestamp=3.1), profile=ENVIRONMENT_PROFILES["balanced"])
+        assert clf.gate_status != "Gated: far-field"
+    clf.reset_pending_state()
+    clf.update(replace(sample_ok, timestamp=4.0, near_field_ratio=0.5, idle_near_field_ratio=12.1))
+    assert clf.gate_status != "Gated: far-field"

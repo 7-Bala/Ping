@@ -12,13 +12,13 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from pydantic import BaseModel, Field
 
 from .config import EnvironmentName
-from .features import WINDOW_FRAMES
+from .features import WINDOW_FRAMES, clip_acoustic_quality
 from .schemas import PING_GESTURES
 from .sonar_engine import SonarFrame
 
@@ -132,12 +132,14 @@ class SaveLiveDirectedRequest(BaseModel):
     visionVerified: bool = True
     visionKinematics: list[list[float]] | None = None
     source: str = "directed_live_90"
-    triggerSource: str = "vision_90"  # "vision_90" | "sonar_match"
+    triggerSource: Literal["vision_90", "sonar_match"] = "vision_90"
     sonarLabel: str = ""
     sonarConfidence: float = Field(default=0.0, ge=0.0, le=1.0)
-    handDetected: bool = True
+    handDetected: bool = False
+    sweetSpotFrames: int = Field(default=0, ge=0)
+    repsPerClass: int | None = Field(default=None, ge=1)
     minConfidence: float = Field(default=0.90, ge=0.45, le=0.99)
-    minSnrDb: float = Field(default=38.0, ge=0.0, le=80.0)
+    minSnrDb: float = Field(default=38.0, ge=38.0, le=80.0)
     burstId: str | None = None
     peakOffsetMs: float = Field(default=0.0, ge=0.0, le=3800.0)
 
@@ -207,6 +209,8 @@ class StudioManager:
         self._lock = threading.Lock()
         self._saved_stack: list[tuple[Path, str, str, str]] = []  # (abs, rel, room, user)
         self._clip_meta_by_path: dict[str, dict[str, Any]] = {}
+        self._directed_bursts: deque[str] = deque(maxlen=64)
+        self._dead_clip_cache: dict[str, bool] = {}
         self._vk_flag_cache: dict[str, bool] = {}
 
         # Phase 7.5 calibrated room acoustic baseline & disturbance settle tracking
@@ -586,6 +590,15 @@ class StudioManager:
                             low_q = True
                     except ValueError:
                         pass
+                # Match the training filter before deciding a room is full.
+                if not low_q and lbl != "hold":
+                    if rel_p_chk not in self._dead_clip_cache:
+                        try:
+                            peak, shoulder, contrast = clip_acoustic_quality(self.recordings_dir / rel_p_chk)
+                            self._dead_clip_cache[rel_p_chk] = peak < 0.80 and shoulder < 1.8 and contrast < 3.0
+                        except (OSError, ValueError, KeyError):
+                            self._dead_clip_cache[rel_p_chk] = True
+                    low_q = self._dead_clip_cache[rel_p_chk]
                 if low_q:
                     excluded_low_q += 1
                     continue
@@ -843,31 +856,40 @@ class StudioManager:
         if eff_label not in PING_GESTURES:
             return 400, {"saved": False, "error": f"Invalid label '{req.label}'"}
 
-        trigger_src = (req.triggerSource or "vision_90").strip().lower()
-        if trigger_src == "sonar_match":
-            if not req.handDetected:
+        if req.burstId and req.burstId in self._directed_bursts:
+            return 200, {"saved": False, "detail": "Burst already saved"}
+        if req.triggerSource == "sonar_match":
+            if not req.handDetected or req.sweetSpotFrames < 5:
                 return 200, {
                     "saved": False,
                     "reason": "no_hand_detected",
                     "detail": "Sonar match requires an active hand in the sweet spot",
                 }
-            if float(req.sonarConfidence) < 0.45:
+            # Older clients omit minConfidence on sonar requests.
+            threshold = min(0.80, req.minConfidence) if "minConfidence" in req.model_fields_set else 0.50
+            if req.sonarConfidence < threshold:
                 return 200, {
                     "saved": False,
                     "reason": "low_sonar_confidence",
-                    "detail": f"Sonar {req.sonarConfidence*100:.0f}% < 45% minimum",
+                    "detail": f"Sonar {req.sonarConfidence*100:.0f}% < {threshold*100:.0f}% minimum",
                 }
             sonar_lbl = (req.sonarLabel or "").strip()
-            if sonar_lbl and sonar_lbl != eff_label:
+            if sonar_lbl != eff_label or eff_label == "idle":
                 return 200, {
                     "saved": False,
                     "reason": "sonar_label_mismatch",
                     "detail": f"Sonar saw {sonar_lbl}, expected {eff_label}",
                 }
+            if not self.mock_audio and (
+                burst is None or burst.get("abstained") or burst.get("predictedLabel") != eff_label
+                or float(burst.get("confidence", 0)) < threshold
+                or (req.burstId and burst.get("burstId") != req.burstId)
+            ):
+                return 200, {"saved": False, "detail": "No fresh matching sonar burst"}
             source = "directed_sonar_match"
         else:
             source = req.source if req.source in ("directed_live_90", "shadow_gold_90") else "directed_live_90"
-            min_conf = max(0.90, req.minConfidence) if source == "shadow_gold_90" else req.minConfidence
+            min_conf = max(0.90, req.minConfidence)
             if float(req.visionScore) < min_conf:
                 return 200, {
                     "saved": False,
@@ -951,6 +973,8 @@ class StudioManager:
         stats_before = self.get_dataset_stats(room=room, user=user, engine=ENGINE_VERSION)
         rep_idx = int(stats_before["counts"].get(bucket_key, 0))
         ts = int(time.time() * 1000)
+        if req.repsPerClass is not None and rep_idx >= req.repsPerClass:
+            return 200, {"saved": False, "reason": "cap_reached", "detail": "Cap reached"}
         tag = "dirsn" if source == "directed_sonar_match" else ("dir90" if source == "directed_live_90" else "shg90")
         clip_id = f"{room}_{user}_{tag}_{sublabel}_{rep_idx:03d}_{ts}"
         rel_path = f"{room}/{eff_label}/{clip_id}.npz"
@@ -1016,6 +1040,8 @@ class StudioManager:
             self._saved_stack.append((abs_path, rel_path, room, user))
             self._clip_meta_by_path[rel_path] = {"peakRatio": peak_ratio, "timestamp": ts}
             self._vk_flag_cache[rel_path] = has_vk
+            if used_live_burst and req.burstId:
+                self._directed_bursts.append(req.burstId)
 
         saved_clip = {
             "clipId": clip_id,

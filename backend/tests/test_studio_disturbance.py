@@ -47,6 +47,9 @@ def _push_synthetic_frames(
     gated = noise_gated_idxs or set()
     for i in range(count):
         fr = eng.process_frame(src.next_frame(), timestamp=i * 0.04)
+        # A stationary mock target alone is a dead active clip.
+        if 16 <= i < 21:
+            fr.doppler_spec_l[6:9] += 0.1
         fr.ambient_noise_db = ambient_db
         fr.active_environment = active_env  # type: ignore[assignment]
         fr.noise_gated = i in gated
@@ -258,7 +261,7 @@ def test_dataset_stats_gold_only_excludes_shadow_and_low_snr(tmp_path: Path) -> 
     for rel in ("rm/orbit/g0.npz", "rm/orbit/sh0.npz", "rm/wave/low0.npz"):
         fp = mgr.recordings_dir / rel
         fp.parent.mkdir(parents=True, exist_ok=True)
-        fp.write_bytes(b"npz")
+        np.savez(fp, doppler_l=np.ones((40, 32)), doppler_r=np.ones((40, 32)), doppler_l_mu=1.0, doppler_r_mu=1.0)
 
     m_path = mgr.recordings_dir / "manifest.csv"
     with m_path.open("w", newline="", encoding="utf-8") as fh:
@@ -401,7 +404,7 @@ def test_save_live_directed_gold_gates_and_real_feedback_snr(tmp_path: Path) -> 
             json={
                 "room": "rm_dir", "user": "bala", "label": "wave",
                 "visionScore": 0.60, "triggerSource": "sonar_match",
-                "sonarLabel": "wave", "sonarConfidence": 0.40, "handDetected": True,
+                "sonarLabel": "wave", "sonarConfidence": 0.40, "handDetected": True, "sweetSpotFrames": 5,
                 "minSnrDb": 38.0, "visionKinematics": vk,
             },
         )
@@ -414,10 +417,29 @@ def test_save_live_directed_gold_gates_and_real_feedback_snr(tmp_path: Path) -> 
             json={
                 "room": "rm_dir", "user": "bala", "label": "wave",
                 "visionScore": 0.60, "triggerSource": "sonar_match",
-                "sonarLabel": "wave", "sonarConfidence": 0.58, "handDetected": True,
+                "sonarLabel": "wave", "sonarConfidence": 0.58, "handDetected": True, "sweetSpotFrames": 5,
                 "minSnrDb": 38.0, "visionKinematics": vk,
             },
         )
         assert r_sm_ok.status_code == 200 and r_sm_ok.json()["saved"] is True, r_sm_ok.text
         assert r_sm_ok.json()["source"] == "directed_sonar_match"
         assert r_sm_ok.json()["counts"]["wave"] == 2
+
+
+def test_directed_sonar_requires_fresh_matching_burst_and_hand(tmp_path: Path) -> None:
+    from ping_backend.studio import SaveLiveDirectedRequest
+
+    manager = _make_manager(tmp_path, mock_audio=False)
+    request = SaveLiveDirectedRequest(
+        room="test", label="wave", visionScore=0.4, triggerSource="sonar_match",
+        sonarLabel="wave", sonarConfidence=0.65, handDetected=True, sweetSpotFrames=5, burstId="b1",
+    )
+    burst = {"burstId": "b1", "predictedLabel": "wave", "confidence": 0.65}
+    for changes, candidate in [
+        ({"sweetSpotFrames": 4}, burst), ({"minConfidence": 0.70}, burst),
+        ({"sonarLabel": ""}, burst), ({}, None), ({}, dict(burst, abstained=True)),
+        ({}, dict(burst, burstId="stale")), ({}, dict(burst, predictedLabel="push")),
+    ]:
+        _, response = manager.save_live_directed(request.model_copy(update=changes), candidate, 55, 48)
+        assert not response["saved"]
+    assert not (manager.recordings_dir / "manifest.csv").exists()

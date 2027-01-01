@@ -12,6 +12,7 @@ and 17..18 via baseline-subtracted excess, and exposes `extract_v2_physics_featu
 from __future__ import annotations
 
 import itertools
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -693,6 +694,9 @@ def compute_room_match_logits(
 ) -> tuple[np.ndarray, int]:
     """Sharp room-first logits blending compact 18-d orthogonal physics + 20-frame banded DTW."""
     q_dtw = downsample_dtw_20(traj_6)
+    live_distances = iter(_bank_distances(
+        q_dtw, [t for g in PING_GESTURES if g != "idle" for t in dtw_bank.live_templates[g]], 3,
+    ))
     q_raw = _to_physics_18(kin_vec)
 
     per_class: dict[PingGesture, list[np.ndarray]] = {}
@@ -765,9 +769,7 @@ def compute_room_match_logits(
 
         d_score = -4.0
         if live_dtw:
-            best_d = min(
-                banded_dtw_distance(q_dtw, downsample_dtw_20(tmpl), band=3) for tmpl in live_dtw
-            )
+            best_d = min(next(live_distances) for _ in live_dtw)
             d_score = float((1.50 - best_d) / max(0.14, dtw_temp))
 
         k_score = -4.0
@@ -822,6 +824,31 @@ def banded_dtw_distance(a: np.ndarray, b: np.ndarray, band: int = 4) -> float:
         prev, curr = curr, prev
 
     return float(np.sqrt(max(0.0, prev[t_b]) / max(1, t_a + t_b)))
+
+
+@lru_cache(maxsize=20)
+def _dtw_diagonals(band: int) -> tuple[tuple[np.ndarray, ...], ...]:
+    """Independent cells on each anti-diagonal of the fixed 20-frame grid."""
+    i, j = np.indices((20, 20))
+    rows = []
+    for diagonal in range(39):
+        a, b = np.where((i + j == diagonal) & (np.abs(i - j) <= band))
+        rows.append((a, b, a + 1, b + 1))
+    return tuple(rows)
+
+
+def _bank_distances(query: np.ndarray, templates: list[np.ndarray], band: int) -> np.ndarray:
+    """Evaluate the scalar DTW recurrence across all templates in one pass."""
+    if not templates:
+        return np.empty(0)
+    bank = np.stack([downsample_dtw_20(t) for t in templates])
+    squares = np.sum(query * query, axis=0)[:, None] + np.sum(bank * bank, axis=1)[:, None, :]
+    cost = np.maximum(0, squares - 2.0 * (query.T @ bank)).transpose(1, 2, 0)
+    dp = np.full((21, 21, len(bank)), 1e12, dtype=np.float64)
+    dp[0, 0] = 0
+    for a, b, i, j in _dtw_diagonals(max(0, band)):
+        dp[i, j] = cost[a, b] + np.minimum(dp[a, b], np.minimum(dp[a, j], dp[i, b]))
+    return np.sqrt(dp[-1, -1] / 40.0)
 
 
 class DTWTemplateBank:
@@ -888,18 +915,16 @@ class DTWTemplateBank:
     def predict_logits(self, traj_6: np.ndarray, live_boost: float = 0.85) -> np.ndarray:
         q = downsample_dtw_20(np.asarray(traj_6, dtype=np.float32))
         logits = np.full(len(PING_GESTURES), -4.0, dtype=np.float32)
+        templates = [t for g in PING_GESTURES for t in (*self.base_templates[g], *self.live_templates[g])]
+        distances = _bank_distances(q, templates, self.band)
+        offset = 0
         for ci, g in enumerate(PING_GESTURES):
-            best = 1e9
-            for tmpl in self.base_templates[g]:
-                d = banded_dtw_distance(q, downsample_dtw_20(tmpl), band=self.band)
-                if d < best:
-                    best = d
-            for tmpl in self.live_templates[g]:
-                d = banded_dtw_distance(q, downsample_dtw_20(tmpl), band=self.band) * live_boost
-                if d < best:
-                    best = d
-            if best < 1e8:
-                logits[ci] = float(-best / self.temperature)
+            mid = offset + len(self.base_templates[g])
+            end = mid + len(self.live_templates[g])
+            if end > offset:
+                distances[mid:end] *= live_boost
+                logits[ci] = -distances[offset:end].min() / self.temperature
+            offset = end
         return logits
 
     def to_arrays(self, prefix: str = "dtw") -> dict[str, np.ndarray]:

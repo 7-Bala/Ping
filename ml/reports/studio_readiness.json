@@ -1,9 +1,18 @@
 {
-  "overallMacroF1": 0.8103,
-  "loroMacroF1": 0.0528,
+  "overallMacroF1": 0.8186,
+  "loroMacroF1": null,
   "hardNegIdleFpr": 0.0,
   "clipCount": 130,
   "totalClips": 130,
+  "goldByRoomUser": {
+    "room1": {
+      "bala": 22
+    },
+    "room_viva": {
+      "bala": 153
+    }
+  },
+  "totalGoldClips": 175,
   "clutterCount": 144,
   "kinematicsCount": 20,
   "excludedShadowCount": 82,
@@ -15,18 +24,48 @@
       "path": "room_viva/orbit/room_viva_bala_fb_orbit_017_1798791842255.npz",
       "trueLabel": "orbit",
       "predLabel": "double_tap",
-      "trueProb": 0.0256,
-      "predProb": 0.7169,
+      "trueProb": 0.0028,
+      "predProb": 0.8126,
       "headVotes": 3,
       "source": "live_feedback"
+    },
+    {
+      "clipId": "room_viva_bala_orbit_037_1798714102941",
+      "path": "room_viva/orbit/room_viva_bala_orbit_037_1798714102941.npz",
+      "trueLabel": "orbit",
+      "predLabel": "pull",
+      "trueProb": 0.0202,
+      "predProb": 0.9561,
+      "headVotes": 3,
+      "source": "studio"
+    },
+    {
+      "clipId": "room_viva_bala_idle_010_1798648000516",
+      "path": "room_viva/idle/room_viva_bala_idle_010_1798648000516.npz",
+      "trueLabel": "idle",
+      "predLabel": "hold",
+      "trueProb": 0.0328,
+      "predProb": 0.7495,
+      "headVotes": 3,
+      "source": "studio"
     },
     {
       "clipId": "room_viva_bala_pull_009_1798645357253",
       "path": "room_viva/pull/room_viva_bala_pull_009_1798645357253.npz",
       "trueLabel": "pull",
       "predLabel": "wave",
-      "trueProb": 0.0278,
-      "predProb": 0.9091,
+      "trueProb": 0.0554,
+      "predProb": 0.8746,
+      "headVotes": 2,
+      "source": "studio"
+    },
+    {
+      "clipId": "room_viva_bala_pull_000_1798645208903",
+      "path": "room_viva/pull/room_viva_bala_pull_000_1798645208903.npz",
+      "trueLabel": "pull",
+      "predLabel": "swipe",
+      "trueProb": 0.0754,
+      "predProb": 0.8946,
       "headVotes": 2,
       "source": "studio"
     },
@@ -35,49 +74,49 @@
       "path": "room_viva/orbit/room_viva_bala_orbit_005_1798644925150.npz",
       "trueLabel": "orbit",
       "predLabel": "swipe",
-      "trueProb": 0.0565,
-      "predProb": 0.7408,
+      "trueProb": 0.0762,
+      "predProb": 0.58,
       "headVotes": 2,
       "source": "studio"
     },
     {
-      "clipId": "room_viva_bala_wave_021_1798713920291",
-      "path": "room_viva/wave/room_viva_bala_wave_021_1798713920291.npz",
+      "clipId": "room1_bala_dir90_wave_000_1798791458940",
+      "path": "room1/wave/room1_bala_dir90_wave_000_1798791458940.npz",
       "trueLabel": "wave",
       "predLabel": "pull",
-      "trueProb": 0.0677,
-      "predProb": 0.6176,
+      "trueProb": 0.0789,
+      "predProb": 0.5136,
       "headVotes": 2,
-      "source": "studio"
+      "source": "directed_live_90"
     },
     {
-      "clipId": "room_viva_bala_pull_013_1798713975722",
-      "path": "room_viva/pull/room_viva_bala_pull_013_1798713975722.npz",
+      "clipId": "room_viva_bala_pull_024_1798714060141",
+      "path": "room_viva/pull/room_viva_bala_pull_024_1798714060141.npz",
       "trueLabel": "pull",
       "predLabel": "orbit",
-      "trueProb": 0.0772,
-      "predProb": 0.8556,
-      "headVotes": 2,
-      "source": "studio"
-    },
-    {
-      "clipId": "room_viva_bala_idle_010_1798648000516",
-      "path": "room_viva/idle/room_viva_bala_idle_010_1798648000516.npz",
-      "trueLabel": "idle",
-      "predLabel": "hold",
-      "trueProb": 0.0816,
-      "predProb": 0.8312,
+      "trueProb": 0.1123,
+      "predProb": 0.5815,
       "headVotes": 3,
       "source": "studio"
     },
     {
-      "clipId": "room_viva_bala_orbit_003_1798644918473",
-      "path": "room_viva/orbit/room_viva_bala_orbit_003_1798644918473.npz",
-      "trueLabel": "orbit",
+      "clipId": "room_viva_bala_wave_008_1798644463866",
+      "path": "room_viva/wave/room_viva_bala_wave_008_1798644463866.npz",
+      "trueLabel": "wave",
+      "predLabel": "orbit",
+      "trueProb": 0.1363,
+      "predProb": 0.4699,
+      "headVotes": 3,
+      "source": "studio"
+    },
+    {
+      "clipId": "room_viva_bala_wave_003_1798644440759",
+      "path": "room_viva/wave/room_viva_bala_wave_003_1798644440759.npz",
+      "trueLabel": "wave",
       "predLabel": "swipe",
-      "trueProb": 0.1156,
-      "predProb": 0.7465,
-      "headVotes": 2,
+      "trueProb": 0.1365,
+      "predProb": 0.4146,
+      "headVotes": 3,
       "source": "studio"
     }
   ],
@@ -93,12 +132,19 @@
   },
   "physicsFeatureVersion": "v3_snr_inv_72",
   "quickRefreshed": false,
+  "evaluationHeads": [
+    "physics",
+    "rocket",
+    "dtw",
+    "pingnet",
+    "prototype"
+  ],
   "rooms": [
     "room1",
     "room_viva"
   ],
   "engineVersion": "phase6_100hz",
-  "timestamp": "2027-01-01T08:39:21Z",
+  "timestamp": "2027-01-01T09:46:53Z",
   "envTierCounts": {
     "quiet": 112,
     "balanced": 18,
@@ -108,35 +154,35 @@
     "bala": 130
   },
   "perTierIdleFpr": {
-    "quiet": 25.0,
+    "quiet": 16.67,
     "balanced": 0.0
   },
   "conformalThresholds": [
     0.0,
     0.4,
-    0.511,
     0.4,
-    0.78,
-    0.6136,
     0.4,
-    0.5994
+    0.94,
+    0.4,
+    0.4,
+    0.4
   ],
-  "conformalIdleFpr": 4.0,
+  "conformalIdleFpr": 0.0,
   "deepOptimized": true,
   "perClass": [
     {
       "gesture": "idle",
-      "f1": 0.8,
+      "f1": 0.8364,
       "count": 25,
       "status": "amber",
       "topConfusion": "hold"
     },
     {
       "gesture": "wave",
-      "f1": 0.9231,
+      "f1": 0.7647,
       "count": 20,
-      "status": "ready",
-      "topConfusion": "pull"
+      "status": "amber",
+      "topConfusion": "idle"
     },
     {
       "gesture": "push",
@@ -147,14 +193,14 @@
     },
     {
       "gesture": "pull",
-      "f1": 0.75,
+      "f1": 0.7879,
       "count": 18,
       "status": "amber",
       "topConfusion": "orbit"
     },
     {
       "gesture": "hold",
-      "f1": 0.7222,
+      "f1": 0.8421,
       "count": 20,
       "status": "amber",
       "topConfusion": "idle"
@@ -168,14 +214,14 @@
     },
     {
       "gesture": "orbit",
-      "f1": 0.6207,
+      "f1": 0.625,
       "count": 17,
       "status": "needs_more",
       "topConfusion": "swipe"
     },
     {
       "gesture": "swipe",
-      "f1": 0.7143,
+      "f1": 0.7407,
       "count": 10,
       "status": "amber",
       "topConfusion": "none"

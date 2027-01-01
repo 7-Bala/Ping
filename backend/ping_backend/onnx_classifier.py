@@ -128,6 +128,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
         self._fusion_weights: tuple[float, float, float, float, float] = (0.18, 0.24, 0.08, 0.10, 0.40)
         self._fusion_mode: str = "logit"  # "logprob" (Phase 10.1+) | "logit" (legacy)
         self._fusion_temp: float = 1.0
+        self._preserve_idle = False
         self._room_profile_loaded: bool = False
         self._hold_phys_streak: int = 0
 
@@ -162,6 +163,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
         self._live_domain_shift: float = 0.0
         self._gate_status: str = "Ready"
         self._last_motion_active: bool = False
+        self._burst_near_evidence = False
 
         # Motion-burst event segmentation state machine
         self._burst_state: str = "idle_watch"  # "idle_watch" | "capturing_burst"
@@ -309,6 +311,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
                     fm_raw = str(np.asarray(hb["fusion_mode"]).reshape(-1)[0]).strip().lower()
                     if fm_raw in ("logprob", "logit"):
                         self._fusion_mode = fm_raw
+                self._preserve_idle = "preserve_idle" in hb.files and bool(hb["preserve_idle"].item())
                 if "fusion_temp" in hb.files:
                     self._fusion_temp = max(0.35, min(2.5, float(np.asarray(hb["fusion_temp"]).reshape(-1)[0])))
                 if "temperature" in hb.files:
@@ -641,6 +644,11 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             align_motion=True,
         )
 
+    def _feature_guard(self, raw: np.ndarray) -> np.ndarray | None:
+        # Log-probability bundles were trained using the Doppler proxy
+        # (None). Keep the raw guard for noise gating and burst telemetry.
+        return None if self._fusion_mode == "logprob" else raw
+
     def _run_hybrid_inference(
         self, include_dtw: bool = True
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, float] | None:
@@ -681,7 +689,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             room_sigma=self._room_sigma,
             doppler_l_mu=self._doppler_l_mu,
             doppler_r_mu=self._doppler_r_mu,
-            guard_ratio=guard_arr,
+            guard_ratio=self._feature_guard(guard_arr),
             align_motion=False,
         )
         traj_6 = extract_6ch_dtw_trajectory(traj_12)
@@ -728,7 +736,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             ):
                 pv = extract_v2_physics_features(
                     dl_al, dr_al, zf_al, self._doppler_l_mu, self._doppler_r_mu,
-                    guard_ratio=guard_arr, align_motion=False,
+                    guard_ratio=self._feature_guard(guard_arr), align_motion=False,
                 )
                 if pv.size == self._phys_mean.size:
                     pv_n = np.clip((pv - self._phys_mean) / self._phys_std, -5.0, 5.0)
@@ -792,6 +800,8 @@ class PingNetONNXClassifier(BaseGestureClassifier):
                 probs_raw = _np_softmax(blended.astype(np.float32))
                 act_sum = float(np.sum(probs_raw[1:]))
                 if act_sum > 1e-6:
+                    if self._preserve_idle:
+                        p_active_gate = min(p_active_gate, act_sum)
                     # Clean Stage-1 posterior: P(idle)=1-P(act), P(g|act)=P_raw(g)/act_sum
                     probs = np.empty_like(probs_raw)
                     probs[_IDLE_IDX] = 1.0 - p_active_gate
@@ -841,7 +851,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
         guard_arr = np.asarray(list(self._guard_buf), dtype=np.float32)
         pv = extract_v2_physics_features(
             dop_l, dop_r, z_fast, self._doppler_l_mu, self._doppler_r_mu,
-            guard_ratio=guard_arr, align_motion=False,
+            guard_ratio=self._feature_guard(guard_arr), align_motion=False,
         )
         if pv.size != self._phys_mean.size:
             return None
@@ -1023,7 +1033,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
                 room_sigma=self._room_sigma,
                 doppler_l_mu=self._doppler_l_mu,
                 doppler_r_mu=self._doppler_r_mu,
-                guard_ratio=gr_w,
+                guard_ratio=self._feature_guard(gr_w),
                 align_motion=(g != "hold"),
             )
             traj6 = extract_6ch_dtw_trajectory(traj12)
@@ -1031,7 +1041,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             if self._phys_mean is not None and self._phys_std is not None:
                 pv = extract_v2_physics_features(
                     dl_w, dr_w, zf_w, self._doppler_l_mu, self._doppler_r_mu,
-                    guard_ratio=gr_w, align_motion=(g != "hold"),
+                    guard_ratio=self._feature_guard(gr_w), align_motion=(g != "hold"),
                 )
                 if pv.size == self._phys_mean.size:
                     z_rms = float(np.sqrt(np.mean(((pv - self._phys_mean) / self._phys_std) ** 2)))
@@ -1128,6 +1138,10 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             or (abs(sample.hand_vel_cms) >= 14.0 and eff_motion_ratio >= eff_dop_thresh * 0.78)
         )
         self._last_motion_active = motion_active
+        # A strong hand onset still counts when the quiet tail closes the burst.
+        if self._burst_state == "idle_watch":
+            self._burst_near_evidence = False
+        self._burst_near_evidence |= bool(sample.fmcw_locked or eff_motion_ratio >= 3.0 or sample.energy_z >= 3.5)
         classify_now = False
         if self._burst_state == "idle_watch":
             if motion_active:
@@ -1275,6 +1289,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
                 s = sum(hold_probs.values()) or 1.0
                 hold_probs = {g: v / s for g, v in hold_probs.items()}
                 self._gate_status = "Matched: Hold"
+                self._record_live_burst("hold", hold_probs["hold"], hold_probs, prof.name)
                 return ClassificationResult("hold", hold_probs["hold"], hold_probs)
             if sample.fmcw_locked and sample.hand_cm is not None and 15.0 <= sample.hand_cm <= 55.0:
                 if self._hold_since is None:
@@ -1284,6 +1299,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
                     self._latch_until = now + (prof.latch_ms / 1000.0)
                     self._hold_since = None
                     self._gate_status = "Matched: Hold"
+                    self._record_live_burst("hold", max(best_conf, 0.78), probs, prof.name, abstained=False)
                     return ClassificationResult("hold", max(best_conf, 0.78), probs)
             else:
                 self._hold_since = None
@@ -1308,6 +1324,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
                     self._latch_until = now + (prof.latch_ms / 1000.0)
                     self._hold_phys_streak = 0
                     self._gate_status = f"Matched: Hold ({int(round(probs['hold'] * 100))}%)"
+                    self._record_live_burst("hold", float(probs["hold"]), probs, prof.name, abstained=False)
                     return ClassificationResult("hold", float(probs["hold"]), probs)
             elif probs["hold"] < 0.45:
                 self._hold_phys_streak = 0
@@ -1321,8 +1338,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             ff_spike_db >= 6.0
             and sample.far_field_clutter_db > -55.0
             and sample.near_field_ratio < 0.5 * max(sample.idle_near_field_ratio, 0.25)
-            and (not sample.fmcw_locked)
-            and eff_motion_ratio < 3.0
+            and not self._burst_near_evidence
         )
         raw_conf_cut = (
             float(self._conformal_thresholds[_GESTURE_TO_IDX[best_gesture]])
@@ -1330,7 +1346,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             else 0.0
         )
         conf_cap = 0.78 if (best_gesture == "hold" or prof.name == "loud") else 0.62
-        conformal_cutoff = min(conf_cap, raw_conf_cut)
+        conformal_cutoff = raw_conf_cut if self._fusion_mode == "logprob" else min(conf_cap, raw_conf_cut)
         # Apply conformal cutoff only when base phase6_100hz model is governing (never clobber unseen-room lock)
         apply_conformal = (
             self._conformal_thresholds is not None
@@ -1372,7 +1388,7 @@ class PingNetONNXClassifier(BaseGestureClassifier):
         else:
             self._pending_gesture = "idle"
             self._pending_count = 0
-            if far_field_clutter and motion_active:
+            if far_field_clutter and (motion_active or classify_now):
                 self._gate_status = "Gated: far-field"
                 if classify_now:
                     self._record_live_burst(best_gesture, best_conf, probs, prof.name, abstained=True)

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   classifyVisionGesture,
   computeFrameMetrics,
+  countSweetSpotFrames,
   evaluateDirectedAutoSaveGate,
   evaluateLiveProgress,
   evaluateRep,
@@ -358,4 +359,24 @@ describe('gestureCoach (Phase 7 / 7.6 Teacher-Student verifier & live coach)', (
     expect(neither.shouldSave).toBe(false);
     expect(neither.triggerSource).toBe('none');
   });
+});
+
+it('counts only hands within the sweet spot for sonar confirmation', () => {
+  const frames = [0.04, 0.65, 0.15, 0.2, 0.16, 0.17, 0.18].map((scale, tsMs) =>
+    ({ tsMs, landmarks: buildHandLandmarks(0.5, 0.5, scale) }));
+  expect(countSweetSpotFrames(frames.slice(0, 6))).toBe(4);
+  expect(countSweetSpotFrames(frames)).toBe(5);
+});
+
+it('accepts targeted swipe evaluation and never lowers the 90% camera floor', () => {
+  const input = { directedTarget: 'swipe', visionGesture: 'swipe', visionConfidence: 0.89,
+    currentCount: 0, repsPerClass: 20, minConfidence: 0.85 } as const;
+  expect(evaluateDirectedAutoSaveGate(input).shouldSave).toBe(false);
+  expect(evaluateDirectedAutoSaveGate({ ...input, targetedEvalValid: true,
+    targetedEvalScore: 0.92 }).triggerSource).toBe('vision_90');
+});
+
+it('ends the queue when every active label has reached its cap', () => {
+  expect(selectNextConfusionQueueTarget({ currentTarget: 'wave', repsPerClass: 20,
+    counts: Object.fromEntries(ALL_KEYS.map(k => [k, 25])) }).target).toBeNull();
 });

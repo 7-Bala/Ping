@@ -10,6 +10,8 @@ both carrier-shoulder (`±15..26 Hz`) and outer (`±30..160 Hz`) bands shines cl
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 
 NUM_CHANNELS = 5
@@ -245,3 +247,23 @@ def build_5ch_tensor(
 
     tensor = np.stack([ch0, ch1, ch2, ch3, ch4], axis=0).astype(np.float32, copy=False)
     return np.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def clip_acoustic_quality(fp: Path) -> tuple[float, float, float]:
+    """Computes `(max_dr, sh_excess, self_pk_med)` on a single `.npz` clip."""
+    with np.load(fp, allow_pickle=False) as c:
+        dl = np.asarray(c["doppler_l"], dtype=np.float32)
+        dr = np.asarray(c["doppler_r"], dtype=np.float32)
+        dl_mu = max(float(c["doppler_l_mu"]), 1e-6)
+        dr_mu = max(float(c["doppler_r_mu"]), 1e-6)
+    dl_o = np.sum(dl[:, :12], axis=1) + np.sum(dl[:, 20:], axis=1)
+    dr_o = np.sum(dr[:, :12], axis=1) + np.sum(dr[:, 20:], axis=1)
+    max_dr = float(np.max(np.maximum(dl_o / dl_mu, dr_o / dr_mu)))
+    rel_l = float(np.max(dl_o)) / max(float(np.median(dl_o)), 1e-5)
+    rel_r = float(np.max(dr_o)) / max(float(np.median(dr_o)), 1e-5)
+    self_pk_med = max(rel_l, rel_r)
+    sh_vec = np.concatenate([dl[:, [13, 14, 17, 18]], dr[:, [13, 14, 17, 18]]], axis=1)
+    sh_med = np.median(sh_vec, axis=0)
+    sh_mad = np.maximum(1.4826 * np.median(np.abs(sh_vec - sh_med), axis=0), 1e-4)
+    sh_excess = float(np.max(np.mean(np.maximum(0.0, sh_vec - sh_med) / sh_mad, axis=1)))
+    return max_dr, sh_excess, self_pk_med

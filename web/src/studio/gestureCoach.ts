@@ -1014,6 +1014,10 @@ export function classifyVisionGesture(
   return null;
 }
 
+export function countSweetSpotFrames(frames: LandmarkFrame[]): number {
+  return frames.filter((f) => computeFrameMetrics(f.landmarks).zone === 'sweet_spot').length;
+}
+
 export interface DirectedGateInput {
   directedTarget: StudioTargetKey;
   visionGesture: StudioTargetKey;
@@ -1023,7 +1027,7 @@ export interface DirectedGateInput {
   minConfidence?: number; // default 0.90 (Camera threshold)
   minSnrDb?: number | null; // optional acoustic SNR check (>= 38 dB)
   snrFloorDb?: number; // default 38 dB
-  targetedEvalValid?: boolean; // optional evaluateRep fallback for hold/pull/double_tap
+  targetedEvalValid?: boolean; // targeted evaluateRep result for any gesture
   targetedEvalScore?: number;
   // Phase 10.1 dual-trigger Sonar-Match path
   sonarGesture?: StudioTargetKey;
@@ -1054,25 +1058,13 @@ export interface DirectedGateResult {
  *     (default 50%) while MediaPipe confirms an active hand in the sweet spot.
  */
 export function evaluateDirectedAutoSaveGate(input: DirectedGateInput): DirectedGateResult {
-  const minConf = input.minConfidence ?? 0.90;
-  const sonarMin = input.sonarMinConfidence ?? 0.50;
+  const minConf = Math.max(0.90, input.minConfidence ?? 0.90);
+  const sonarMin = Math.max(0.45, Math.min(0.80, input.sonarMinConfidence ?? 0.50));
   const snrFloor = input.snrFloorDb ?? 38.0;
-  const isFallbackPose =
-    input.directedTarget === 'hold' ||
-    input.directedTarget === 'pull' ||
-    input.directedTarget === 'double_tap';
   const directMatch = input.visionGesture === input.directedTarget;
-  const fallbackMatch =
-    !directMatch &&
-    isFallbackPose &&
-    Boolean(input.targetedEvalValid) &&
-    (input.targetedEvalScore ?? 0) >= minConf;
-  const visionMatched = directMatch || fallbackMatch;
-  const visionEffScore = directMatch
-    ? input.visionConfidence
-    : fallbackMatch
-      ? (input.targetedEvalScore ?? 0)
-      : input.visionConfidence;
+  const targeted = input.targetedEvalValid ? (input.targetedEvalScore ?? 0) : 0;
+  const visionMatched = directMatch || targeted >= minConf;
+  const visionEffScore = Math.max(directMatch ? input.visionConfidence : 0, targeted);
 
   const sonarMatched =
     input.sonarGesture === input.directedTarget &&
@@ -1145,7 +1137,7 @@ export interface ConfusionQueueInput {
 }
 
 export interface ConfusionQueueDecision {
-  target: StudioTargetKey;
+  target: StudioTargetKey | null;
   reason: string;
 }
 
@@ -1184,18 +1176,8 @@ export function selectNextConfusionQueueTarget(
 
   const countFor = (g: StudioTargetKey): number => counts?.[g] ?? 0;
 
-  const isMastered = (g: StudioTargetKey): boolean => {
-    // Always skip classes already at >= repsPerClass when un-filled classes exist
-    if (countFor(g) >= repsPerClass) return true;
-    const r = rMap.get(g);
-    const ag = agreementFor(g);
-    const f1Ok = r ? r.f1 >= 0.90 : false;
-    const agOk = ag === null || ag >= 0.90;
-    return f1Ok && agOk && countFor(g) >= repsPerClass;
-  };
-
-  const eligibleAll = ACTIVE_QUEUE_GESTURES.filter((g) => !isMastered(g));
-  const pool = eligibleAll.length > 0 ? eligibleAll : ACTIVE_QUEUE_GESTURES;
+  const pool = ACTIVE_QUEUE_GESTURES.filter((g) => countFor(g) < repsPerClass);
+  if (!pool.length) return { target: null, reason: 'All gesture caps reached' };
 
   // 1. Interleave confused partner directly if current class has a non-idle topConfusion
   const curRow = rMap.get(currentTarget);

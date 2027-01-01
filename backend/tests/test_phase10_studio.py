@@ -17,7 +17,7 @@ def _make_fake_clip(fp: Path) -> None:
     fp.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
         fp,
-        doppler_l=np.zeros((40, 32), dtype=np.float32),
+        doppler_l=np.ones((40, 32), dtype=np.float32),
         doppler_r=np.zeros((40, 32), dtype=np.float32),
         complex_fast=np.zeros((40, 64), dtype=np.complex64),
         room_mu=np.zeros(64, dtype=np.float32),

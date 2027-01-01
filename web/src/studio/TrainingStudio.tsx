@@ -3,6 +3,7 @@ import {
   STUDIO_TARGET_CUES,
   classifyVisionGesture,
   computeFrameMetrics,
+  countSweetSpotFrames,
   evaluateDirectedAutoSaveGate,
   evaluateLiveProgress,
   evaluateRep,
@@ -125,6 +126,9 @@ interface ReadinessReport {
   flaggedBadClips?: FlaggedBadClip[];
   physicsFeatureVersion?: string;
   quickRefreshed?: boolean;
+  evaluationHeads?: string[];
+  totalGoldClips?: number;
+  goldByRoomUser?: Record<string, Record<string, number>>;
   goldClipCounts?: Record<string, number>;
   rooms: string[];
   engineVersion: string;
@@ -448,6 +452,8 @@ export default function TrainingStudio() {
   });
   const shadowHoldRef = useRef<{ ev: SonarPredEvent; untilMs: number } | null>(null);
   const shadowFramesRef = useRef<LandmarkFrame[]>([]);
+  const lastGradedBurst = useRef<string | null>(null);
+  const grading = useRef(false);
   const shadowCooldownRef = useRef(0);
   const shadowAutoMatchesSavedRef = useRef(0);
   const studioModeRef = useRef<'guided' | 'shadow'>(studioMode);
@@ -520,10 +526,10 @@ export default function TrainingStudio() {
 
   useEffect(() => {
     shadowActiveRef.current = shadowActive;
-    if (!shadowActive) {
-      shadowFramesRef.current = [];
-    }
-  }, [shadowActive]);
+    shadowFramesRef.current = [];
+    shadowRecentSonarRef.current = [];
+    lastGradedBurst.current = shadowLatestSonarRef.current.lastBurstId ?? null;
+  }, [shadowActive, room, user, shadowSubMode]);
 
   // Lightweight live sonar prediction socket strictly while Shadow Live Practice is active
   useEffect(() => {
@@ -537,6 +543,7 @@ export default function TrainingStudio() {
           const parsed = JSON.parse(ev.data) as {
             gesture?: string;
             confidence?: number;
+            lastBurstConfidence?: number;
             gateStatus?: string;
             lastBurstId?: string | null;
           };
@@ -545,7 +552,9 @@ export default function TrainingStudio() {
           const evObj: SonarPredEvent = {
             tsMs: nowWall,
             gesture: STUDIO_KEYS.includes(g) ? g : 'idle',
-            confidence: typeof parsed.confidence === 'number' ? parsed.confidence : 0,
+            confidence: g !== 'idle' && parsed.lastBurstId
+              ? (parsed.lastBurstConfidence ?? parsed.confidence ?? 0)
+              : (parsed.confidence ?? 0),
             gateStatus: typeof parsed.gateStatus === 'string' ? parsed.gateStatus : 'Ready',
             lastBurstId: typeof parsed.lastBurstId === 'string' ? parsed.lastBurstId : null,
           };
@@ -698,7 +707,17 @@ export default function TrainingStudio() {
     }
   }, []);
 
+  const activeScope = useRef(`${room}::${user}`);
+  useEffect(() => {
+    activeScope.current = `${room}::${user}`;
+    setStats(null);
+    setShadowActive(false);
+    setLastVisionConf(0);
+    setDirectedBlockReason(null);
+  }, [room, user]);
+
   const applyHydratedStats = useCallback((data: DatasetStats, scopeKey: string) => {
+    if (scopeKey !== activeScope.current) return;
     setStats(data);
     if (data.recentClips && hydratedScopeRef.current !== scopeKey) {
       hydratedScopeRef.current = scopeKey;
@@ -912,16 +931,35 @@ export default function TrainingStudio() {
             if (studioModeRef.current === 'shadow' && shadowActiveRef.current) {
               shadowFramesRef.current.push({ tsMs: nowMs, landmarks: lm });
               if (shadowFramesRef.current.length > 42) shadowFramesRef.current.shift();
-              if (
-                lm &&
-                shadowFramesRef.current.length >= 24 &&
-                Date.now() - shadowCooldownRef.current > 1300
-              ) {
-                const autoDet = classifyVisionGesture(shadowFramesRef.current);
-                if (autoDet && autoDet.confidence >= 0.62) {
+              const frames = shadowFramesRef.current;
+              const directed = shadowSubModeRef.current === 'directed';
+              const target = directedTargetRef.current;
+              const sonar = shadowLatestSonarRef.current;
+              // A fresh acoustic hit can arrive before the vision classifier
+              // has enough frames to identify a full gesture.
+              const sonarReady = directed && sonar.gesture === target &&
+                !!sonar.lastBurstId && sonar.lastBurstId !== lastGradedBurst.current &&
+                Date.now() - sonar.tsMs < 500 && sonar.confidence >= sonarMinConfRef.current &&
+                countSweetSpotFrames(frames) >= 5;
+              const readyForVision = frames.length >= 24 && Date.now() - shadowCooldownRef.current > 1300;
+              if (lm && !grading.current && (sonarReady || readyForVision)) {
+                const det = classifyVisionGesture(frames);
+                const targeted = directed ? evaluateRep(target, frames) : null;
+                const cameraReady = targeted?.valid && targeted.score >= directedThresholdRef.current;
+                const recognized = det && det.confidence >= 0.62;
+                if (sonarReady || cameraReady || recognized) {
+                  // Keep weak or mismatched guesses available for a later sonar hit.
+                  const complete = sonarReady || cameraReady || !directed ||
+                    (det?.gesture === target && det.confidence >= directedThresholdRef.current);
                   shadowCooldownRef.current = Date.now();
-                  void gradeShadowTrialRef.current?.(autoDet.gesture, autoDet.confidence, shadowFramesRef.current.slice());
-                  shadowFramesRef.current = [];
+                  grading.current = true;
+                  const trial = gradeShadowTrialRef.current?.(
+                    det?.gesture ?? 'idle', det?.confidence ?? 0, frames.slice(),
+                  );
+                  void Promise.resolve(trial).catch(() => {
+                    setDirectedBlockReason('Save failed · check backend connection');
+                  }).finally(() => { grading.current = false; });
+                  if (complete) shadowFramesRef.current = [];
                 }
               }
             }
@@ -1140,10 +1178,26 @@ export default function TrainingStudio() {
         liveHistory: history,
       });
       setDirectedQueueReason(decision.reason);
-      return decision.target;
+      return decision.target ?? current;
     },
     [],
   );
+
+  // Re-evaluate on room changes and initial hydration, before the first rep.
+  const queueFull = directedQueueMode === 'smart' && !!stats &&
+    STUDIO_KEYS.every((g) => g === 'idle' || g === 'hard_negative' || stats.counts[g] >= repsPerClass);
+  useEffect(() => {
+    if (studioMode !== 'shadow' || shadowSubMode !== 'directed' || !stats) return;
+    if (queueFull) {
+      setShadowActive(false);
+      setDirectedQueueReason('Smart Live-Focus');
+    } else if (directedQueueMode === 'single') {
+      setDirectedTarget(singleTarget);
+    } else if (stats.counts[directedTarget] >= repsPerClass) {
+      setDirectedTarget(pickNextDirectedTarget(stats.counts, shadowHistory, directedTarget));
+    }
+  }, [studioMode, shadowSubMode, stats, queueFull, directedQueueMode, singleTarget,
+      directedTarget, repsPerClass, pickNextDirectedTarget, shadowHistory]);
 
   const handleQuickRefresh = useCallback(
     async (tag?: string) => {
@@ -1240,6 +1294,8 @@ export default function TrainingStudio() {
           sonarLabel: sonarPick.gesture,
           sonarConfidence: sonarPick.confidence,
           handDetected,
+          sweetSpotFrames: countSweetSpotFrames(frames),
+          repsPerClass: repsPerClassRef.current,
           minConfidence:
             triggerSource === 'sonar_match'
               ? sonarMinConfRef.current
@@ -1247,11 +1303,14 @@ export default function TrainingStudio() {
                 ? Math.max(0.90, directedThresholdRef.current)
                 : directedThresholdRef.current,
           minSnrDb: 38.0,
-          burstId: sonarPick.lastBurstId ?? null,
+          burstId: triggerSource === 'sonar_match' ||
+            (sonarPick.gesture !== 'idle' && sonarPick.lastBurstId !== lastGradedBurst.current)
+            ? sonarPick.lastBurstId ?? null : null,
           peakOffsetMs: 0,
         }),
       });
       const data = await res.json();
+      if (activeScope.current !== `${room}::${user}`) return false;
       if (!res.ok || !data.saved) {
         if (mountedRef.current) {
           const reasonMsg = String(data.detail || data.error || data.reason || 'Acoustic gate');
@@ -1346,8 +1405,11 @@ export default function TrainingStudio() {
         shadowHoldRef.current && shadowHoldRef.current.untilMs >= nowWall - 300
           ? shadowHoldRef.current.ev
           : null;
+      const targetHit = shadowSubModeRef.current === 'directed' ? recent.slice().reverse().find((e) =>
+        e.gesture === directedTargetRef.current && e.lastBurstId && e.lastBurstId !== lastGradedBurst.current &&
+        e.confidence >= sonarMinConfRef.current && e.tsMs >= nowWall - 700) : undefined;
       const sonarPick =
-        forcedSonarPick ?? bestActive ?? heldActive ?? recent[recent.length - 1] ?? shadowLatestSonarRef.current;
+        forcedSonarPick ?? targetHit ?? bestActive ?? heldActive ?? recent[recent.length - 1] ?? shadowLatestSonarRef.current;
       const matched = sonarPick.gesture === visionGesture;
 
       if (mountedRef.current) {
@@ -1378,12 +1440,9 @@ export default function TrainingStudio() {
       // Sub-Mode A: Dual-Trigger Hands-Free Directed Auto-Save (Camera >=90% OR Sonar-Confirmed Target)
       if (shadowSubModeRef.current === 'directed') {
         const tgt = directedTargetRef.current;
-        const evalFallback =
-          visionGesture !== tgt && (tgt === 'hold' || tgt === 'pull' || tgt === 'double_tap')
-            ? evaluateRep(tgt, frames)
-            : null;
-        const visibleHandFrames = frames.reduce((acc, f) => acc + (f.landmarks ? 1 : 0), 0);
-        const handDetected = visibleHandFrames >= 5;
+        const evalFallback = evaluateRep(tgt, frames);
+        const handDetected = countSweetSpotFrames(frames) >= 5;
+        if (evalFallback.valid && evalFallback.score > visionConfidence) setLastVisionConf(evalFallback.score);
         const curCount = statsRef.current?.counts[tgt] ?? 0;
         const gate = evaluateDirectedAutoSaveGate({
           directedTarget: tgt,
@@ -1396,7 +1455,7 @@ export default function TrainingStudio() {
           snrFloorDb: 38.0,
           targetedEvalValid: evalFallback?.valid,
           targetedEvalScore: evalFallback?.score,
-          sonarGesture: sonarPick.gesture,
+          sonarGesture: forcedSonarPick?.gesture ?? targetHit?.gesture,
           sonarConfidence: sonarPick.confidence,
           sonarMinConfidence: sonarMinConfRef.current,
           handDetected,
@@ -1411,6 +1470,8 @@ export default function TrainingStudio() {
           const nextTgt = pickNextDirectedTarget(nextCounts, nextHistory, tgt);
           const saveSource =
             gate.triggerSource === 'sonar_match' ? 'directed_sonar_match' : 'directed_live_90';
+          setDirectedBlockReason('Saving Gold…');
+          if (gate.triggerSource === 'sonar_match') lastGradedBurst.current = sonarPick.lastBurstId ?? null;
           const savedOk = await saveDirectedGoldClip(
             tgt,
             gate.triggerSource === 'sonar_match' ? visionConfidence : gate.effectiveScore,
@@ -1423,6 +1484,9 @@ export default function TrainingStudio() {
             nextTgt,
           );
           if (savedOk && mountedRef.current) {
+            lastGradedBurst.current = sonarPick.lastBurstId ?? null;
+            shadowFramesRef.current = [];
+            setLastVisionConf(0);
             setDirectedTarget(nextTgt);
           }
         } else if (mountedRef.current) {
@@ -1433,7 +1497,10 @@ export default function TrainingStudio() {
             setBannerText(`Target ${STUDIO_LABELS[tgt]} — saw ${STUDIO_LABELS[visionGesture]} (${Math.round(visionConfidence * 100)}%)`);
             setBannerSub('Not saved — perform the directed gesture or wait for Sonar match.');
           } else if (gate.reason === 'low_confidence') {
-            reasonLine = `${STUDIO_LABELS[tgt]} Vision ${Math.round(gate.effectiveScore * 100)}% < ${thPct}% (and Sonar ${STUDIO_LABELS[sonarPick.gesture]} ${Math.round(sonarPick.confidence * 100)}%)`;
+            const sonarReason = sonarPick.gesture === 'idle'
+              ? formatCompactGateReason(sonarPick.gateStatus)
+              : `${STUDIO_LABELS[sonarPick.gesture]} ${Math.round(sonarPick.confidence * 100)}%`;
+            reasonLine = `Camera ${Math.round(gate.effectiveScore * 100)}% < ${thPct}% · ${sonarReason}`;
             setBannerText(`${STUDIO_LABELS[tgt]} ${Math.round(gate.effectiveScore * 100)}% < ${thPct}% threshold`);
             setBannerSub('Not saved — repeat cleanly inside the sweet-spot box.');
           } else if (gate.reason === 'cap_reached') {
@@ -1862,7 +1929,11 @@ export default function TrainingStudio() {
   const liveTotalClips = stats?.totalClips ?? 0;
   const liveClutterClips = stats?.clutterCount ?? stats?.clutterClips ?? 0;
   const liveKinClips = stats?.kinematicsCount ?? 0;
-  const trainedTotalClips = activeReadiness ? (activeReadiness.totalClips ?? activeReadiness.clipCount ?? 0) : 0;
+  const trainedScopes = activeReadiness?.goldByRoomUser;
+  const legacyGold = Object.values(activeReadiness?.goldClipCounts ?? {}).reduce((a, b) => a + b, 0);
+  const trainedTotalClips = trainedScopes && Object.keys(trainedScopes).length
+    ? (trainedScopes[room]?.[user] ?? 0)
+    : activeReadiness?.totalGoldClips ?? (legacyGold || activeReadiness?.totalClips || activeReadiness?.clipCount || 0);
   const trainedClutterClips = activeReadiness?.clutterCount ?? 0;
   const newClipsDelta = Math.max(0, liveTotalClips - trainedTotalClips);
   const newClutterDelta = Math.max(0, liveClutterClips - trainedClutterClips);
@@ -2010,31 +2081,34 @@ export default function TrainingStudio() {
             {studioMode === 'shadow' && shadowSubMode === 'directed' && (
               <div className="directed-prompt-chip" data-testid="directed-prompt-chip">
                 <span className="directed-prompt-title">
-                  DO: {STUDIO_LABELS[directedTarget].toUpperCase()} · {stats?.counts[directedTarget] ?? 0}/{repsPerClass}
+                  {queueFull ? 'All gesture caps reached' :
+                    `DO: ${STUDIO_LABELS[directedTarget].toUpperCase()} · ${stats?.counts[directedTarget] ?? 0}/${repsPerClass}`}
                 </span>
                 <span className="directed-queue-chip" data-testid="directed-queue-reason">
-                  Queue: {directedQueueReason}
+                  {queueFull ? 'Increase reps or switch rooms to continue' : `Queue: ${directedQueueReason}`}
                 </span>
-                <span className="directed-prompt-cue">{STUDIO_TARGET_CUES[directedTarget]}</span>
-                <div className="directed-conf-wrap">
-                  <div className="directed-conf-track">
-                    <div
-                      className={`directed-conf-fill ${lastVisionConf >= directedThreshold ? 'is-gold' : ''}`}
-                      style={{ width: `${Math.round(Math.min(1, Math.max(0, lastVisionConf)) * 100)}%` }}
-                    />
-                    <div
-                      className="directed-conf-mark"
-                      style={{ left: `${Math.round(directedThreshold * 100)}%` }}
-                      title={`Auto-save threshold: ${Math.round(directedThreshold * 100)}%`}
-                    />
+                {!queueFull && (<>
+                  <span className="directed-prompt-cue">{STUDIO_TARGET_CUES[directedTarget]}</span>
+                  <div className="directed-conf-wrap">
+                    <div className="directed-conf-track">
+                      <div
+                        className={`directed-conf-fill ${lastVisionConf >= directedThreshold ? 'is-gold' : ''}`}
+                        style={{ width: `${Math.round(Math.min(1, Math.max(0, lastVisionConf)) * 100)}%` }}
+                      />
+                      <div
+                        className="directed-conf-mark"
+                        style={{ left: `${Math.round(directedThreshold * 100)}%` }}
+                        title={`Auto-save threshold: ${Math.round(directedThreshold * 100)}%`}
+                      />
+                    </div>
+                    <span className="directed-conf-val">{Math.round(lastVisionConf * 100)}%</span>
                   </div>
-                  <span className="directed-conf-val">{Math.round(lastVisionConf * 100)}%</span>
-                </div>
-                {directedBlockReason && (
-                  <span className="directed-queue-chip" style={{ color: '#fcd34d' }} data-testid="directed-block-reason">
-                    {directedBlockReason}
-                  </span>
-                )}
+                  {directedBlockReason && (
+                    <span role="status" className="directed-queue-chip" style={{ color: '#fcd34d' }} data-testid="directed-block-reason">
+                      {directedBlockReason}
+                    </span>
+                  )}
+                </>)}
               </div>
             )}
             {studioMode === 'shadow' && (
@@ -2074,7 +2148,7 @@ export default function TrainingStudio() {
                     onClick={() => setShadowSubMode('directed')}
                     data-testid="submode-directed-btn"
                   >
-                    Directed Auto-Save (≥ {Math.round(directedThreshold * 100)}%)
+                    Directed Auto-Save
                   </button>
                   <button
                     type="button"
@@ -2091,6 +2165,7 @@ export default function TrainingStudio() {
                   <button
                     type="button"
                     className={`studio-btn ${shadowActive ? '' : 'studio-btn-primary'}`}
+                    disabled={!shadowActive && (!stats || (shadowSubMode === 'directed' && queueFull))}
                     onClick={() => setShadowActive((a) => !a)}
                     data-testid="shadow-toggle-btn"
                   >
@@ -2131,7 +2206,7 @@ export default function TrainingStudio() {
                       <span>Cam ≥ {Math.round(directedThreshold * 100)}%</span>
                       <input
                         type="range"
-                        min={85}
+                        min={90}
                         max={98}
                         step={1}
                         value={Math.round(directedThreshold * 100)}
@@ -2171,7 +2246,9 @@ export default function TrainingStudio() {
                 <span>
                   Sonar saw:{' '}
                   <strong>
-                    {lastShadowVerdict
+                    {(lastShadowVerdict?.sonarGesture ?? shadowSonar.gesture) === 'idle'
+                      ? 'Idle'
+                      : lastShadowVerdict
                       ? `${STUDIO_LABELS[lastShadowVerdict.sonarGesture]} (${Math.round(lastShadowVerdict.sonarConf * 100)}%)`
                       : `${STUDIO_LABELS[shadowSonar.gesture]} (${Math.round(shadowSonar.confidence * 100)}%)`}
                   </strong>
@@ -2740,7 +2817,7 @@ export default function TrainingStudio() {
               <>
                 <div className="scorecard-kpis">
                   <div className="scorecard-kpi">
-                    <div className="scorecard-kpi-label">5-Fold F1</div>
+                    <div className="scorecard-kpi-label">{activeReadiness.evaluationHeads?.length === 3 ? "Fast heads F1" : "5-Fold F1"}</div>
                     <div className="scorecard-kpi-val">
                       {(activeReadiness.overallMacroF1 * 100).toFixed(1)}%
                     </div>
