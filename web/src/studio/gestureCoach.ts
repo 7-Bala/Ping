@@ -1129,6 +1129,7 @@ export interface ConfusionQueueReadinessItem {
 }
 
 export interface ConfusionQueueInput {
+  allowed?: readonly StudioTargetKey[];
   currentTarget: StudioTargetKey;
   counts?: Partial<Record<StudioTargetKey, number>>;
   repsPerClass: number;
@@ -1176,7 +1177,7 @@ export function selectNextConfusionQueueTarget(
 
   const countFor = (g: StudioTargetKey): number => counts?.[g] ?? 0;
 
-  const pool = ACTIVE_QUEUE_GESTURES.filter((g) => countFor(g) < repsPerClass);
+  const pool = ACTIVE_QUEUE_GESTURES.filter((g) => (!input.allowed || input.allowed.includes(g)) && countFor(g) < repsPerClass);
   if (!pool.length) return { target: null, reason: 'All gesture caps reached' };
 
   // 1. Interleave confused partner directly if current class has a non-idle topConfusion
@@ -1208,7 +1209,7 @@ export function selectNextConfusionQueueTarget(
     const score = f1 * 0.65 + agVal * 0.35 + needRepBonus + (cnt / Math.max(1, repsPerClass)) * 0.08;
     const p = r?.topConfusion as StudioTargetKey | undefined;
     const hasPair = Boolean(
-      p && p !== g && ACTIVE_QUEUE_GESTURES.includes(p) && f1 < 0.85,
+      p && p !== g && pool.includes(p) && f1 < 0.85,
     );
     return { g, f1, ag, cnt, score, pair: hasPair ? p : undefined };
   });

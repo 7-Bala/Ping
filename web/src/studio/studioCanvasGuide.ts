@@ -432,36 +432,39 @@ export function drawStudioCanvasOverlay(
     ctx.restore();
   }
 
-  // 5. Top-left phase/target chip (sits cleanly beneath top pill bar)
-  const phaseLabel =
-    state.phase === 'capture'
-      ? 'Perform now'
-      : state.phase === 'ready'
-        ? 'Get ready'
-        : state.phase === 'waiting'
-          ? 'Noise paused'
-          : state.phase === 'saved'
-            ? 'Saved'
-            : state.phase === 'rejected'
-              ? 'Flagged'
-              : 'Guide';
-  const hudText = state.shadowMode
-    ? `SHADOW PRACTICE · ${state.shadowActive ? 'Active' : 'Paused'}`
-    : `${state.targetLabel.toUpperCase()} · Rep ${state.repIndex}/${state.repsTotal} · ${phaseLabel}`;
-  ctx.save();
-  ctx.font = '600 11.5px -apple-system, BlinkMacSystemFont, sans-serif';
-  const hudW = ctx.measureText(hudText).width + 20;
-  ctx.fillStyle = state.shadowMode && state.shadowActive
-    ? 'rgba(22, 101, 52, 0.85)'
-    : 'rgba(17, 19, 24, 0.78)';
-  roundedRect(ctx, 12, 42, hudW, 24, 999);
-  ctx.fill();
-  ctx.fillStyle = '#f5f5f7';
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(hudText, 22, 54.5);
-  ctx.restore();
+  // Directed practice already shows status and rep count outside the canvas.
+  if (!state.shadowMode) {
+    // 5. Top-left phase/target chip (sits cleanly beneath top pill bar)
+    const phaseLabel =
+      state.phase === 'capture'
+        ? 'Perform now'
+        : state.phase === 'ready'
+          ? 'Get ready'
+          : state.phase === 'waiting'
+            ? 'Noise paused'
+            : state.phase === 'saved'
+              ? 'Saved'
+              : state.phase === 'rejected'
+                ? 'Flagged'
+                : 'Guide';
+    const hudText = state.shadowMode
+      ? `SHADOW PRACTICE · ${state.shadowActive ? 'Active' : 'Paused'}`
+      : `${state.targetLabel.toUpperCase()} · Rep ${state.repIndex}/${state.repsTotal} · ${phaseLabel}`;
+    ctx.save();
+    ctx.font = '600 11.5px -apple-system, BlinkMacSystemFont, sans-serif';
+    const hudW = ctx.measureText(hudText).width + 20;
+    ctx.fillStyle = state.shadowMode && state.shadowActive
+      ? 'rgba(22, 101, 52, 0.85)'
+      : 'rgba(17, 19, 24, 0.78)';
+    roundedRect(ctx, 12, 42, hudW, 24, 999);
+    ctx.fill();
+    ctx.fillStyle = '#f5f5f7';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(hudText, 22, 54.5);
+    ctx.restore();
 
+  }
   // 6. Full border glow + Instant Flag / Verified / Noise Flash Badge (~1.1 s)
   if (flashActive && state.flash) {
     const fade = Math.max(0.25, 1 - Math.max(0, flashAge - 0.55) / 0.45);

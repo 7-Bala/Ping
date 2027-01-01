@@ -380,3 +380,15 @@ it('ends the queue when every active label has reached its cap', () => {
   expect(selectNextConfusionQueueTarget({ currentTarget: 'wave', repsPerClass: 20,
     counts: Object.fromEntries(ALL_KEYS.map(k => [k, 25])) }).target).toBeNull();
 });
+
+it('keeps practice within the selected gestures even when the model confuses excluded ones', () => {
+  const input = {
+    allowed: ['push', 'double_tap', 'wave', 'pull'] as const,
+    currentTarget: 'push' as const, repsPerClass: 10,
+    perClassReadiness: [{gesture: 'push', f1: 0.5, topConfusion: 'orbit'}],
+    counts: {push: 10, wave: 12, double_tap: 10, pull: 9},
+  };
+  expect(selectNextConfusionQueueTarget(input).target).toBe('pull');
+  input.counts.pull++;
+  expect(selectNextConfusionQueueTarget(input).target).toBeNull();
+});
