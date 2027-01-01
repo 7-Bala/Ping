@@ -23,6 +23,10 @@ from ping_ml.feature_cache import PerClipFeatureCache
 from ping_ml.phase6_eval import (
     _compute_sample_weights,
     _detect_flagged_bad_clips,
+    _fit_fusion_temperature_brier_ece,
+    _fuse_logprob_logits,
+    _median_conf_on_correct,
+    _np_softmax,
     filter_gold_manifest,
 )
 from ping_ml.pingnet import (
@@ -187,3 +191,51 @@ def test_sample_weights_quarantine_and_flagged_bad_clips(tmp_path: Path) -> None
     assert len(flagged) == 1
     assert flagged[0]["clipId"] == "w3"
     assert flagged[0]["trueLabel"] == "wave" and flagged[0]["predLabel"] == "swipe"
+
+
+def test_phase101_logprob_fusion_sharpening_and_sonar_match_gold_filter(tmp_path: Path) -> None:
+    rng = np.random.default_rng(7)
+    n, k = 80, len(PING_GESTURES)
+    y = np.arange(n) % k
+    # Simulate heads where MiniROCKET/DTW have accurate top-1 but low logit std (~0.6)
+    def _mk(std_scale: float) -> np.ndarray:
+        z = rng.normal(0.0, 0.25 * std_scale, size=(n, k)).astype(np.float32)
+        z[np.arange(n), y] += 1.6 * std_scale
+        return z
+
+    lo_o, lo_r, lo_d, lo_p, lo_ph = _mk(1.2), _mk(0.55), _mk(0.50), _mk(1.8), _mk(1.4)
+    w = (0.16, 0.22, 0.08, 0.08, 0.46)
+    raw_flat = _np_softmax((lo_r * 1.0))  # flat MiniROCKET probabilities (~45-55%)
+    lp = _fuse_logprob_logits(lo_o, lo_r, lo_d, lo_p, lo_ph, w)
+    t_opt = _fit_fusion_temperature_brier_ece(lp, y)
+    assert 0.45 <= t_opt <= 1.50
+    probs_cal = _np_softmax((lp / t_opt).astype(np.float32))
+    med_flat = _median_conf_on_correct(raw_flat, y, active_only=True)
+    med_cal = _median_conf_on_correct(probs_cal, y, active_only=True)
+    assert med_cal > med_flat + 20.0, f"Expected log-prob calibration lift: {med_flat:.1f}% -> {med_cal:.1f}%"
+
+    # Verify directed_sonar_match is included in filter_gold_manifest (even when vision_score < 0.90)
+    fp = tmp_path / "room_t" / "wave" / "dirsn_wave.npz"
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    dl, dr, zf, ml, mr = _synth_raw_clip(seed=13, scale=1.0)
+    np.savez_compressed(
+        fp, doppler_l=dl, doppler_r=dr, complex_fast=zf,
+        room_mu=np.zeros(64, dtype=np.float32), room_sigma=np.ones(64, dtype=np.float32),
+        doppler_l_mu=np.asarray(ml, dtype=np.float32), doppler_r_mu=np.asarray(mr, dtype=np.float32),
+    )
+    mf = pd.DataFrame([
+        {
+            "path": "room_t/wave/dirsn_wave.npz",
+            "label": "wave",
+            "sublabel": "wave",
+            "source": "directed_sonar_match",
+            "vision_score": 0.62,
+            "vision_verified": 1,
+            "left_snr_db": 52.0,
+            "right_snr_db": 56.0,
+        }
+    ])
+    filt, stats = filter_gold_manifest(mf, tmp_path, exclude_shadow=True)
+    assert len(filt) == 1
+    assert stats["excluded_shadow_count"] == 0
+    assert stats["excluded_low_quality_count"] == 0

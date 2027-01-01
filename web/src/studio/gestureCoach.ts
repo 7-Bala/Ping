@@ -1020,27 +1020,42 @@ export interface DirectedGateInput {
   visionConfidence: number;
   currentCount: number;
   repsPerClass: number;
-  minConfidence?: number; // default 0.90
+  minConfidence?: number; // default 0.90 (Camera threshold)
   minSnrDb?: number | null; // optional acoustic SNR check (>= 38 dB)
   snrFloorDb?: number; // default 38 dB
   targetedEvalValid?: boolean; // optional evaluateRep fallback for hold/pull/double_tap
   targetedEvalScore?: number;
+  // Phase 10.1 dual-trigger Sonar-Match path
+  sonarGesture?: StudioTargetKey;
+  sonarConfidence?: number;
+  sonarMinConfidence?: number; // default 0.50 (configurable 0.45..0.80)
+  handDetected?: boolean; // active hand present in sweet spot (>= 5 frames)
 }
 
 export interface DirectedGateResult {
   shouldSave: boolean;
   matchedDirected: boolean;
   effectiveScore: number;
-  reason: 'ok' | 'wrong_label' | 'low_confidence' | 'cap_reached' | 'low_snr';
+  triggerSource: 'vision_90' | 'sonar_match' | 'none';
+  reason:
+    | 'ok'
+    | 'ok_sonar_match'
+    | 'wrong_label'
+    | 'low_confidence'
+    | 'cap_reached'
+    | 'low_snr';
 }
 
 /**
- * Pure double-lock Gold auto-save gate for Phase 9.4 Directed Live Trainer.
- * Auto-saves ONLY when Vision agrees with the directed target, confidence >= minConfidence
- * (default 90%), current class count < repsPerClass, and acoustic SNR >= 38 dB (when provided).
+ * Pure dual-trigger Gold auto-save gate for Phase 10.1 Directed Live Trainer.
+ * Auto-saves when:
+ *   - Path A (Camera >= 90%): Vision matches directed target at >= minConfidence, OR
+ *   - Path B (Sonar-Confirmed Target): Sonar matches directed target at >= sonarMinConfidence
+ *     (default 50%) while MediaPipe confirms an active hand in the sweet spot.
  */
 export function evaluateDirectedAutoSaveGate(input: DirectedGateInput): DirectedGateResult {
   const minConf = input.minConfidence ?? 0.90;
+  const sonarMin = input.sonarMinConfidence ?? 0.50;
   const snrFloor = input.snrFloorDb ?? 38.0;
   const isFallbackPose =
     input.directedTarget === 'hold' ||
@@ -1052,26 +1067,67 @@ export function evaluateDirectedAutoSaveGate(input: DirectedGateInput): Directed
     isFallbackPose &&
     Boolean(input.targetedEvalValid) &&
     (input.targetedEvalScore ?? 0) >= minConf;
-  const matchedDirected = directMatch || fallbackMatch;
-  const effectiveScore = directMatch
+  const visionMatched = directMatch || fallbackMatch;
+  const visionEffScore = directMatch
     ? input.visionConfidence
     : fallbackMatch
       ? (input.targetedEvalScore ?? 0)
       : input.visionConfidence;
 
-  if (!matchedDirected) {
-    return { shouldSave: false, matchedDirected: false, effectiveScore, reason: 'wrong_label' };
+  const sonarMatched =
+    input.sonarGesture === input.directedTarget &&
+    (input.sonarConfidence ?? 0) >= sonarMin &&
+    Boolean(input.handDetected);
+
+  const visionPasses = visionMatched && visionEffScore >= minConf;
+
+  if (!visionPasses && !sonarMatched) {
+    if (!visionMatched) {
+      return {
+        shouldSave: false,
+        matchedDirected: false,
+        effectiveScore: visionEffScore,
+        triggerSource: 'none',
+        reason: 'wrong_label',
+      };
+    }
+    return {
+      shouldSave: false,
+      matchedDirected: true,
+      effectiveScore: visionEffScore,
+      triggerSource: 'none',
+      reason: 'low_confidence',
+    };
   }
-  if (effectiveScore < minConf) {
-    return { shouldSave: false, matchedDirected: true, effectiveScore, reason: 'low_confidence' };
-  }
+
+  const triggerSource: 'vision_90' | 'sonar_match' = visionPasses ? 'vision_90' : 'sonar_match';
+  const effectiveScore = visionPasses ? visionEffScore : (input.sonarConfidence ?? 0);
+
   if (input.currentCount >= input.repsPerClass) {
-    return { shouldSave: false, matchedDirected: true, effectiveScore, reason: 'cap_reached' };
+    return {
+      shouldSave: false,
+      matchedDirected: true,
+      effectiveScore,
+      triggerSource,
+      reason: 'cap_reached',
+    };
   }
   if (typeof input.minSnrDb === 'number' && input.minSnrDb > 0 && input.minSnrDb < snrFloor) {
-    return { shouldSave: false, matchedDirected: true, effectiveScore, reason: 'low_snr' };
+    return {
+      shouldSave: false,
+      matchedDirected: true,
+      effectiveScore,
+      triggerSource,
+      reason: 'low_snr',
+    };
   }
-  return { shouldSave: true, matchedDirected: true, effectiveScore, reason: 'ok' };
+  return {
+    shouldSave: true,
+    matchedDirected: true,
+    effectiveScore,
+    triggerSource,
+    reason: visionPasses ? 'ok' : 'ok_sonar_match',
+  };
 }
 
 export interface ConfusionQueueReadinessItem {
@@ -1129,6 +1185,8 @@ export function selectNextConfusionQueueTarget(
   const countFor = (g: StudioTargetKey): number => counts?.[g] ?? 0;
 
   const isMastered = (g: StudioTargetKey): boolean => {
+    // Always skip classes already at >= repsPerClass when un-filled classes exist
+    if (countFor(g) >= repsPerClass) return true;
     const r = rMap.get(g);
     const ag = agreementFor(g);
     const f1Ok = r ? r.f1 >= 0.90 : false;

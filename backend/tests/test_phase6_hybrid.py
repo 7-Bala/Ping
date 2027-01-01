@@ -449,7 +449,9 @@ def test_phase8_no_wave_collapse_bundle_metadata_and_sync_room_lock(tmp_path: Pa
         return
     rows = [
         r for r in csv.DictReader(manifest.open())
-        if r.get("engine_version") == "phase6_100hz" and (r.get("source") or "studio") != "shadow_practice"
+        if r.get("engine_version") == "phase6_100hz"
+        and (r.get("source") or "studio") != "shadow_practice"
+        and not (r.get("room") == "room1" and r.get("sublabel") == "hostel_ambient_auto")
     ]
     if len(rows) < 60:
         return

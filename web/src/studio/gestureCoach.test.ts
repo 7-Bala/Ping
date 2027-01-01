@@ -315,5 +315,47 @@ describe('gestureCoach (Phase 7 / 7.6 Teacher-Student verifier & live coach)', (
     });
     expect(d2.target).not.toBe('push');
     expect(d2.target).not.toBe('double_tap');
+    // Phase 10.1: strictly skips any target already at >= repsPerClass when un-filled classes remain
+    expect(d2.target).not.toBe('wave');
+    expect(d2.target).not.toBe('hold');
+  });
+
+  it('triggers Phase 10.1 dual-trigger gate on Camera>=90% OR Sonar-Match+hand', () => {
+    // (a) Camera >= 90% passes even if Sonar is wrong
+    const camOk = evaluateDirectedAutoSaveGate({
+      directedTarget: 'wave', visionGesture: 'wave', visionConfidence: 0.94,
+      sonarGesture: 'orbit', sonarConfidence: 0.72, handDetected: true,
+      currentCount: 2, repsPerClass: 20, minConfidence: 0.90, minSnrDb: 54,
+    });
+    expect(camOk.shouldSave).toBe(true);
+    expect(camOk.triggerSource).toBe('vision_90');
+
+    // (b) Sonar == target (58%) + active hand passes even if Camera is only 72%
+    const snOk = evaluateDirectedAutoSaveGate({
+      directedTarget: 'swipe', visionGesture: 'wave', visionConfidence: 0.72,
+      sonarGesture: 'swipe', sonarConfidence: 0.58, sonarMinConfidence: 0.50,
+      handDetected: true, currentCount: 0, repsPerClass: 20, minConfidence: 0.90, minSnrDb: 54,
+    });
+    expect(snOk.shouldSave).toBe(true);
+    expect(snOk.triggerSource).toBe('sonar_match');
+    expect(snOk.reason).toBe('ok_sonar_match');
+
+    // (c) Sonar == target (68%) WITHOUT active hand -> REJECT
+    const snNoHand = evaluateDirectedAutoSaveGate({
+      directedTarget: 'swipe', visionGesture: 'idle', visionConfidence: 0.1,
+      sonarGesture: 'swipe', sonarConfidence: 0.68, sonarMinConfidence: 0.50,
+      handDetected: false, currentCount: 0, repsPerClass: 20, minConfidence: 0.90, minSnrDb: 54,
+    });
+    expect(snNoHand.shouldSave).toBe(false);
+    expect(snNoHand.triggerSource).toBe('none');
+
+    // (d) Neither passes -> REJECT
+    const neither = evaluateDirectedAutoSaveGate({
+      directedTarget: 'swipe', visionGesture: 'wave', visionConfidence: 0.70,
+      sonarGesture: 'orbit', sonarConfidence: 0.55, sonarMinConfidence: 0.50,
+      handDetected: true, currentCount: 0, repsPerClass: 20, minConfidence: 0.90, minSnrDb: 54,
+    });
+    expect(neither.shouldSave).toBe(false);
+    expect(neither.triggerSource).toBe('none');
   });
 });

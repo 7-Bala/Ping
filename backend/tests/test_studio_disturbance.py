@@ -382,3 +382,42 @@ def test_save_live_directed_gold_gates_and_real_feedback_snr(tmp_path: Path) -> 
         )
         assert fb.status_code == 200 and fb.json()["saved"] is True
         assert fb.json()["leftSnrDb"] > 0.0 and fb.json()["rightSnrDb"] > 0.0
+
+        # 5. Phase 10.1 dual-trigger sonar_match validation
+        r_sm_no_hand = client.post(
+            "/api/studio/save-live-directed",
+            json={
+                "room": "rm_dir", "user": "bala", "label": "wave",
+                "visionScore": 0.60, "triggerSource": "sonar_match",
+                "sonarLabel": "wave", "sonarConfidence": 0.58, "handDetected": False,
+                "minSnrDb": 38.0, "visionKinematics": vk,
+            },
+        )
+        assert r_sm_no_hand.status_code == 200 and r_sm_no_hand.json()["saved"] is False
+        assert r_sm_no_hand.json()["reason"] == "no_hand_detected"
+
+        r_sm_low = client.post(
+            "/api/studio/save-live-directed",
+            json={
+                "room": "rm_dir", "user": "bala", "label": "wave",
+                "visionScore": 0.60, "triggerSource": "sonar_match",
+                "sonarLabel": "wave", "sonarConfidence": 0.40, "handDetected": True,
+                "minSnrDb": 38.0, "visionKinematics": vk,
+            },
+        )
+        assert r_sm_low.status_code == 200 and r_sm_low.json()["saved"] is False
+
+        rt.engine._last_left_snr_db = 54.2
+        rt.engine._last_right_snr_db = 58.6
+        r_sm_ok = client.post(
+            "/api/studio/save-live-directed",
+            json={
+                "room": "rm_dir", "user": "bala", "label": "wave",
+                "visionScore": 0.60, "triggerSource": "sonar_match",
+                "sonarLabel": "wave", "sonarConfidence": 0.58, "handDetected": True,
+                "minSnrDb": 38.0, "visionKinematics": vk,
+            },
+        )
+        assert r_sm_ok.status_code == 200 and r_sm_ok.json()["saved"] is True, r_sm_ok.text
+        assert r_sm_ok.json()["source"] == "directed_sonar_match"
+        assert r_sm_ok.json()["counts"]["wave"] == 2

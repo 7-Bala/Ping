@@ -402,6 +402,8 @@ export default function TrainingStudio() {
   const [directedThreshold, setDirectedThreshold] = useState<number>(0.90);
   const [directedTarget, setDirectedTarget] = useState<StudioTargetKey>('wave');
   const [directedQueueReason, setDirectedQueueReason] = useState<string>('Smart Active Queue');
+  const [directedBlockReason, setDirectedBlockReason] = useState<string | null>(null);
+  const [sonarMinConf, setSonarMinConf] = useState<number>(0.50);
   const [directedSavedCount, setDirectedSavedCount] = useState<number>(0);
   const [autoRefreshEnabled, setAutoRefreshEnabled] = useState<boolean>(true);
   const [quickRefreshBusy, setQuickRefreshBusy] = useState<boolean>(false);
@@ -413,6 +415,7 @@ export default function TrainingStudio() {
   const [shadowSaveMatches, setShadowSaveMatches] = useState(false);
   const directedTargetRef = useRef<StudioTargetKey>('wave');
   const directedThresholdRef = useRef<number>(0.90);
+  const sonarMinConfRef = useRef<number>(0.50);
   const shadowSubModeRef = useRef<'directed' | 'freeform'>('directed');
   const directedQueueModeRef = useRef<'smart' | 'single'>('smart');
   const autoRefreshEnabledRef = useRef<boolean>(true);
@@ -618,6 +621,10 @@ export default function TrainingStudio() {
   }, [autoRefreshEnabled]);
 
   useEffect(() => {
+    sonarMinConfRef.current = sonarMinConf;
+  }, [sonarMinConf]);
+
+  useEffect(() => {
     readinessRef.current = retrain.readiness || stats?.readiness || null;
   }, [retrain.readiness, stats?.readiness]);
 
@@ -758,8 +765,10 @@ export default function TrainingStudio() {
   }, [refreshHealthAndStats]);
 
   // Auto-salvage genuine hostel noise spikes into hard_negative during idle gaps (no hand, 4s cooldown)
+  // Paused strictly during active Shadow / Directed practice so gestures never flood Hard Neg!
   useEffect(() => {
     if (!autoSalvage || !roomNoise || !health?.calibrated) return;
+    if (studioMode === 'shadow' && shadowActive) return;
     const isDisturbed = roomNoise.noiseGated || roomNoise.deltaDb > roomNoise.thresholdDb;
     if (!isDisturbed) return;
     if (capturingRef.current || phaseRef.current === 'capture') return;
@@ -822,6 +831,8 @@ export default function TrainingStudio() {
     repsPerClass,
     room,
     roomNoise,
+    shadowActive,
+    studioMode,
     triggerRowSavedFlash,
     user,
   ]);
@@ -1205,7 +1216,10 @@ export default function TrainingStudio() {
       sonarPick: SonarPredEvent,
       matched: boolean,
       frames: LandmarkFrame[],
-      source: 'directed_live_90' | 'shadow_gold_90',
+      source: 'directed_live_90' | 'directed_sonar_match' | 'shadow_gold_90',
+      triggerSource: 'vision_90' | 'sonar_match' = 'vision_90',
+      handDetected: boolean = true,
+      nextTargetPreview?: StudioTargetKey,
     ): Promise<boolean> => {
       const vk = extractVisionKinematics(frames, 0, 40);
       const res = await fetch(`${apiBase}/api/studio/save-live-directed`, {
@@ -1222,7 +1236,16 @@ export default function TrainingStudio() {
           visionVerified: true,
           visionKinematics: vk,
           source,
-          minConfidence: source === 'shadow_gold_90' ? Math.max(0.90, directedThresholdRef.current) : directedThresholdRef.current,
+          triggerSource,
+          sonarLabel: sonarPick.gesture,
+          sonarConfidence: sonarPick.confidence,
+          handDetected,
+          minConfidence:
+            triggerSource === 'sonar_match'
+              ? sonarMinConfRef.current
+              : source === 'shadow_gold_90'
+                ? Math.max(0.90, directedThresholdRef.current)
+                : directedThresholdRef.current,
           minSnrDb: 38.0,
           burstId: sonarPick.lastBurstId ?? null,
           peakOffsetMs: 0,
@@ -1231,11 +1254,14 @@ export default function TrainingStudio() {
       const data = await res.json();
       if (!res.ok || !data.saved) {
         if (mountedRef.current) {
+          const reasonMsg = String(data.detail || data.error || data.reason || 'Acoustic gate');
+          setDirectedBlockReason(reasonMsg);
           setBannerText(`Skipped auto-save · ${STUDIO_LABELS[target]}`);
-          setBannerSub(String(data.detail || data.error || data.reason || 'Acoustic gate'));
+          setBannerSub(reasonMsg);
         }
         return false;
       }
+      if (mountedRef.current) setDirectedBlockReason(null);
 
       const savedClip = data.savedClip as SavedClipSummary | undefined;
       setStats((prev) => ({
@@ -1263,7 +1289,7 @@ export default function TrainingStudio() {
       }));
       setSavedCounter((c) => c + 1);
       setDirectedSavedCount((c) => c + 1);
-      if (source === 'directed_live_90') {
+      if (source === 'directed_live_90' || source === 'directed_sonar_match') {
         directedSinceRefreshRef.current += 1;
         if (autoRefreshEnabledRef.current && directedSinceRefreshRef.current >= 12) {
           directedSinceRefreshRef.current = 0;
@@ -1272,16 +1298,21 @@ export default function TrainingStudio() {
       }
       triggerRowSavedFlash(target);
       if (savedClip) prependRepLog(clipToLogEntry(savedClip));
-      const pct = Math.round(visionScore * 100);
+      const pct = Math.round((triggerSource === 'sonar_match' ? sonarPick.confidence : visionScore) * 100);
+      const nextHint = nextTargetPreview ? ` → Next: ${STUDIO_LABELS[nextTargetPreview]}` : '';
+      const badge =
+        triggerSource === 'sonar_match'
+          ? `Sonar Match ${pct}%`
+          : `Camera ${pct}%`;
       const fixLabel = matched
         ? `Confirmed Sonar (${STUDIO_LABELS[target]})`
         : `Fixed Sonar Miss (${STUDIO_LABELS[sonarPick.gesture]} → ${STUDIO_LABELS[target]})`;
       setPhase('saved');
-      setBannerText(`✓ Auto-Saved Gold (${pct}% Vision) · ${fixLabel}`);
+      setBannerText(`✓ Auto-Saved Gold (${badge})${nextHint}`);
       setBannerSub(
         `${data.usedLiveBurst ? 'Exact live burst' : 'Peak-aligned ring'} · L ${data.leftSnrDb} / R ${data.rightSnrDb} dB · ${formatTierName(data.envTier || 'balanced')}`,
       );
-      triggerFlash('saved', `✓ Auto-Saved Gold (${pct}%)`, fixLabel);
+      triggerFlash('saved', `✓ Auto-Saved Gold (${badge})`, nextTargetPreview ? `Next: ${STUDIO_LABELS[nextTargetPreview]}` : fixLabel);
       return true;
     },
     [apiBase, handleQuickRefresh, prependRepLog, room, triggerFlash, triggerRowSavedFlash, user],
@@ -1292,6 +1323,7 @@ export default function TrainingStudio() {
       visionGesture: StudioTargetKey,
       visionConfidence: number,
       frames: LandmarkFrame[],
+      forcedSonarPick?: SonarPredEvent,
     ) => {
       const nowWall = Date.now();
       const firstTs = frames[0]?.tsMs ?? 0;
@@ -1315,7 +1347,7 @@ export default function TrainingStudio() {
           ? shadowHoldRef.current.ev
           : null;
       const sonarPick =
-        bestActive ?? heldActive ?? recent[recent.length - 1] ?? shadowLatestSonarRef.current;
+        forcedSonarPick ?? bestActive ?? heldActive ?? recent[recent.length - 1] ?? shadowLatestSonarRef.current;
       const matched = sonarPick.gesture === visionGesture;
 
       if (mountedRef.current) {
@@ -1343,13 +1375,15 @@ export default function TrainingStudio() {
       const minSnr = h ? Math.min(h.leftSnrDb, h.rightSnrDb) : null;
       const cap = repsPerClassRef.current;
 
-      // Sub-Mode A: Hands-Free Directed Auto-Save (>= 90% double-lock)
+      // Sub-Mode A: Dual-Trigger Hands-Free Directed Auto-Save (Camera >=90% OR Sonar-Confirmed Target)
       if (shadowSubModeRef.current === 'directed') {
         const tgt = directedTargetRef.current;
         const evalFallback =
           visionGesture !== tgt && (tgt === 'hold' || tgt === 'pull' || tgt === 'double_tap')
             ? evaluateRep(tgt, frames)
             : null;
+        const visibleHandFrames = frames.reduce((acc, f) => acc + (f.landmarks ? 1 : 0), 0);
+        const handDetected = visibleHandFrames >= 5;
         const curCount = statsRef.current?.counts[tgt] ?? 0;
         const gate = evaluateDirectedAutoSaveGate({
           directedTarget: tgt,
@@ -1362,35 +1396,56 @@ export default function TrainingStudio() {
           snrFloorDb: 38.0,
           targetedEvalValid: evalFallback?.valid,
           targetedEvalScore: evalFallback?.score,
+          sonarGesture: sonarPick.gesture,
+          sonarConfidence: sonarPick.confidence,
+          sonarMinConfidence: sonarMinConfRef.current,
+          handDetected,
         });
-        if (gate.shouldSave) {
+        if (gate.shouldSave && gate.triggerSource !== 'none') {
+          const nextCounts = {
+            ...(statsRef.current?.counts ?? {
+              idle: 0, hard_negative: 0, wave: 0, push: 0, pull: 0, hold: 0, double_tap: 0, orbit: 0, swipe: 0,
+            }),
+            [tgt]: curCount + 1,
+          };
+          const nextTgt = pickNextDirectedTarget(nextCounts, nextHistory, tgt);
+          const saveSource =
+            gate.triggerSource === 'sonar_match' ? 'directed_sonar_match' : 'directed_live_90';
           const savedOk = await saveDirectedGoldClip(
             tgt,
-            gate.effectiveScore,
+            gate.triggerSource === 'sonar_match' ? visionConfidence : gate.effectiveScore,
             sonarPick,
             sonarPick.gesture === tgt,
             frames,
-            'directed_live_90',
+            saveSource,
+            gate.triggerSource,
+            handDetected,
+            nextTgt,
           );
           if (savedOk && mountedRef.current) {
-            const nextTgt = pickNextDirectedTarget(statsRef.current?.counts, nextHistory, tgt);
             setDirectedTarget(nextTgt);
           }
         } else if (mountedRef.current) {
           const thPct = Math.round(directedThresholdRef.current * 100);
+          let reasonLine = '';
           if (gate.reason === 'wrong_label') {
+            reasonLine = `Vision saw ${STUDIO_LABELS[visionGesture]} (${Math.round(visionConfidence * 100)}%) instead of ${STUDIO_LABELS[tgt]}`;
             setBannerText(`Target ${STUDIO_LABELS[tgt]} — saw ${STUDIO_LABELS[visionGesture]} (${Math.round(visionConfidence * 100)}%)`);
-            setBannerSub('Not saved — perform the directed gesture to auto-save Gold data.');
+            setBannerSub('Not saved — perform the directed gesture or wait for Sonar match.');
           } else if (gate.reason === 'low_confidence') {
+            reasonLine = `${STUDIO_LABELS[tgt]} Vision ${Math.round(gate.effectiveScore * 100)}% < ${thPct}% (and Sonar ${STUDIO_LABELS[sonarPick.gesture]} ${Math.round(sonarPick.confidence * 100)}%)`;
             setBannerText(`${STUDIO_LABELS[tgt]} ${Math.round(gate.effectiveScore * 100)}% < ${thPct}% threshold`);
             setBannerSub('Not saved — repeat cleanly inside the sweet-spot box.');
           } else if (gate.reason === 'cap_reached') {
+            reasonLine = `${STUDIO_LABELS[tgt]} full (${curCount}/${cap}) — advancing`;
             setBannerText(`${STUDIO_LABELS[tgt]} full (${curCount}/${cap}) — skipped auto-save`);
             setDirectedTarget(pickNextDirectedTarget(statsRef.current?.counts, nextHistory, tgt));
           } else if (gate.reason === 'low_snr') {
+            reasonLine = `SNR too low (${Math.round(minSnr ?? 0)} dB < 38 dB) — raise speaker volume`;
             setBannerText(`Low SNR (${Math.round(minSnr ?? 0)} dB < 38 dB) — skipped auto-save`);
             setBannerSub('Raise speaker volume to ~70–80% or tilt laptop toward you.');
           }
+          setDirectedBlockReason(reasonLine || null);
         }
         return;
       }
@@ -1975,6 +2030,11 @@ export default function TrainingStudio() {
                   </div>
                   <span className="directed-conf-val">{Math.round(lastVisionConf * 100)}%</span>
                 </div>
+                {directedBlockReason && (
+                  <span className="directed-queue-chip" style={{ color: '#fcd34d' }} data-testid="directed-block-reason">
+                    {directedBlockReason}
+                  </span>
+                )}
               </div>
             )}
             {studioMode === 'shadow' && (
@@ -1991,10 +2051,9 @@ export default function TrainingStudio() {
                 <div className="shadow-inset-meta">
                   <span className="shadow-inset-label">Ping Sonar</span>
                   <span className="shadow-inset-pred" data-testid="shadow-sonar-pred">
-                    {STUDIO_LABELS[shadowSonar.gesture]} ({Math.round(shadowSonar.confidence * 100)}%)
                     {shadowSonar.gesture === 'idle'
-                      ? ` · ${formatCompactGateReason(shadowSonar.gateStatus)}`
-                      : ''}
+                      ? `Idle · ${formatCompactGateReason(shadowSonar.gateStatus)}`
+                      : `${STUDIO_LABELS[shadowSonar.gesture]} (${Math.round(shadowSonar.confidence * 100)}%)`}
                   </span>
                 </div>
               </div>
@@ -2069,7 +2128,7 @@ export default function TrainingStudio() {
                       <option value="single">Single Gesture</option>
                     </select>
                     <label className="studio-toggle-label" style={{ fontSize: 11.5, gap: 5 }}>
-                      <span>≥ {Math.round(directedThreshold * 100)}%</span>
+                      <span>Cam ≥ {Math.round(directedThreshold * 100)}%</span>
                       <input
                         type="range"
                         min={85}
@@ -2078,7 +2137,21 @@ export default function TrainingStudio() {
                         value={Math.round(directedThreshold * 100)}
                         onChange={(e) => setDirectedThreshold(Number(e.target.value) / 100)}
                         aria-label="Directed auto-save Vision confidence threshold"
-                        style={{ width: 72 }}
+                        style={{ width: 64 }}
+                      />
+                    </label>
+                    <label className="studio-toggle-label" style={{ fontSize: 11.5, gap: 5 }}>
+                      <span>Sonar ≥ {Math.round(sonarMinConf * 100)}%</span>
+                      <input
+                        type="range"
+                        min={45}
+                        max={80}
+                        step={5}
+                        value={Math.round(sonarMinConf * 100)}
+                        onChange={(e) => setSonarMinConf(Number(e.target.value) / 100)}
+                        aria-label="Directed auto-save Sonar Match confidence threshold"
+                        style={{ width: 58 }}
+                        data-testid="sonar-min-conf-slider"
                       />
                     </label>
                   </div>
@@ -2138,7 +2211,7 @@ export default function TrainingStudio() {
                   <div className="studio-muted" data-testid="directed-help-note">
                     {quickRefreshNote || (
                       <>
-                        Hands-free: saves exact live burst automatically when Vision matches <strong>{STUDIO_LABELS[directedTarget]}</strong> at ≥ {Math.round(directedThreshold * 100)}% and SNR ≥ 38 dB.
+                        Hands-free dual trigger: saves exact live burst when <strong>Camera ≥ {Math.round(directedThreshold * 100)}%</strong> OR <strong>Sonar confirms {STUDIO_LABELS[directedTarget]} ≥ {Math.round(sonarMinConf * 100)}%</strong> (with hand active &amp; SNR ≥ 38 dB). Auto-salvage paused while active.
                       </>
                     )}
                   </div>
@@ -2250,6 +2323,28 @@ export default function TrainingStudio() {
                     }
                   >
                     Sim 96% Wave
+                  </button>
+                  <button
+                    type="button"
+                    className="studio-btn"
+                    disabled={!shadowActive}
+                    data-testid="sim-sonar-match-btn"
+                    onClick={() =>
+                      void gradeShadowTrial(
+                        'wave',
+                        0.72,
+                        generateSyntheticRep('wave', 1500, 32, false),
+                        {
+                          tsMs: Date.now(),
+                          gesture: directedTargetRef.current,
+                          confidence: 0.62,
+                          gateStatus: 'Matched',
+                          lastBurstId: 'mock_sonar_match',
+                        },
+                      )
+                    }
+                  >
+                    Sim Sonar Match 62%
                   </button>
                 </div>
               )}

@@ -132,7 +132,11 @@ class SaveLiveDirectedRequest(BaseModel):
     visionVerified: bool = True
     visionKinematics: list[list[float]] | None = None
     source: str = "directed_live_90"
-    minConfidence: float = Field(default=0.90, ge=0.80, le=0.99)
+    triggerSource: str = "vision_90"  # "vision_90" | "sonar_match"
+    sonarLabel: str = ""
+    sonarConfidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    handDetected: bool = True
+    minConfidence: float = Field(default=0.90, ge=0.45, le=0.99)
     minSnrDb: float = Field(default=38.0, ge=0.0, le=80.0)
     burstId: str | None = None
     peakOffsetMs: float = Field(default=0.0, ge=0.0, le=3800.0)
@@ -563,7 +567,7 @@ class StudioManager:
                     continue
 
             # Exclude low-SNR or low-vision-score active clips in Gold mode (never touch idle/HN/live_feedback/directed)
-            if gold_only and lbl != "idle" and sub not in HARD_NEG_SUBLABELS and src not in ("live_feedback", "directed_live_90", "shadow_gold_90"):
+            if gold_only and lbl != "idle" and sub not in HARD_NEG_SUBLABELS and src not in ("live_feedback", "directed_live_90", "directed_sonar_match", "shadow_gold_90"):
                 low_q = False
                 l_s = r.get("left_snr_db")
                 r_s = r.get("right_snr_db")
@@ -588,7 +592,7 @@ class StudioManager:
 
             if src == "live_feedback":
                 live_feedback_count += 1
-            elif src in ("directed_live_90", "shadow_gold_90"):
+            elif src in ("directed_live_90", "directed_sonar_match", "shadow_gold_90"):
                 directed_gold_count += 1
 
             tier = _row_env_tier(r)
@@ -839,14 +843,37 @@ class StudioManager:
         if eff_label not in PING_GESTURES:
             return 400, {"saved": False, "error": f"Invalid label '{req.label}'"}
 
-        source = req.source if req.source in ("directed_live_90", "shadow_gold_90") else "directed_live_90"
-        min_conf = max(0.90, req.minConfidence) if source == "shadow_gold_90" else req.minConfidence
-        if float(req.visionScore) < min_conf:
-            return 200, {
-                "saved": False,
-                "reason": "low_vision_confidence",
-                "detail": f"Vision {req.visionScore*100:.0f}% < {min_conf*100:.0f}% threshold",
-            }
+        trigger_src = (req.triggerSource or "vision_90").strip().lower()
+        if trigger_src == "sonar_match":
+            if not req.handDetected:
+                return 200, {
+                    "saved": False,
+                    "reason": "no_hand_detected",
+                    "detail": "Sonar match requires an active hand in the sweet spot",
+                }
+            if float(req.sonarConfidence) < 0.45:
+                return 200, {
+                    "saved": False,
+                    "reason": "low_sonar_confidence",
+                    "detail": f"Sonar {req.sonarConfidence*100:.0f}% < 45% minimum",
+                }
+            sonar_lbl = (req.sonarLabel or "").strip()
+            if sonar_lbl and sonar_lbl != eff_label:
+                return 200, {
+                    "saved": False,
+                    "reason": "sonar_label_mismatch",
+                    "detail": f"Sonar saw {sonar_lbl}, expected {eff_label}",
+                }
+            source = "directed_sonar_match"
+        else:
+            source = req.source if req.source in ("directed_live_90", "shadow_gold_90") else "directed_live_90"
+            min_conf = max(0.90, req.minConfidence) if source == "shadow_gold_90" else req.minConfidence
+            if float(req.visionScore) < min_conf:
+                return 200, {
+                    "saved": False,
+                    "reason": "low_vision_confidence",
+                    "detail": f"Vision {req.visionScore*100:.0f}% < {min_conf*100:.0f}% threshold",
+                }
 
         with self._lock:
             last_ring = self._ring[-1] if self._ring else None
@@ -924,7 +951,7 @@ class StudioManager:
         stats_before = self.get_dataset_stats(room=room, user=user, engine=ENGINE_VERSION)
         rep_idx = int(stats_before["counts"].get(bucket_key, 0))
         ts = int(time.time() * 1000)
-        tag = "dir90" if source == "directed_live_90" else "shg90"
+        tag = "dirsn" if source == "directed_sonar_match" else ("dir90" if source == "directed_live_90" else "shg90")
         clip_id = f"{room}_{user}_{tag}_{sublabel}_{rep_idx:03d}_{ts}"
         rel_path = f"{room}/{eff_label}/{clip_id}.npz"
         abs_path = self.recordings_dir / rel_path

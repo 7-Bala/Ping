@@ -76,6 +76,76 @@ def _np_softmax(logits: np.ndarray) -> np.ndarray:
     return (exps / np.maximum(exps.sum(axis=-1, keepdims=True), 1e-12)).astype(np.float32)
 
 
+def _fuse_logprob_logits(
+    lo_onnx: np.ndarray,
+    lo_rock: np.ndarray,
+    lo_dtw: np.ndarray,
+    lo_proto: np.ndarray,
+    lo_phys: np.ndarray,
+    weights: tuple[float, float, float, float, float],
+) -> np.ndarray:
+    """Calibrated log-probability fusion (`sum_h w_h * log(softmax(lo_h) + eps)`)."""
+    def _lp(z: np.ndarray) -> np.ndarray:
+        return np.log(np.maximum(_np_softmax(z.astype(np.float32)), 1e-6)).astype(np.float32)
+
+    w_arr = np.asarray(weights, dtype=np.float32)
+    w_sum = max(float(w_arr.sum()), 1e-6)
+    wn = w_arr / w_sum
+    return (
+        wn[0] * _lp(lo_onnx)
+        + wn[1] * _lp(lo_rock)
+        + wn[2] * _lp(lo_dtw)
+        + wn[3] * _lp(lo_proto)
+        + wn[4] * _lp(lo_phys)
+    ).astype(np.float32)
+
+
+def _ece_score(probs: np.ndarray, y_true: np.ndarray, n_bins: int = 10) -> float:
+    preds = np.argmax(probs, axis=1)
+    confs = probs[np.arange(probs.shape[0]), preds]
+    accs = (preds == y_true).astype(np.float64)
+    ece = 0.0
+    n = float(max(1, y_true.size))
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    for bi in range(n_bins):
+        m = (confs >= edges[bi]) & (confs < (edges[bi + 1] if bi < n_bins - 1 else 1.01))
+        if np.any(m):
+            ece += (float(np.sum(m)) / n) * abs(float(np.mean(accs[m])) - float(np.mean(confs[m])))
+    return float(ece)
+
+
+def _brier_score(probs: np.ndarray, y_true: np.ndarray) -> float:
+    oh = np.zeros_like(probs, dtype=np.float64)
+    oh[np.arange(y_true.size), y_true] = 1.0
+    return float(np.mean(np.sum((probs.astype(np.float64) - oh) ** 2, axis=1)))
+
+
+def _fit_fusion_temperature_brier_ece(
+    logp_fused: np.ndarray,
+    y_true: np.ndarray,
+    t_min: float = 0.45,
+    t_max: float = 1.50,
+) -> float:
+    """Fits scalar `T_final` minimizing `Brier + 0.5 * ECE` on fused log-probabilities."""
+    best_t = 0.72
+    best_loss = float("inf")
+    for t in np.linspace(t_min, t_max, 43):
+        probs = _np_softmax((logp_fused / float(t)).astype(np.float32))
+        loss = _brier_score(probs, y_true) + 0.5 * _ece_score(probs, y_true)
+        if loss < best_loss:
+            best_loss = loss
+            best_t = float(t)
+    return round(best_t, 4)
+
+
+def _median_conf_on_correct(probs: np.ndarray, y_true: np.ndarray, active_only: bool = True) -> float:
+    preds = np.argmax(probs, axis=1)
+    ok = (preds == y_true) & ((y_true != IDLE_IDX) if active_only else np.ones_like(y_true, dtype=bool))
+    if not np.any(ok):
+        return 0.0
+    return round(float(np.median(probs[np.arange(y_true.size), preds][ok]) * 100.0), 2)
+
+
 def _idle_fpr(y_true: np.ndarray, y_pred: np.ndarray, mask: np.ndarray | None = None) -> float:
     m = (y_true == IDLE_IDX) if mask is None else ((y_true == IDLE_IDX) & mask)
     if not np.any(m):
@@ -178,7 +248,7 @@ def filter_gold_manifest(
             continue
 
         q_score = 1.0
-        if lbl != "idle" and sub not in ("hard_negative", "hostel_ambient_auto") and src not in ("live_feedback", "directed_live_90", "shadow_gold_90"):
+        if lbl != "idle" and sub not in ("hard_negative", "hostel_ambient_auto") and src not in ("live_feedback", "directed_live_90", "directed_sonar_match", "shadow_gold_90"):
             l_s = row.get("left_snr_db")
             r_s = row.get("right_snr_db")
             try:
@@ -209,7 +279,7 @@ def filter_gold_manifest(
         elif src == "live_feedback":
             # Human-verified `/` F-key bursts get highest priority
             q_score = 25.0
-        elif src in ("directed_live_90", "shadow_gold_90"):
+        elif src in ("directed_live_90", "directed_sonar_match", "shadow_gold_90"):
             try:
                 vs_dg = float(row.get("vision_score") if row.get("vision_score") is not None else 0.90)
                 if np.isnan(vs_dg):
@@ -248,7 +318,7 @@ def _compute_sample_weights(manifest: pd.DataFrame) -> np.ndarray:
     sources = manifest["source"].fillna("").astype(str).to_numpy()
     wc_col = pd.to_numeric(manifest["was_correct"], errors="coerce").to_numpy()
     for i in range(len(manifest)):
-        if sources[i] in ("directed_live_90", "shadow_gold_90", "live_feedback"):
+        if sources[i] in ("directed_live_90", "directed_sonar_match", "shadow_gold_90", "live_feedback"):
             if np.isfinite(wc_col[i]) and float(wc_col[i]) == 0.0:
                 weights[i] = 2.0
     return weights
@@ -1475,18 +1545,38 @@ def run_phase6(
             f"| PingNet={f1_score(y_all[s.test_idx], pn_oof[s.test_idx], average='macro', zero_division=0)*100:.1f}%"
         )
 
-    # Optimize global 5-head simplex weights across honest OOF logits + apply Stage-1 Active gate
+    # Optimize global 5-head simplex weights across honest OOF logits
     w_o, w_r, w_d, w_p, w_ph = _optimize_fusion_weights(
         oof_lo_onnx, oof_lo_rock, oof_lo_dtw, oof_lo_proto, oof_lo_phys, y_all
     )
-    hybrid_oof_logits = (
+    # Legacy logit-space confidence baseline (before Phase 10.1 log-prob calibration)
+    legacy_logits = (
         w_o * (oof_lo_onnx / (float(np.std(oof_lo_onnx)) + 1e-6))
         + w_r * (oof_lo_rock / (float(np.std(oof_lo_rock)) + 1e-6))
         + w_d * (oof_lo_dtw / (float(np.std(oof_lo_dtw)) + 1e-6))
         + w_p * (oof_lo_proto / (float(np.std(oof_lo_proto)) + 1e-6))
         + w_ph * (oof_lo_phys / (float(np.std(oof_lo_phys)) + 1e-6))
     )
-    hybrid_probs_raw = _np_softmax((hybrid_oof_logits * 2.4).astype(np.float32))
+    legacy_probs = _np_softmax((legacy_logits * 2.4).astype(np.float32))
+    oof_med_conf_before = _median_conf_on_correct(legacy_probs, y_all, active_only=True)
+
+    # Phase 10.1 calibrated log-probability fusion (`sum_h w_h * log(p_h + eps) / T_final`)
+    logp_oof = _fuse_logprob_logits(
+        oof_lo_onnx, oof_lo_rock, oof_lo_dtw, oof_lo_proto, oof_lo_phys, (w_o, w_r, w_d, w_p, w_ph)
+    )
+    hybrid_probs_raw = np.zeros_like(logp_oof, dtype=np.float32)
+    fold_temps: list[float] = []
+    for fi in range(len(cv)):
+        cal_m = fold_ids != fi
+        ev_m = fold_ids == fi
+        if not np.any(cal_m) or not np.any(ev_m):
+            continue
+        t_fi = _fit_fusion_temperature_brier_ece(logp_oof[cal_m], y_all[cal_m])
+        fold_temps.append(t_fi)
+        hybrid_probs_raw[ev_m] = _np_softmax((logp_oof[ev_m] / t_fi).astype(np.float32))
+    fusion_temp = _fit_fusion_temperature_brier_ece(logp_oof, y_all)
+    oof_med_conf_after = _median_conf_on_correct(hybrid_probs_raw, y_all, active_only=True)
+
     hybrid_probs_gated = _apply_active_gate(hybrid_probs_raw, oof_p_active)
     # Pick whichever gating strategy scores better honestly on Macro-F1 with <= Idle FPR
     f1_ungated = float(f1_score(y_all, np.argmax(hybrid_probs_raw, axis=1), average="macro", zero_division=0))
@@ -1518,8 +1608,9 @@ def run_phase6(
     best_phys_c = float(np.median(tuned_phys_cs)) if tuned_phys_cs else 0.45
     best_rock_a = float(np.median(tuned_rock_as)) if tuned_rock_as else 300.0
     print(
-        f"[4/5] Fusion weights (O/R/D/P/Ph) = {(w_o, w_r, w_d, w_p, w_ph)} | "
-        f"Stage-1 gate={use_gate} (ungated={f1_ungated*100:.1f}%/{hn_ungated:.1f}% vs gated={f1_gated*100:.1f}%/{hn_gated:.1f}%) | "
+        f"[4/5] LogProb Fusion (T_final={fusion_temp:.3f}, med_conf before={oof_med_conf_before:.1f}% -> after={oof_med_conf_after:.1f}%) | "
+        f"weights={(w_o, w_r, w_d, w_p, w_ph)} | Stage-1 gate={use_gate} "
+        f"(ungated={f1_ungated*100:.1f}%/{hn_ungated:.1f}% vs gated={f1_gated*100:.1f}%/{hn_gated:.1f}%) | "
         f"Conformal LOFO={conf_f1*100:.1f}% / Idle FPR={conf_idle_fpr:.1f}% / HN FPR={conf_hn_fpr:.1f}% | "
         f"C={best_phys_c:.2f}, alpha={best_rock_a:.0f}"
     )
@@ -1613,6 +1704,8 @@ def run_phase6(
         "phys_coef": pc_f,
         "phys_intercept": pi_f,
         "fusion_weights": np.asarray([w_o, w_r, w_d, w_p, w_ph], dtype=np.float32),
+        "fusion_mode": np.asarray(["logprob"]),
+        "fusion_temp": np.asarray([fusion_temp], dtype=np.float32),
         "temperature": np.asarray([dep_temp_mean], dtype=np.float32),
         "conformal_thresholds": conformal_thresholds.astype(np.float32),
         "conformal_alpha": np.asarray([float(conformal_alpha)], dtype=np.float32),
@@ -1704,6 +1797,10 @@ def run_phase6(
         "loro_status": "Pending Room 2" if len(rooms) < 2 else "Computed",
         "depth_mae_status": "N/A (real unmeasured)",
         "fusion_weights": [w_o, w_r, w_d, w_p, w_ph],
+        "fusion_mode": "logprob",
+        "fusion_temp": float(fusion_temp),
+        "oof_med_conf_before_pct": float(oof_med_conf_before),
+        "oof_med_conf_after_pct": float(oof_med_conf_after),
         "use_active_gate": bool(use_gate),
         "conformal_alpha": float(conformal_alpha),
         "conformal_thresholds": [round(float(v), 4) for v in conformal_thresholds.tolist()],
@@ -1895,14 +1992,11 @@ def run_quick_refresh(
         dtw_b = DTWTemplateBank(band=4, temperature=0.45).fit_medoids(tr6_all[s.train_idx], y_all[s.train_idx], medoids_per_class=2)
         oof_lo_dtw[s.test_idx] = np.stack([dtw_b.predict_logits(tr6_all[k]) for k in s.test_idx], axis=0)
 
-    hyb_logits = (
-        w_o * (onnx_lo / (float(np.std(onnx_lo)) + 1e-6))
-        + w_r * (oof_lo_rock / (float(np.std(oof_lo_rock)) + 1e-6))
-        + w_d * (oof_lo_dtw / (float(np.std(oof_lo_dtw)) + 1e-6))
-        + w_p * (oof_lo_proto / (float(np.std(oof_lo_proto)) + 1e-6))
-        + w_ph * (oof_lo_phys / (float(np.std(oof_lo_phys)) + 1e-6))
+    logp_qr = _fuse_logprob_logits(
+        onnx_lo, oof_lo_rock, oof_lo_dtw, oof_lo_proto, oof_lo_phys, (w_o, w_r, w_d, w_p, w_ph)
     )
-    probs_raw = _np_softmax((hyb_logits * 2.4).astype(np.float32))
+    fusion_temp_qr = _fit_fusion_temperature_brier_ece(logp_qr, y_all)
+    probs_raw = _np_softmax((logp_qr / fusion_temp_qr).astype(np.float32))
     eff_probs = _apply_active_gate(probs_raw, oof_p_active) if use_gate else probs_raw
     hyb_pred = np.argmax(eff_probs, axis=1)
     conformal_thresholds, conf_fpr = calibrate_conformal_thresholds(
@@ -1942,6 +2036,8 @@ def run_quick_refresh(
         "phys_coef": pc_f,
         "phys_intercept": pi_f,
         "fusion_weights": np.asarray([w_o, w_r, w_d, w_p, w_ph], dtype=np.float32),
+        "fusion_mode": np.asarray(["logprob"]),
+        "fusion_temp": np.asarray([fusion_temp_qr], dtype=np.float32),
         "temperature": np.asarray([temp], dtype=np.float32),
         "conformal_thresholds": conformal_thresholds.astype(np.float32),
         "conformal_alpha": np.asarray([float(conformal_alpha)], dtype=np.float32),

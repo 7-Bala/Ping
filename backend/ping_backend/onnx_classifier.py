@@ -126,6 +126,8 @@ class PingNetONNXClassifier(BaseGestureClassifier):
         self._last_burst_confidence: float = 0.0
         # Fusion weights: [w_onnx, w_rocket, w_dtw, w_proto, w_phys]
         self._fusion_weights: tuple[float, float, float, float, float] = (0.18, 0.24, 0.08, 0.10, 0.40)
+        self._fusion_mode: str = "logit"  # "logprob" (Phase 10.1+) | "logit" (legacy)
+        self._fusion_temp: float = 1.0
         self._room_profile_loaded: bool = False
         self._hold_phys_streak: int = 0
 
@@ -303,6 +305,12 @@ class PingNetONNXClassifier(BaseGestureClassifier):
                         self._fusion_weights = tuple(float(v) for v in fw)  # type: ignore[assignment]
                     elif fw.size == 4:
                         self._fusion_weights = (float(fw[0]), float(fw[1]), float(fw[2]), float(fw[3]), 0.0)
+                if "fusion_mode" in hb.files:
+                    fm_raw = str(np.asarray(hb["fusion_mode"]).reshape(-1)[0]).strip().lower()
+                    if fm_raw in ("logprob", "logit"):
+                        self._fusion_mode = fm_raw
+                if "fusion_temp" in hb.files:
+                    self._fusion_temp = max(0.35, min(2.5, float(np.asarray(hb["fusion_temp"]).reshape(-1)[0])))
                 if "temperature" in hb.files:
                     self._temperature = max(0.35, min(10.0, float(np.asarray(hb["temperature"]).reshape(-1)[0])))
                 if "conformal_thresholds" in hb.files:
@@ -689,7 +697,14 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             def _unit_scale(z: np.ndarray) -> np.ndarray:
                 return (z / (float(np.std(z)) + 1e-6)).astype(np.float32)
 
-            base_blended = w_o * _unit_scale(scaled_onnx) + w_p * _unit_scale(proto_logits)
+            def _log_prob(z: np.ndarray) -> np.ndarray:
+                p = _np_softmax(z.astype(np.float32))
+                return np.log(np.maximum(p, 1e-6)).astype(np.float32)
+
+            use_lp = self._fusion_mode == "logprob"
+            _enc = _log_prob if use_lp else _unit_scale
+            w_sum = w_o + w_p
+            base_blended = w_o * _enc(scaled_onnx) + w_p * _enc(proto_logits)
             if (
                 self._rocket_coef is not None
                 and self._rocket_intercept is not None
@@ -700,7 +715,8 @@ class PingNetONNXClassifier(BaseGestureClassifier):
                 if rf.size == self._rocket_mean.size:
                     rf_n = (rf - self._rocket_mean) / self._rocket_std
                     r_logits = (rf_n @ self._rocket_coef.T + self._rocket_intercept).astype(np.float32)
-                    base_blended = base_blended + w_r * _unit_scale(r_logits)
+                    base_blended = base_blended + w_r * _enc(r_logits)
+                    w_sum += w_r
 
             p_active_gate = 1.0
             if (
@@ -717,7 +733,8 @@ class PingNetONNXClassifier(BaseGestureClassifier):
                 if pv.size == self._phys_mean.size:
                     pv_n = np.clip((pv - self._phys_mean) / self._phys_std, -5.0, 5.0)
                     ph_logits = (pv_n @ self._phys_coef.T + self._phys_intercept).astype(np.float32)
-                    base_blended = base_blended + w_ph * _unit_scale(ph_logits)
+                    base_blended = base_blended + w_ph * _enc(ph_logits)
+                    w_sum += w_ph
                 if (
                     self._gate_coef is not None
                     and self._gate_mean is not None
@@ -731,13 +748,21 @@ class PingNetONNXClassifier(BaseGestureClassifier):
 
             if include_dtw and self._dtw_bank.has_templates:
                 d_logits = self._dtw_bank.predict_logits(traj_6)
-                base_blended = base_blended + w_d * _unit_scale(d_logits)
+                base_blended = base_blended + w_d * _enc(d_logits)
+                w_sum += w_d
+            elif use_lp and w_sum > 1e-6:
+                base_blended = base_blended / w_sum
             elif not include_dtw and self._dtw_bank.has_templates:
                 rem = max(1e-6, w_o + w_r + w_p + w_ph)
                 base_blended = base_blended / rem
 
-            # Scale fused logits cleanly to calibrated probability sharpness
-            base_scaled = (base_blended * 2.4).astype(np.float32)
+            # Scale fused log-probs / logits cleanly to calibrated probability sharpness
+            if use_lp:
+                if w_sum > 1e-6 and include_dtw and self._dtw_bank.has_templates:
+                    base_blended = base_blended / w_sum
+                base_scaled = (base_blended / max(0.35, self._fusion_temp)).astype(np.float32)
+            else:
+                base_scaled = (base_blended * 2.4).astype(np.float32)
 
             # Phase 8 balanced room-lock weighting:
             # When the base bundle is already a trained `phase6_100hz` model, cap live room-lock
@@ -1290,13 +1315,14 @@ class PingNetONNXClassifier(BaseGestureClassifier):
             self._hold_since = None
             self._hold_phys_streak = 0
 
-        # 6. Burst-gated hybrid gesture trigger (with Phase 9 conformal abstention & baseline-relative far-field shield)
+        # 6. Burst-gated hybrid gesture trigger (Phase 9/10.1 conformal abstention & dynamic far-field shield)
         ff_spike_db = sample.far_field_clutter_db - sample.idle_far_field_db
         far_field_clutter = (
             ff_spike_db >= 6.0
+            and sample.far_field_clutter_db > -55.0
             and sample.near_field_ratio < 0.5 * max(sample.idle_near_field_ratio, 0.25)
             and (not sample.fmcw_locked)
-            and eff_motion_ratio < 3.4
+            and eff_motion_ratio < 3.0
         )
         raw_conf_cut = (
             float(self._conformal_thresholds[_GESTURE_TO_IDX[best_gesture]])
